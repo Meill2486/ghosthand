@@ -114,7 +114,11 @@ def mock_files(binary_reader):
 def project_env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     for name in list(os.environ):
-        if name.startswith("SSH_") or name == "REMOTE_PROJECT_ROOT":
+        if name.startswith("SSH_") or name in (
+            "REMOTE_PROJECT_ROOT",
+            "WSL_DISTRO",
+            "WSL_USER",
+        ):
             monkeypatch.delenv(name)
     return tmp_path
 

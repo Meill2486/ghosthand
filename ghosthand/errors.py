@@ -1,7 +1,10 @@
+"""Error hierarchy and backend-agnostic exception tuples for SSH/SFTP and WSL."""
+
 from typing import Any
 
 import asyncssh
 
+# Each tuple pairs AsyncSSH/SFTP exceptions with local OSError/WSL equivalents.
 RECONNECT_ERRORS = (
     asyncssh.ConnectionLost,
     asyncssh.DisconnectError,
@@ -9,7 +12,12 @@ RECONNECT_ERRORS = (
     asyncssh.SFTPNoConnection,
     ConnectionError,
 )
-MISSING_PATH = (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath)
+MISSING_PATH = (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath, FileNotFoundError)
+NOT_A_DIRECTORY = (asyncssh.SFTPNotADirectory, NotADirectoryError)
+PERMISSION_ERRORS = (asyncssh.SFTPPermissionDenied, PermissionError)
+EXISTS_ERRORS = (asyncssh.SFTPFileAlreadyExists, FileExistsError)
+UNSUPPORTED_ERRORS = (asyncssh.SFTPOpUnsupported, NotImplementedError)
+FS_ERRORS = (asyncssh.SFTPError, OSError)
 
 
 class GhosthandError(ValueError):

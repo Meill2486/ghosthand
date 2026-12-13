@@ -1,3 +1,5 @@
+"""Environment and project dotenv configuration for SSH and WSL targets."""
+
 from __future__ import annotations
 
 import json
@@ -12,6 +14,25 @@ from .errors import GhosthandError
 from .ssh_config import Endpoint, resolve_alias
 
 OUTPUT_LIMIT = 20_000
+# Disallow Windows path chars and leading '-' (wsl.exe option injection); '*' selects default distro.
+_WSL_DISTRO_FORBIDDEN = set('/\\:*?"<>|')
+# Match POSIX usernames (plus domain/machine accounts ending in '$') passed to wsl.exe --user.
+_WSL_USER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}\$?", re.ASCII)
+_WINDOWS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
+
+
+def _valid_wsl_distro(name: str) -> bool:
+    if name == "*":
+        return True
+    if name.startswith("-"):
+        return False
+    return not any(
+        char.isspace()
+        or ord(char) < 0x20
+        or ord(char) == 0x7F
+        or char in _WSL_DISTRO_FORBIDDEN
+        for char in name
+    )
 
 
 @dataclass(frozen=True)
@@ -34,6 +55,12 @@ class Settings:
     jumps: tuple[Endpoint, ...] = ()
     identity_files: tuple[str, ...] | None = None
     command_blacklist: tuple[re.Pattern[str], ...] = ()
+    wsl_distro: str | None = None
+    wsl_user: str | None = None
+
+    @property
+    def is_wsl(self) -> bool:
+        return self.wsl_distro is not None
 
     def check_command(self, command: str) -> None:
         if any(rule.search(command) for rule in self.command_blacklist):
@@ -41,12 +68,21 @@ class Settings:
 
     @property
     def target(self) -> str:
-        return self.target_name or f"{self.user}@{self.host}:{self.port}"
+        if self.target_name:
+            return self.target_name
+        if self.wsl_distro is not None:
+            return (
+                f"wsl:{self.wsl_user}@{self.wsl_distro}"
+                if self.wsl_user
+                else f"wsl:{self.wsl_distro}"
+            )
+        return f"{self.user}@{self.host}:{self.port}"
 
     @classmethod
     def from_env(cls, cwd: Path | None = None) -> Settings:
         base_dir = cwd or Path.cwd()
         project_values: dict[str, str] = {}
+        # Precedence: process env > .ghosthand.env > .env; disable interpolation so '$' in secrets stays literal.
         for filename in (".ghosthand.env", ".env"):
             env_path = base_dir / filename
             if env_path.is_file():
@@ -70,27 +106,73 @@ class Settings:
             for name in ("SSH_HOST", "SSH_USER", "REMOTE_PROJECT_ROOT")
         )
         alias = get("SSH_HOST_ALIAS").strip()
-        if host and alias:
-            raise GhosthandError(
-                "CONFIG_INVALID", "SSH_HOST and SSH_HOST_ALIAS are mutually exclusive"
-            )
-        missing = [
-            name
-            for name, value in (
-                ("SSH_HOST or SSH_HOST_ALIAS", host or alias),
-                ("SSH_USER", user or alias),
-                ("REMOTE_PROJECT_ROOT", root),
-            )
-            if not value
-        ]
-        if missing:
-            raise GhosthandError(
-                "CONFIG_MISSING",
-                f"Missing required SSH configuration: {', '.join(missing)}. "
-                "Set them via environment variables or .ghosthand.env / .env "
-                "in the current project directory",
-            )
+        wsl_distro = get("WSL_DISTRO").strip()
+        wsl_user = get("WSL_USER").strip()
+
+        if wsl_user and not wsl_distro:
+            raise GhosthandError("CONFIG_INVALID", "WSL_USER requires WSL_DISTRO")
+        if wsl_distro:
+            conflicts = [
+                name
+                for name, value in (
+                    ("SSH_HOST", host),
+                    ("SSH_HOST_ALIAS", alias),
+                    ("SSH_USER", user),
+                )
+                if value
+            ]
+            if conflicts:
+                hint = "; use WSL_USER instead of SSH_USER" if user else ""
+                raise GhosthandError(
+                    "CONFIG_INVALID",
+                    f"WSL_DISTRO is mutually exclusive with {', '.join(conflicts)}{hint}",
+                )
+            if not _valid_wsl_distro(wsl_distro):
+                raise GhosthandError(
+                    "CONFIG_INVALID",
+                    "WSL_DISTRO must be '*' or a valid WSL distribution name",
+                )
+            if wsl_user and not _WSL_USER_RE.fullmatch(wsl_user):
+                raise GhosthandError(
+                    "CONFIG_INVALID", "WSL_USER must be a valid Linux username"
+                )
+            if not root:
+                raise GhosthandError(
+                    "CONFIG_MISSING",
+                    "Missing required configuration: REMOTE_PROJECT_ROOT. "
+                    "Set it via environment variables or .ghosthand.env / .env "
+                    "in the current project directory",
+                )
+        else:
+            if host and alias:
+                raise GhosthandError(
+                    "CONFIG_INVALID",
+                    "SSH_HOST and SSH_HOST_ALIAS are mutually exclusive",
+                )
+            missing = [
+                name
+                for name, value in (
+                    ("SSH_HOST, SSH_HOST_ALIAS, or WSL_DISTRO", host or alias),
+                    ("SSH_USER", user or alias),
+                    ("REMOTE_PROJECT_ROOT", root),
+                )
+                if not value
+            ]
+            if missing:
+                raise GhosthandError(
+                    "CONFIG_MISSING",
+                    f"Missing required SSH configuration: {', '.join(missing)}. "
+                    "Set them via environment variables or .ghosthand.env / .env "
+                    "in the current project directory",
+                )
+
         if not root.startswith("/") or "\0" in root:
+            if wsl_distro and _WINDOWS_PATH_RE.match(root):
+                raise GhosthandError(
+                    "CONFIG_INVALID",
+                    "REMOTE_PROJECT_ROOT must be a Linux POSIX path inside WSL "
+                    "(e.g. /home/user/project), not a Windows or \\\\wsl.localhost path",
+                )
             raise GhosthandError(
                 "CONFIG_INVALID",
                 "REMOTE_PROJECT_ROOT must be an absolute POSIX path (e.g. /srv/project)",
@@ -104,18 +186,6 @@ class Settings:
                     "CONFIG_INVALID", f"{name} must be an integer"
                 ) from None
 
-        port = get_int("SSH_PORT", 22)
-        if not 1 <= port <= 65535:
-            raise GhosthandError(
-                "CONFIG_INVALID", "SSH_PORT must be between 1 and 65535"
-            )
-
-        keepalive_interval = get_int("SSH_KEEPALIVE_INTERVAL", 30)
-        if keepalive_interval < 0:
-            raise GhosthandError(
-                "CONFIG_INVALID", "SSH_KEEPALIVE_INTERVAL must be >= 0"
-            )
-
         max_concurrent_exec = get_int("SSH_MAX_CONCURRENT_EXEC", 4)
         if max_concurrent_exec < 1:
             raise GhosthandError(
@@ -128,8 +198,6 @@ class Settings:
                 "CONFIG_INVALID", "SSH_MAX_OUTPUT_CHARS must be >= 100"
             )
 
-        known_hosts = get("SSH_KNOWN_HOSTS").strip() or "~/.ssh/known_hosts"
-        key = get("SSH_KEY_PATH").strip()
         compat_raw = get("SSH_MCP_COMPAT_FULL_CONTENT").strip().lower()
         command_blacklist: list[re.Pattern[str]] = []
         try:
@@ -146,9 +214,43 @@ class Settings:
                 "SSH_COMMAND_BLACKLIST must be a JSON array of nonempty valid regex strings",
             ) from None
 
+        target_name = get("SSH_TARGET_NAME").strip() or None
+        compat_full_content = compat_raw in ("1", "true", "yes", "on")
+
+        if wsl_distro:
+            return cls(
+                host="",
+                user=wsl_user,
+                root=PurePosixPath(root),
+                known_hosts="",
+                max_concurrent_exec=max_concurrent_exec,
+                output_limit=output_limit,
+                target_name=target_name,
+                compat_full_content=compat_full_content,
+                command_blacklist=tuple(command_blacklist),
+                wsl_distro=wsl_distro,
+                wsl_user=wsl_user or None,
+            )
+
+        port = get_int("SSH_PORT", 22)
+        if not 1 <= port <= 65535:
+            raise GhosthandError(
+                "CONFIG_INVALID", "SSH_PORT must be between 1 and 65535"
+            )
+
+        keepalive_interval = get_int("SSH_KEEPALIVE_INTERVAL", 30)
+        if keepalive_interval < 0:
+            raise GhosthandError(
+                "CONFIG_INVALID", "SSH_KEEPALIVE_INTERVAL must be >= 0"
+            )
+
+        known_hosts = get("SSH_KNOWN_HOSTS").strip() or "~/.ssh/known_hosts"
+        key = get("SSH_KEY_PATH").strip()
+
         jumps = ()
         identity_files = None
         if alias:
+            # Pass port=None when SSH_PORT is unset so ~/.ssh/config Port is not masked by default 22.
             endpoint, jumps = resolve_alias(
                 alias, user, port if get("SSH_PORT") else None
             )
@@ -170,6 +272,6 @@ class Settings:
             keepalive_interval=keepalive_interval,
             max_concurrent_exec=max_concurrent_exec,
             output_limit=output_limit,
-            target_name=get("SSH_TARGET_NAME").strip() or None,
-            compat_full_content=compat_raw in ("1", "true", "yes", "on"),
+            target_name=target_name,
+            compat_full_content=compat_full_content,
         )

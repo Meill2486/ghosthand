@@ -1,3 +1,5 @@
+"""Bounded, ANSI-stripped, credential-redacted stream collectors and output paging cache."""
+
 from __future__ import annotations
 
 import asyncio
@@ -41,6 +43,7 @@ class OutputBuffer:
         if self.total <= self.limit:
             return self.head
         omitted = self.total - self.limit
+        # Iterate to a fixed point because formatting the omitted digit count changes marker length.
         while True:
             marker = f"\n[... {omitted} characters omitted ...]\n"
             kept = self.limit - len(marker)
@@ -64,6 +67,7 @@ class RedactedOutputBuffer(OutputBuffer):
         self._escape: str = ""
 
     def _plain_text(self, chunk: str) -> str:
+        # Strip ANSI CSI/OSC/ESC sequences across chunk boundaries so escape codes cannot disguise secrets.
         if not self._escape and not re.search(r"[\x1b\x07\x08\x9b\x9d]", chunk):
             return chunk
         visible: list[str] = []
@@ -150,6 +154,7 @@ class RedactedOutputBuffer(OutputBuffer):
                 self._filter_credentials(
                     data[start : match.start()] + "[REDACTED PRIVATE KEY]"
                 )
+                # Suppress everything until the matching PEM END banner so multiline private keys never leak.
                 self._key_end = f"-----END {match[1]}-----"
                 start = match.end()
 
@@ -174,6 +179,7 @@ class TerminalOutputBuffer(RedactedOutputBuffer):
 
     def _append_visible(self, text: str) -> None:
         committed: list[str] = []
+        # Buffer each line until '\n'; a standalone '\r' discards the uncommitted frame (progress-bar redraw).
         for match in re.finditer(r"[^\r\n]+|[\r\n]", text):
             part = match[0]
             if part == "\n":
@@ -210,6 +216,8 @@ class TerminalOutputBuffer(RedactedOutputBuffer):
 
 
 class PagedOutputBuffer(TerminalOutputBuffer):
+    """TerminalOutputBuffer that also captures up to 200k redacted chars for ssh_output paging."""
+
     def __init__(self, limit: int):
         super().__init__(limit)
         self.capture = io.StringIO()
@@ -223,6 +231,7 @@ class PagedOutputBuffer(TerminalOutputBuffer):
 async def collect_streams(
     process, stdout: OutputBuffer, stderr: OutputBuffer
 ) -> int | None:
+    # Drain stdout and stderr concurrently to avoid pipe deadlocks before waiting for process exit.
     async def drain(reader, output):
         while chunk := await reader.read(8192):
             output.append(chunk)
@@ -242,10 +251,13 @@ async def collect_streams(
 
 
 class OutputCache:
+    """In-memory FIFO cache of recent oversized ssh_exec outputs for paginated ssh_output reads."""
+
     def __init__(self):
         self._entries: dict[str, dict[str, tuple[str, int]]] = {}
 
     def store(self, streams: dict[str, PagedOutputBuffer]) -> str:
+        # shortcut: fixed 8-entry in-memory FIFO cache, switch to LRU or disk-backed storage if long-lived sessions need deeper history.
         if len(self._entries) >= _OUTPUT_CACHE_SIZE:
             del self._entries[next(iter(self._entries))]
         output_id = uuid4().hex

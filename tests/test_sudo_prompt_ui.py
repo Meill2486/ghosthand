@@ -148,3 +148,34 @@ def test_button_palette_colors_are_distinct_and_readable(theme: str):
                 (luminance(colors[foreground]), luminance(colors[background]))
             )
             assert (high + 0.05) / (low + 0.05) >= 4.5
+
+
+def test_parse_payload_wsl_target_and_require_password():
+    payload = {
+        "wsl_distro": "Ubuntu-22.04",
+        "user": "root",
+        "run_as": "root",
+        "cwd": "/srv/project",
+        "argv": ["/usr/bin/id", "-u"],
+        "timeout_seconds": 30,
+        "require_password": False,
+    }
+    review = parse_payload(json.dumps(payload, ensure_ascii=True).encode("ascii"))
+    assert review.target == "wsl:root@Ubuntu-22.04"
+    assert review.require_password is False
+    assert review.run_as == "root"
+    assert review.cwd == "/srv/project"
+    assert review.timeout == "30s"
+
+    without_user = parse_payload(
+        json.dumps({"wsl_distro": "Debian-12", "port": 2222}).encode("ascii")
+    )
+    assert without_user.target == "wsl:Debian-12"
+    assert without_user.require_password is True
+
+    non_bool_flag = parse_payload(
+        json.dumps({"wsl_distro": "Ubuntu-22.04", "require_password": 0}).encode(
+            "ascii"
+        )
+    )
+    assert non_bool_flag.require_password is True

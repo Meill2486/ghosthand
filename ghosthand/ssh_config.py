@@ -1,3 +1,5 @@
+"""Safe subset parser for ~/.ssh/config host aliases and ProxyJump chains."""
+
 from __future__ import annotations
 
 import getpass
@@ -17,6 +19,7 @@ def _reject_match(*_: object) -> None:
 
 
 class _AliasConfig(SSHClientConfig):
+    # Allowlist only routing/identity directives so ~/.ssh/config cannot weaken host-key checks or enable forwarding.
     # Match exec runs during parsing, even if its options are never used.
     _handlers: ClassVar[dict[str, tuple[str, Callable[..., None]]]] = {
         name: SSHClientConfig._handlers[name]
@@ -49,6 +52,7 @@ def resolve_alias(
     local_user = getpass.getuser()
 
     def resolve(name: str, login: str, number: int | None) -> tuple[Endpoint, str]:
+        # Flags disable reload/canonical/final passes; () means no CLI override so stanza User/Port applies.
         options = _AliasConfig.load(
             None,
             config,
@@ -60,6 +64,7 @@ def resolve_alias(
             name,
             number if number is not None else (),
         )
+        # Reject ProxyCommand because it executes arbitrary local shell commands during connect.
         if options.get("ProxyCommand"):
             raise GhosthandError("CONFIG_INVALID", "ProxyCommand is unsupported")
         resolved_port = cast(int, options.get("Port", 22))
@@ -95,6 +100,7 @@ def resolve_alias(
                 match["user"] or "",
                 int(match["port"]) if match["port"] else None,
             )
+            # Disallow transitive ProxyJump on hop stanzas to prevent cycles and keep jump topology explicit.
             if nested:
                 raise GhosthandError(
                     "CONFIG_INVALID", "List all ProxyJump hops on the target"

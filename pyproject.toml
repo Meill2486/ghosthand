@@ -19,9 +19,15 @@ dependencies = [
 [project.urls]
 Repository = "https://github.com/Meill2486/ghosthand-mcp"
 
+[project.scripts]
+ghosthand-init = "ghosthand.init:main"
+
 [tool.setuptools]
 py-modules = ["server"]
 packages = ["ghosthand"]
+
+[tool.setuptools.package-data]
+ghosthand = ["templates/*/*", "templates/*/.*"]
 
 [project.optional-dependencies]
 dev = [

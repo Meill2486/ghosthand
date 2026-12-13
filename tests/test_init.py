@@ -1,0 +1,344 @@
+# pyright: standard
+from importlib import resources
+from pathlib import Path, PurePosixPath
+
+import pytest
+
+from ghosthand.init import init_project, main, read_template
+from ghosthand.settings import Settings
+
+
+@pytest.mark.parametrize("mode", ["ssh", "wsl"])
+@pytest.mark.parametrize("filename", [".ghosthand.env.example", "AGENTS.md"])
+def test_templates_readable_via_importlib_resources(mode, filename):
+    resource = resources.files("ghosthand").joinpath("templates", mode, filename)
+    assert resource.is_file()
+    content = resource.read_text(encoding="utf-8")
+    assert content.strip()
+    assert read_template(mode, filename) == content
+
+
+def test_ssh_default_init_parses_with_settings(project_env, capsys):
+    target = project_env / "ssh-default"
+    assert main(["ssh", str(target)]) == 0
+
+    out = capsys.readouterr().out
+    assert str(target / ".ghosthand.env") in out
+    assert (target / ".ghosthand.env").is_file()
+    assert (target / "AGENTS.md").read_text(encoding="utf-8") == read_template(
+        "ssh", "AGENTS.md"
+    )
+    assert (target / ".gitignore").read_text(encoding="utf-8") == (
+        ".ghosthand.env\n.env\nAGENTS.local.md\n"
+    )
+
+    settings = Settings.from_env(target)
+    assert not settings.is_wsl
+    assert settings.host == "dev.example.com"
+    assert settings.user == "developer"
+    assert settings.root == PurePosixPath("/srv/project")
+    assert settings.known_hosts == str(Path("~/.ssh/known_hosts").expanduser())
+
+
+def test_ssh_direct_init_with_options(project_env):
+    target = project_env / "ssh-direct"
+    known_hosts = str(project_env / "my hosts" / "known_hosts")
+    assert (
+        main(
+            [
+                "ssh",
+                str(target),
+                "--host",
+                "prod.example.com",
+                "--user",
+                "deploy",
+                "--root",
+                "/srv/my app",
+                "--known-hosts",
+                known_hosts,
+            ]
+        )
+        == 0
+    )
+
+    settings = Settings.from_env(target)
+    assert settings.host == "prod.example.com"
+    assert settings.user == "deploy"
+    assert settings.root == PurePosixPath("/srv/my app")
+    assert settings.known_hosts == known_hosts
+
+
+def test_special_characters_roundtrip_with_settings(project_env):
+    target = project_env / "special-chars"
+    special_root = r"""/srv/my app #1 'single' "double" \ $HOME"""
+    special_known_hosts = str(project_env / r"""dir #1 's' "d" $HOME""" / "known_hosts")
+    assert (
+        main(
+            [
+                "ssh",
+                str(target),
+                "--root",
+                special_root,
+                "--known-hosts",
+                special_known_hosts,
+            ]
+        )
+        == 0
+    )
+
+    settings = Settings.from_env(target)
+    assert settings.root == PurePosixPath(special_root)
+    assert settings.known_hosts == special_known_hosts
+
+
+def test_ssh_alias_init_comments_direct_keys_and_resolves(project_env, monkeypatch):
+    for var in ("USERPROFILE", "HOME"):
+        monkeypatch.setenv(var, str(project_env))
+    ssh_dir = project_env / ".ssh"
+    ssh_dir.mkdir()
+    (ssh_dir / "config").write_text(
+        "Host app\n    HostName app.internal\n    User svc\n    Port 2222\n",
+        encoding="utf-8",
+    )
+
+    target = project_env / "ssh-alias"
+    assert main(["ssh", str(target), "--alias", "app", "--root", "/srv/app"]) == 0
+
+    env_text = (target / ".ghosthand.env").read_text(encoding="utf-8")
+    assert "# SSH_HOST=dev.example.com" in env_text
+    assert "# SSH_USER=developer" in env_text
+    assert "\nSSH_HOST_ALIAS=app\n" in env_text
+
+    settings = Settings.from_env(target)
+    assert settings.host == "app.internal"
+    assert settings.user == "svc"
+    assert settings.port == 2222
+    assert settings.root == PurePosixPath("/srv/app")
+
+
+def test_ssh_alias_init_with_explicit_user_overrides_alias_user(
+    project_env, monkeypatch
+):
+    for var in ("USERPROFILE", "HOME"):
+        monkeypatch.setenv(var, str(project_env))
+    ssh_dir = project_env / ".ssh"
+    ssh_dir.mkdir()
+    (ssh_dir / "config").write_text(
+        "Host app\n    HostName app.internal\n    User svc\n",
+        encoding="utf-8",
+    )
+
+    target = project_env / "ssh-alias-user"
+    assert (
+        main(
+            [
+                "ssh",
+                str(target),
+                "--alias",
+                "app",
+                "--user",
+                "override",
+                "--root",
+                "/srv/app",
+            ]
+        )
+        == 0
+    )
+
+    settings = Settings.from_env(target)
+    assert settings.host == "app.internal"
+    assert settings.user == "override"
+    assert settings.root == PurePosixPath("/srv/app")
+
+
+def test_wsl_default_and_explicit_init_parse_with_settings(project_env):
+    default_target = project_env / "wsl-default"
+    assert main(["wsl", str(default_target)]) == 0
+
+    default_settings = Settings.from_env(default_target)
+    assert default_settings.is_wsl
+    assert default_settings.wsl_distro == "*"
+    assert default_settings.wsl_user is None
+    assert default_settings.root == PurePosixPath("/home/developer/project")
+    assert (default_target / "AGENTS.md").read_text(encoding="utf-8") == read_template(
+        "wsl", "AGENTS.md"
+    )
+
+    explicit_target = project_env / "wsl-explicit"
+    assert (
+        main(
+            [
+                "wsl",
+                str(explicit_target),
+                "--distro",
+                "Ubuntu-22.04",
+                "--user",
+                "dev",
+                "--root",
+                "/home/dev/app",
+            ]
+        )
+        == 0
+    )
+
+    explicit_settings = Settings.from_env(explicit_target)
+    assert explicit_settings.is_wsl
+    assert explicit_settings.wsl_distro == "Ubuntu-22.04"
+    assert explicit_settings.wsl_user == "dev"
+    assert explicit_settings.root == PurePosixPath("/home/dev/app")
+
+
+@pytest.mark.parametrize("existing_name", [".ghosthand.env", "AGENTS.md"])
+def test_conflict_protection_writes_no_partial_files_and_force_overwrites(
+    project_env, capsys, existing_name
+):
+    target = project_env / "conflict"
+    target.mkdir()
+    existing_file = target / existing_name
+    existing_file.write_text("keep-me\n", encoding="utf-8")
+
+    rc = main(["ssh", str(target), "--host", "new.example.com"])
+    assert rc == 1
+    assert existing_name in capsys.readouterr().err
+    assert existing_file.read_text(encoding="utf-8") == "keep-me\n"
+    other_name = "AGENTS.md" if existing_name == ".ghosthand.env" else ".ghosthand.env"
+    assert not (target / other_name).exists()
+    assert not (target / ".gitignore").exists()
+
+    rc_force = main(["ssh", str(target), "--host", "new.example.com", "--force"])
+    assert rc_force == 0
+    assert Settings.from_env(target).host == "new.example.com"
+    assert (target / "AGENTS.md").read_text(encoding="utf-8") == read_template(
+        "ssh", "AGENTS.md"
+    )
+
+
+@pytest.mark.parametrize("symlink_name", [".ghosthand.env", "AGENTS.md"])
+def test_force_refuses_to_overwrite_symlink(
+    project_env, monkeypatch, capsys, symlink_name
+):
+    target = project_env / "symlink-target"
+    target.mkdir()
+    symlink_path = target / symlink_name
+    other_name = "AGENTS.md" if symlink_name == ".ghosthand.env" else ".ghosthand.env"
+
+    orig_is_symlink = Path.is_symlink
+
+    def fake_is_symlink(self: Path) -> bool:
+        if self == symlink_path:
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+
+    rc = main(["ssh", str(target), "--force"])
+    assert rc == 1
+    assert "symlink" in capsys.readouterr().err
+    assert not (target / other_name).exists()
+    assert not (target / ".gitignore").exists()
+
+
+def test_gitignore_creation_skip_and_existing_preservation(project_env, capsys):
+    no_gi = project_env / "no-gitignore"
+    assert main(["wsl", str(no_gi), "--no-gitignore"]) == 0
+    assert not (no_gi / ".gitignore").exists()
+
+    existing_missing = project_env / "existing-missing"
+    existing_missing.mkdir()
+    original_missing = "*.pyc\n# .ghosthand.env\n"
+    (existing_missing / ".gitignore").write_text(original_missing, encoding="utf-8")
+    assert main(["ssh", str(existing_missing)]) == 0
+    assert (existing_missing / ".gitignore").read_text(
+        encoding="utf-8"
+    ) == original_missing
+    assert ".ghosthand.env" in capsys.readouterr().out
+
+    for rule in (".ghosthand.env\n", "/.ghosthand.env\n"):
+        existing_covered = project_env / f"covered-{len(rule)}"
+        existing_covered.mkdir()
+        original_covered = f"*.pyc\n{rule}"
+        (existing_covered / ".gitignore").write_text(original_covered, encoding="utf-8")
+        result = init_project("wsl", existing_covered)
+        assert result.gitignore_warning is None
+        assert (existing_covered / ".gitignore").read_text(
+            encoding="utf-8"
+        ) == original_covered
+
+    # Non-UTF-8 .gitignore is tolerated without modification and warns if not ignored
+    non_utf8 = project_env / "non-utf8"
+    non_utf8.mkdir()
+    raw_bytes = b"\xff\xfe*.pyc\n"
+    (non_utf8 / ".gitignore").write_bytes(raw_bytes)
+    non_utf8_result = init_project("wsl", non_utf8)
+    assert non_utf8_result.gitignore_warning is not None
+    assert (non_utf8 / ".gitignore").read_bytes() == raw_bytes
+
+    # Negated !.ghosthand.env after an earlier ignore rule still warns
+    negated = project_env / "negated-gitignore"
+    negated.mkdir()
+    negated_content = ".ghosthand.env\n!.ghosthand.env\n"
+    (negated / ".gitignore").write_text(negated_content, encoding="utf-8")
+    negated_result = init_project("ssh", negated)
+    assert negated_result.gitignore_warning is not None
+    assert (negated / ".gitignore").read_text(encoding="utf-8") == negated_content
+
+
+def test_invalid_arguments_rejected_without_side_effects(project_env, capsys):
+    target = project_env / "bad-args"
+
+    # Mutually exclusive --host and --alias via CLI and Python API
+    assert main(["ssh", str(target), "--host", "a.example", "--alias", "app"]) == 2
+    assert not target.exists()
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        init_project("ssh", target, host="a.example", alias="app")
+    assert not target.exists()
+
+    # ASCII control character injection (newlines, NUL, VT, FS, DEL)
+    for bad_value in (
+        "foo\nSSH_PASSWORD=1",
+        "foo\rbar",
+        "foo\x00bar",
+        "foo\x0bbar",
+        "foo\x1cbar",
+        "foo\x7fbar",
+    ):
+        assert main(["ssh", str(target), "--host", bad_value]) == 1
+        assert "ASCII control characters" in capsys.readouterr().err
+        assert not target.exists()
+
+    # Non-POSIX root (including Windows and UNC WSL paths)
+    for bad_root in (r"D:\project", "D:/project", r"\\wsl.localhost\Ubuntu\home\dev"):
+        assert main(["wsl", str(target), "--root", bad_root]) == 1
+        err = capsys.readouterr().err
+        assert "WSL" in err
+        assert not target.exists()
+
+    assert main(["ssh", str(target), "--root", "relative/path"]) == 1
+    assert "absolute POSIX path" in capsys.readouterr().err
+    assert not target.exists()
+
+    # Invalid WSL distro and user
+    for bad_distro_args in (
+        ["--distro=-Ubuntu"],
+        ["--distro", "Ubuntu 22.04"],
+        ["--distro", "Ubuntu/22"],
+    ):
+        assert main(["wsl", str(target), *bad_distro_args]) == 1
+        assert "WSL distribution" in capsys.readouterr().err
+        assert not target.exists()
+
+    assert main(["wsl", str(target), "--user", "bad user"]) == 1
+    assert "Linux username" in capsys.readouterr().err
+    assert not target.exists()
+
+    # Empty whitespace-only option
+    assert main(["ssh", str(target), "--user", "   "]) == 1
+    assert "must not be empty" in capsys.readouterr().err
+    assert not target.exists()
+
+    # Target path exists and is a regular file
+    regular_file = project_env / "not-a-dir"
+    regular_file.write_text("file-content\n", encoding="utf-8")
+    assert main(["ssh", str(regular_file)]) == 1
+    assert "not a directory" in capsys.readouterr().err
+    assert regular_file.read_text(encoding="utf-8") == "file-content\n"

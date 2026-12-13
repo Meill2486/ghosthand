@@ -256,3 +256,149 @@ async def test_sudo_interrupted_after_release(remote, monkeypatch, failure, proc
     connection.create_process.assert_awaited_once()
     proc.close.assert_called_once()
     assert not project._sudo_slot.locked()
+
+
+@pytest.mark.parametrize("uid", [1000, 0])
+async def test_wsl_sudo_non_root_and_root_branches(
+    monkeypatch, process, remote_root, uid
+):
+    from pathlib import PurePosixPath
+
+    from ghosthand.settings import Settings
+
+    sftp = SimpleNamespace(
+        realpath=AsyncMock(side_effect=lambda path: path),
+        isdir=AsyncMock(return_value=True),
+        exit=Mock(),
+        wait_closed=AsyncMock(),
+    )
+    writes: list[str] = []
+    launched_commands: list[str] = []
+
+    async def open_process(command, **opts):
+        launched_commands.append(command)
+        assert not opts["request_pty"]
+        words = shlex.split(command)
+        reviewed = ["/usr/bin/id", "-u"]
+        assert words[-len(reviewed) :] == reviewed
+        ready, release = words[-len(reviewed) - 2 : -len(reviewed)]
+        proc = process(stdout="0\n", exit_code=0)
+        reader = asyncio.StreamReader()
+
+        async def read(size):
+            return (await reader.read(size)).decode()
+
+        proc.stderr = SimpleNamespace(read=read)
+        if uid != 0:
+            auth = words[words.index("-p") + 1]
+            reader.feed_data(auth.encode())
+        else:
+            reader.feed_data(ready.encode())
+
+        def write(data):
+            writes.append(data)
+            if uid != 0 and data == "wsl-secret\n":
+                reader.feed_data(ready.encode())
+            else:
+                assert data == release + "\n"
+
+        proc.stdin.write.side_effect = write
+        proc.stdin.write_eof.side_effect = reader.feed_eof
+        return proc
+
+    wsl_conn = SimpleNamespace(
+        is_closed=Mock(return_value=False),
+        close=Mock(),
+        wait_closed=AsyncMock(),
+        create_process=AsyncMock(side_effect=open_process),
+        resolved_distro="Ubuntu-22.04",
+        resolved_user="root" if uid == 0 else "alice",
+        resolved_uid=uid,
+        clean_path="/usr/bin:/bin",
+        drvfs_mounts=("/mnt/c",),
+    )
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(
+        "ghosthand.project.open_wsl_session",
+        AsyncMock(return_value=(wsl_conn, sftp, PurePosixPath(remote_root))),
+    )
+    approve = AsyncMock(return_value=b"" if uid == 0 else b"wsl-secret")
+    monkeypatch.setattr("ghosthand.sudo._approve_sudo", approve)
+
+    settings = Settings(
+        "",
+        "",
+        PurePosixPath(remote_root),
+        "",
+        target_name="friendly-alias",
+        wsl_distro="*",
+    )
+    project = SSHProject(settings)
+    project.sudo_enabled = True
+
+    result = await project.ssh_sudo_exec(["/usr/bin/id", "-u"])
+    assert result["exit_code"] == 0
+    assert result["stdout"] == "0\n"
+    assert result["target"] == "friendly-alias"
+    approve.assert_awaited_once_with(
+        {
+            "wsl_distro": "Ubuntu-22.04",
+            "user": "root" if uid == 0 else "alice",
+            "run_as": "root",
+            "cwd": remote_root,
+            "argv": ["/usr/bin/id", "-u"],
+            "timeout_seconds": 30,
+            "require_password": uid != 0,
+        }
+    )
+    words = shlex.split(launched_commands[0])
+    if uid != 0:
+        assert "/usr/bin/sudo" in words
+        assert "/bin/dash" in words
+        assert len(writes) == 2
+    else:
+        assert "/usr/bin/sudo" not in words
+        assert words[:5] == [
+            "exec",
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+            "/bin/sh",
+        ]
+        assert len(writes) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows child process flags")
+@pytest.mark.parametrize(
+    ("data", "should_fail"),
+    [(b"", False), (b"unexpected", True)],
+)
+async def test_approve_sudo_passwordless_validates_empty_stdout(
+    monkeypatch, data, should_fail
+):
+    from ghosthand import sudo
+
+    child = SimpleNamespace(
+        returncode=0,
+        kill=Mock(),
+        wait=AsyncMock(),
+        communicate=AsyncMock(return_value=(data, None)),
+    )
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", AsyncMock(return_value=child)
+    )
+    review = {
+        "wsl_distro": "Ubuntu-22.04",
+        "user": "root",
+        "run_as": "root",
+        "cwd": "/srv",
+        "argv": ["/usr/bin/id"],
+        "timeout_seconds": 30,
+        "require_password": False,
+    }
+    if should_fail:
+        with pytest.raises(GhosthandError) as error:
+            await sudo._approve_sudo(review)
+        assert error.value.error_code == "APPROVAL_UNAVAILABLE"
+    else:
+        assert await sudo._approve_sudo(review) == b""

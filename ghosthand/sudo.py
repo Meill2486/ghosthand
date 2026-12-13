@@ -1,3 +1,5 @@
+"""Interactive desktop-approved root execution with byte-gated single-use sudo password delivery."""
+
 from __future__ import annotations
 
 import asyncio
@@ -30,6 +32,7 @@ async def _approve_sudo(review: dict[str, Any]) -> bytes:
             "APPROVAL_UNAVAILABLE", "An interactive Windows desktop is required"
         )
     script = Path(sudo_prompt.__file__).resolve()
+    # Launch sudo_prompt.py isolated (-I) with no console window; password is returned only over private stdout pipe.
     try:
         child = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -64,11 +67,16 @@ async def _approve_sudo(review: dict[str, Any]) -> bytes:
                 await child.wait()
     if child.returncode == sudo_prompt.CANCELLED_EXIT_CODE:
         raise GhosthandError("APPROVAL_CANCELLED", "User cancelled sudo approval")
+    # Exit code 3 is sudo_prompt's internal timeout code; 4 is cancel (exit 1 is reserved for Python exceptions).
     if child.returncode == 3:
         raise GhosthandError(
             "APPROVAL_TIMEOUT", "The 120-second approval period expired"
         )
-    if child.returncode != 0 or not sudo_prompt.valid_password(data):
+    require_password = review.get("require_password") is not False
+    # Reject unexpected stdout bytes in passwordless WSL-root mode so the approval protocol stays strict.
+    if child.returncode != 0 or (
+        not sudo_prompt.valid_password(data) if require_password else bool(data)
+    ):
         raise GhosthandError(
             "APPROVAL_UNAVAILABLE", "Local password dialog unavailable or invalid"
         )
@@ -86,6 +94,7 @@ async def execute(
     if not project.sudo_enabled:
         raise GhosthandError("SUDO_DISABLED", "Desktop sudo approval is disabled")
     path = relative_path(cwd)
+    # Require an absolute executable path (no shell parsing) so the user reviews the exact binary and argv.
     if (
         timeout < 1
         or not argv
@@ -96,6 +105,7 @@ async def execute(
             "INVALID_ARGUMENT",
             "Provide absolute executable argv and a positive timeout",
         )
+    # Fail fast with SUDO_BUSY rather than queuing multiple desktop approval dialogs.
     if project._sudo_slot.locked():
         raise GhosthandError("SUDO_BUSY", "Another sudo request is pending")
     async with project._sudo_slot, project._session() as (connection, sftp, root):
@@ -103,8 +113,23 @@ async def execute(
         details["cwd"] = directory
         if not await sftp.isdir(directory):
             raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")
-        password = await _approve_sudo(
-            {
+        if project.settings.is_wsl:
+            assert project._resolved_wsl is not None
+            wsl_distro, wsl_user, wsl_uid = project._resolved_wsl
+            # WSL distros configured as root already run as uid 0; still require desktop approval, but skip sudo -S.
+            require_password = wsl_uid != 0
+            review: dict[str, Any] = {
+                "wsl_distro": wsl_distro,
+                "user": wsl_user,
+                "run_as": "root",
+                "cwd": directory,
+                "argv": argv,
+                "timeout_seconds": timeout,
+                "require_password": require_password,
+            }
+        else:
+            require_password = True
+            review = {
                 "host": project.settings.host,
                 "port": project.settings.port,
                 "user": project.settings.user,
@@ -113,7 +138,7 @@ async def execute(
                 "argv": argv,
                 "timeout_seconds": timeout,
             }
-        )
+        password = await _approve_sudo(review)
         auth = "GH-AUTH-" + uuid4().hex
         ready = "GH-READY-" + uuid4().hex
         release = uuid4().hex
@@ -124,29 +149,47 @@ async def execute(
             'printf %s "$2" >&2; IFS= read -r ack && [ "$ack" = "$3" ] || exit 125; '
             'shift 3; exec "$@" </dev/null'
         )
-        launch = shlex.join(
-            [
-                "/usr/bin/env",
-                "-i",
-                "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-                "/usr/bin/sudo",
-                "-k",
-                "-S",
-                "-p",
-                auth,
-                "-u",
-                "root",
-                "--",
-                "/bin/dash",
-                "-c",
-                gate,
-                "ghosthand",
-                directory,
-                ready,
-                release,
-                *argv,
-            ]
-        )
+        if require_password:
+            # env -i + sudo -k -S clears ambient env/cached timestamps and uses a per-call random prompt token to prevent spoofing.
+            launch = shlex.join(
+                [
+                    "/usr/bin/env",
+                    "-i",
+                    "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                    "/usr/bin/sudo",
+                    "-k",
+                    "-S",
+                    "-p",
+                    auth,
+                    "-u",
+                    "root",
+                    "--",
+                    "/bin/dash",
+                    "-c",
+                    gate,
+                    "ghosthand",
+                    directory,
+                    ready,
+                    release,
+                    *argv,
+                ]
+            )
+        else:
+            launch = shlex.join(
+                [
+                    "/usr/bin/env",
+                    "-i",
+                    "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                    "/bin/sh",
+                    "-c",
+                    gate,
+                    "ghosthand",
+                    directory,
+                    ready,
+                    release,
+                    *argv,
+                ]
+            )
         stdout = TerminalOutputBuffer(project.settings.output_limit)
         stderr = TerminalOutputBuffer(project.settings.output_limit)
         process = None
@@ -156,8 +199,9 @@ async def execute(
             process = await connection.create_process(
                 "exec " + launch, request_pty=False, encoding="utf-8", errors="replace"
             )
-            expected = (auth, ready)
+            expected: tuple[str, ...] = (auth, ready) if require_password else (ready,)
             prefix = ""
+            # Read stderr 1 byte at a time so password is sent ONLY on exact leading auth token and disarmed on mismatch or ready.
             while True:
                 char = await process.stderr.read(1)
                 prefix += char
@@ -167,10 +211,11 @@ async def execute(
                     stderr.append(prefix)
                     break
                 if prefix == ready:
+                    # Flip to unknown the instant release is written; remote execution may have side effects from here on.
                     details["process_state"] = "unknown"
                     process.stdin.write(release + "\n")
                     break
-                if prefix == auth:
+                if require_password and prefix == auth:
                     process.stdin.write(password.decode("utf-8") + "\n")
                     password = b""
                     expected = (ready,)
@@ -190,6 +235,7 @@ async def execute(
         except asyncio.TimeoutError:
             timed_out, code = True, None
         except RECONNECT_ERRORS:
+            # Attach already-collected output before propagating so callers can inspect partial state.
             details.update(
                 exit_code=None,
                 stdout=stdout.display(),
@@ -199,9 +245,14 @@ async def execute(
             )
             raise
         finally:
+            # Drop password reference on every exit path and reap WSL subprocesses under a shielded timeout.
             password = b""
             if process is not None:
                 process.close()
+                aclose = getattr(process, "aclose", None)
+                if aclose is not None:
+                    with anyio.move_on_after(3, shield=True), suppress(Exception):
+                        await aclose()
         if code is not None and details["process_state"] == "unknown":
             details["process_state"] = "exited"
         result = {

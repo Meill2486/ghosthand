@@ -1,0 +1,208 @@
+# ghosthand-mcp
+
+[English](README.md) | 简体中文
+
+轻量级、基于 `stdio` 传输的 **AsyncSSH / 本地 WSL MCP Server**，供 AI Agent 开发与运维远端 Linux 主机或 Windows 本机 WSL 发行版。
+
+- 远端零安装与本地 WSL 原生直连：远端通过标准 `sshd`（`exec` + SFTP）访问；Windows 上也可通过 `wsl.exe` 直连本机 WSL，无需在 WSL 中安装或启动 `sshd`。
+- 多路复用与断线自愈：SSH 模式维护单条加密长连接与常驻 SFTP 通道；WSL 模式通过常驻轻量 `wsl_fs.py` 提供原生 POSIX 文件操作；默认 4 并发执行槽，只读工具断线时自动重连一次。
+- 内置项目模板：提供开箱即用的 SSH / WSL 模板目录（`.ghosthand.env.example` + `AGENTS.md`）与轻量初始化命令 `ghosthand-init`。
+- 安全基线：严格校验 SSH 主机公钥（`known_hosts`）、禁用 agent/X11 转发、服务端 `realpath` 根目录约束、拒绝覆盖符号链接的原子写入，以及可选的 Windows 桌面逐次 `sudo` 审批。
+
+## 架构概览
+
+```text
+Local AI Client (Codex / Claude / Cursor / Antigravity)
+   │  stdio (JSON-RPC)
+   ▼
+server.py → ghosthand.mcp_server (FastMCP) → ghosthand.project (SSHProject)
+   │
+   ├─[SSH 模式] Single AsyncSSH Connection (keepalive=30s)
+   │   ├──► Persistent SFTP Channel      ──► ssh_ls / ssh_read_file / ssh_write_file / ssh_patch_file
+   │   └──► Semaphore(4) Exec / Job Pool ──► ssh_exec / ssh_search / ssh_job_* / ssh_sudo_exec
+   │   ▼
+   │   Remote Linux sshd (as SSH_USER)
+   │
+   └─[WSL 模式 (Windows)] wsl.exe --cd / --exec (WSL_UTF8=1, 清除 WSLENV)
+       ├──► Persistent wsl_fs.py (stdio) ──► ssh_ls / ssh_read_file / ssh_write_file / ssh_patch_file
+       └──► Semaphore(4) Exec / Job Pool ──► ssh_exec / ssh_search (净化 Linux PATH) / ssh_job_* / ssh_sudo_exec
+       ▼
+       Local WSL Distribution (as WSL_USER 或发行版默认用户)
+```
+
+## 环境准备与安装
+
+- MCP 宿主环境：Python 3.10+（仅启用 `ssh_sudo_exec` 时要求带 `tkinter` 的交互式 Windows 桌面）。
+- 目标 Linux（SSH 或 WSL）：支持 POSIX shell、util-linux `setsid --wait`、`ps`/`awk`/小数秒 `sleep`，以及 Linux 侧的 `rg`（配 `xargs -0 -r`）或 `git`。后台任务（`ssh_job_*`）和 WSL 模式要求目标 Linux 装有 Python 3.9+（WSL 无需 `sshd`）。
+
+Windows PowerShell 安装示例：
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+# 如需运行本地测试：
+# .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+## 快速开始
+
+### 1. 在客户端全局配置一次
+
+支持以项目目录作为 `cwd` 启动 MCP 服务的客户端（Orca、Codex、Claude 等）只需全局配置一次。服务采用延迟校验，仅在首次调用 `ssh_*` 工具时读取当前目录的 `.ghosthand.env`（或 `.env`），普通本地项目不受影响。
+
+标准 `mcpServers` JSON：
+
+```json
+{
+  "mcpServers": {
+    "ghosthand-mcp": {
+      "command": "D:/ghosthand-mcp/.venv/Scripts/python.exe",
+      "args": ["D:/ghosthand-mcp/server.py"]
+    }
+  }
+}
+```
+
+Codex CLI（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.ghosthand_mcp]
+command = "D:/ghosthand-mcp/.venv/Scripts/python.exe"
+args = ["D:/ghosthand-mcp/server.py"]
+```
+
+如果只固定连接单一目标，也可以直接在客户端配置块中写静态 `env`。
+
+### 2. 用内置模板初始化项目目录
+
+仓库内置两套模板：`ghosthand/templates/ssh/` 与 `ghosthand/templates/wsl/`（均含 `.ghosthand.env.example` 与 `AGENTS.md`），可通过 `python -m ghosthand.init` 或 `ghosthand-init` 快速生成：
+
+```powershell
+# SSH 直连模式（省略参数时保留模板占位值）
+ghosthand-init ssh D:\work\my-app --host dev.example.com --user developer --root /srv/my-app
+
+# SSH 别名 / 跳板模式（自动注释 SSH_HOST 与默认 SSH_USER）
+ghosthand-init ssh D:\work\my-app --alias app --root /srv/my-app
+
+# Windows 本地 WSL 模式（默认 WSL_DISTRO=*）
+ghosthand-init wsl D:\work\my-wsl-app
+ghosthand-init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app
+```
+
+已有 `.ghosthand.env` 或 `AGENTS.md` 时默认拒绝覆盖且不写半成品（传 `--force` 可覆盖普通文件，符号链接始终拒绝）。目标目录缺少 `.gitignore` 时自动生成最小忽略文件（可用 `--no-gitignore` 跳过）；已有 `.gitignore` 绝不修改，仅在未忽略 `.ghosthand.env` 时给出提醒。
+
+### 3. 配置 `.ghosthand.env`
+
+配置优先级：非空进程环境变量 > `.ghosthand.env` > `.env`（`.ghosthand.env` 中赋空值可清空 `.env` 同名键；按字面量读取不做变量插值）。切勿将 `.ghosthand.env` 提交到 Git。
+
+SSH 直连示例：
+
+```dotenv
+SSH_HOST=dev.example.com
+SSH_USER=developer
+REMOTE_PROJECT_ROOT=/srv/project
+SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
+```
+
+SSH 别名 / 跳板：将 `SSH_HOST` 替换为 `SSH_HOST_ALIAS=app`，读取受信任的本机 `~/.ssh/config`（支持 `Host`、`HostName`、`Port`、`User`、`IdentityFile`、`Include` 与目标上的逗号分隔 `ProxyJump`；拒绝 `Match`、`ProxyCommand` 及嵌套跳板链）。请将每跳与目标的主机公钥核验指纹后加入 `SSH_KNOWN_HOSTS`（非 22 端口使用 `[host]:port`）：
+
+```powershell
+$hostKey = ssh-keyscan -H -p 22 -t ed25519 dev.example.com
+$hostKey | ssh-keygen -lf -   # 核对指纹一致后再追加
+$hostKey | Out-File -FilePath "$HOME/.ssh/known_hosts" -Append -Encoding ascii
+```
+
+Windows 本地 WSL 示例：
+
+```dotenv
+WSL_DISTRO=*                  # '*' 使用默认发行版，或填写如 Ubuntu-22.04
+REMOTE_PROJECT_ROOT=/home/developer/project
+# WSL_USER=developer          # 可选；省略时跟随发行版默认用户（含 root）
+```
+
+WSL 边界注意事项：
+- 默认 `root` 用户：发行版默认用户为 `root` 时，普通工具本身即具 `root` 权限。
+- Windows interop 与 `/mnt/*`：`ssh_search`、超时清理与后台任务会过滤掉 `9p`/`drvfs` 挂载目录；`ssh_exec` 保留发行版默认 `PATH`。
+- DrvFs 原子写：位于 `/mnt/*` 且不支持硬链和 `renameat2(RENAME_NOREPLACE)` 的文件系统上，新建或 `create_only` 写入严格报 `ATOMIC_UNSUPPORTED`，不会静默覆盖。
+- WSL2 空闲休眠：若所有 WSL 会话退出触发空闲休眠或执行 `wsl --shutdown`，后台 `ssh_job_start` 任务会终止并变为 `lost`。MCP 关闭会话时绝不调用 `wsl --shutdown`/`--terminate`。
+
+## 环境变量说明
+
+| 变量名 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `SSH_HOST` | 三选一 | - | SSH 主机名或 IP（与 `SSH_HOST_ALIAS`、`WSL_DISTRO` 互斥） |
+| `SSH_HOST_ALIAS` | 三选一 | - | 本机 `~/.ssh/config` 目标别名（与 `SSH_HOST`、`WSL_DISTRO` 互斥） |
+| `WSL_DISTRO` | 三选一 | - | 本地 WSL 发行版名或 `*`（默认发行版）；与 `SSH_HOST`、`SSH_HOST_ALIAS`、`SSH_USER` 互斥 |
+| `WSL_USER` | 否 | 发行版默认 | WSL Linux 用户名（仅与 `WSL_DISTRO` 配合使用） |
+| `SSH_USER` | SSH 直连 | 别名 `User` / 本机用户 | SSH 登录用户（WSL 模式禁止设置，改用 `WSL_USER`） |
+| `REMOTE_PROJECT_ROOT` | 是 | - | 目标 Linux POSIX 绝对路径（如 `/srv/project`；不可填 `D:\...` 或 `\\wsl.localhost\...`） |
+| `SSH_PORT` | 否 | `22` | SSH 端口 1–65535（WSL 模式忽略） |
+| `SSH_KNOWN_HOSTS` | 否 | `~/.ssh/known_hosts` | 严格校验的 OpenSSH 公钥文件（WSL 模式忽略） |
+| `SSH_KEY_PATH` | 否 | - | 私钥路径；省略则使用 AsyncSSH 默认密钥与 agent（WSL 模式忽略） |
+| `SSH_KEY_PASSPHRASE` | 否 | - | 私钥口令（WSL 模式忽略且不载入内存） |
+| `SSH_PASSWORD` | 否 | - | 仅用于 SSH 登录，绝不传给 `sudo`（WSL 模式忽略且不载入内存） |
+| `SSH_KEEPALIVE_INTERVAL` | 否 | `30` | SSH 心跳秒数（WSL 模式忽略） |
+| `SSH_MAX_CONCURRENT_EXEC` | 否 | `4` | 最大并发前台执行数 |
+| `SSH_COMMAND_BLACKLIST` | 否 | `[]` | Python 正则 JSON 数组，在打开会话前拦截 `ssh_exec`/`ssh_job_start`（`COMMAND_BLOCKED`；防误操作而非沙箱） |
+| `SSH_MAX_OUTPUT_CHARS` | 否 | `20000` | `ssh_exec` 单流预览和 `ssh_read_file` 正文上限 |
+| `SSH_TARGET_NAME` | 否 | 自动生成 | 常规响应中的目标展示标签（不会覆盖 `ssh_sudo_exec` 审批窗显示的真实目标） |
+| `SSH_MCP_COMPAT_FULL_CONTENT` | 否 | `false` | 设为 `1`/`true` 时在 `content` 文本中也输出完整 JSON |
+| `SSH_MCP_LOG_LEVEL` | 否 | `INFO` | 写往 `stderr` 的日志级别（`DEBUG` 会记录完整命令与搜索词） |
+| `SSH_MCP_ENABLE_SUDO` | 否 | 关闭 | 仅在可信 MCP 客户端进程环境设 `1` 生效（dotenv 无法启用） |
+
+## MCP 工具一览
+
+SSH 与 WSL 模式共用全部 `ssh_*` 工具名。响应默认在 `structuredContent` 返回完整结构、在 `content` 返回简短摘要，并回显 `request_id` 与 `target`。
+
+| 工具 | 签名 | 用途 |
+| --- | --- | --- |
+| `ssh_exec` | `(command, cwd=".", timeout=30)` | 在独立 `setsid` 进程组执行非交互命令，超时/取消发 `TERM`/`KILL` 清理 |
+| `ssh_output` | `(output_id, stream="stdout", offset=0, length=8000)` | 分页读取截断后的 `ssh_exec` 缓存（单流前 200k 字符，保留最近 8 次） |
+| `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False)` | 字面量搜索，优先 `rg`、回退 `git grep`，遵循忽略规则 |
+| `ssh_ls` | `(rel_path=".", max_entries=100)` | 列出目录直接子项（1–500），返回类型、大小与 `skipped_entries` 统计 |
+| `ssh_read_file` | `(rel_path, start_line=1, end_line=200)` | 分块读取指定行区间，同时返回全文件 `sha256` 与 `total_lines` |
+| `ssh_write_file` | `(rel_path, content, expected_sha256=None, create_only=False)` | 经同目录 `0o600` 临时文件原子写入，支持 SHA-256 防并发与 `create_only` |
+| `ssh_patch_file` | `(rel_path, edits, expected_sha256)` | 原子应用有序唯一文本替换并返回零上下文 Unified Diff 预览 |
+| `ssh_job_start` | `(command, cwd=".")` | 启动持久后台任务（记录存于 `~/.ghosthand-jobs/`，0700/0600，保留前 256 KiB 日志） |
+| `ssh_job_status` | `(job_id, offset=0, length=8000)` | 查询状态（`running`/`exited`/`killed`/`lost`）、退出码与脱敏分页日志 |
+| `ssh_job_kill` | `(job_id)` | 请求监护进程核验身份后向任务组发 `TERM` -> `KILL` |
+| `ssh_sudo_exec` | `(argv, cwd=".", timeout=30)` | 可选（需 `SSH_MCP_ENABLE_SUDO=1`）：经 Windows 桌面逐次审批后执行一次 root 命令 |
+
+关键契约：
+- 去噪与脱敏：`ssh_exec`、`ssh_sudo_exec` 与 `ssh_job_status` 自动移除 ANSI CSI/OSC 控制序列、折叠 CR 进度重绘（前台工具），并遮盖标准 PEM 私钥块及常见凭据赋值（`PASSWORD`、`SECRET`、`*_API_KEY`、`GITHUB_TOKEN`、`Bearer `）。
+- 结构化错误：错误统一返回 `error_code`、`message` 和 `details`，涵盖配置与连接（`CONFIG_MISSING`、`CONFIG_INVALID`、`CONNECTION_FAILED`、`AUTH_FAILED`、`HOST_KEY_FAILED`）、路径与文件（`INVALID_ARGUMENT`、`PATH_OUTSIDE_ROOT`、`PATH_NOT_FOUND`、`PERMISSION_DENIED`、`SHA256_CONFLICT`、`TARGET_EXISTS`、`PATCH_MATCH_FAILED`、`ATOMIC_UNSUPPORTED`、`IO_ERROR`）、执行与任务（`TIMEOUT`、`EXEC_START_FAILED`、`COMMAND_BLOCKED`、`SEARCH_BACKEND_MISSING`、`OUTPUT_NOT_FOUND`、`JOB_NOT_FOUND`、`JOB_UNAVAILABLE`）及审批（`SUDO_DISABLED`、`SUDO_BUSY`、`SUDO_NOT_STARTED`、`APPROVAL_CANCELLED`、`APPROVAL_TIMEOUT`、`APPROVAL_UNAVAILABLE`）。
+
+## 提权与桌面审批（`sudo`）
+
+- 固定无人值守操作：由管理员在目标机为固定封装脚本配置精确 `NOPASSWD` sudoers 规则，Agent 通过 `ssh_exec` 调用 `sudo -n`。
+- 临时 root 命令（`ssh_sudo_exec`）：在带 `tkinter` 的交互式 Windows 桌面下，于 MCP 客户端进程环境设置 `SSH_MCP_ENABLE_SUDO=1`。Agent 提交绝对路径 `argv` 数组，本机弹窗（自动跟随 Windows 深色/浅色主题）显示真实目标（`user@host:port` 或 `wsl:<user>@<distro>`）、`cwd`、`argv` 和超时供人工核对。
+  - 普通用户：使用 `/usr/bin/sudo -k -S` 随机提示令牌与 `/bin/dash` 放行门控（已在 Ubuntu 22.04、`!use_pty`、单密码 `pam_unix`、无首次 lecture 下验证；不支持 MFA/PTY 交互）。
+  - WSL 默认 `root`（`uid=0`）：仍需在 Windows 窗口人工点击批准（隐藏密码框、初始焦点在 Cancel、禁用回车误批准），随后经 `/bin/sh` 门控直接执行。
+  - 返回 `process_state=unknown`、超时或取消后，请先通过只读命令核查目标状态再决定是否重试。
+
+| 深色主题 | 浅色主题 |
+| --- | --- |
+| ![Ghosthand Windows sudo 审批弹窗（深色主题）](docs/images/sudo-approval-dark.png) | ![Ghosthand Windows sudo 审批弹窗（浅色主题）](docs/images/sudo-approval-light.png) |
+
+## 本地校验与测试
+
+```powershell
+.\.venv\Scripts\python.exe -m compileall -q server.py ghosthand tests
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+在装有 WSL2（如 `Ubuntu-22.04`）的 Windows 主机上可开启真实集成测试：
+
+```powershell
+# 原生 WSL 端到端 MCP 测试（无需 sshd）
+$env:GHOSTHAND_TEST_WSL='Ubuntu-22.04'
+.\.venv\Scripts\python.exe -m pytest -q tests/test_wsl_linux.py
+
+# 隔离 Linux SSH + sudo/PAM 测试（需 sudo、sshd、openssl、nc、unshare）
+$env:GHOSTHAND_SUDO_TEST_WSL='Ubuntu-22.04'
+.\.venv\Scripts\python.exe -m pytest -q tests/test_sudo_linux.py
+```
+
+## 许可证
+
+[MIT License](LICENSE)

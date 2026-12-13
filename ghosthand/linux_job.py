@@ -19,6 +19,7 @@ LOG_LIMIT = 256 * 1024
 
 
 def identity(pid: int, *, live: bool = False) -> list[int] | None:
+    # Split after the last ') ' because comm can contain spaces/parens; return (pid, pgrp, sid, starttime) to guard against PID reuse.
     try:
         fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
     except (FileNotFoundError, ProcessLookupError):
@@ -29,6 +30,7 @@ def identity(pid: int, *, live: bool = False) -> list[int] | None:
 
 
 def save(directory: Path, record: dict[str, Any]) -> None:
+    # Atomic write-and-replace so concurrent status polls never read a partial state file.
     tmp = directory / "state.tmp"
     tmp.write_text(json.dumps(record))
     tmp.replace(directory / "state")
@@ -41,6 +43,7 @@ def inspect(directory: Path) -> dict[str, Any]:
         or identity(record["monitor"][0], live=True) != record["monitor"]
         or identity(record["leader"][0]) != record["leader"]
     ):
+        # Re-read state once before marking lost in case the monitor just recorded a normal exit.
         latest = json.loads((directory / "state").read_bytes())
         if latest["state"] != "running":
             return latest
@@ -49,6 +52,7 @@ def inspect(directory: Path) -> dict[str, Any]:
 
 
 def supervise(directory: Path, command: str, ready: int, job_umask: int) -> None:
+    # Detach into a fresh session with stdio on /dev/null so the monitor survives SSH/WSL channel teardown.
     os.setsid()
     with open(os.devnull, "r+b") as null:
         for fd in (0, 1, 2):
@@ -66,6 +70,7 @@ def supervise(directory: Path, command: str, ready: int, job_umask: int) -> None
         pipe = child.stdout.fileno()
         os.set_blocking(pipe, False)
         leader = identity(child.pid)
+        # Verify child became its own pgrp and session leader (pid == pgrp == sid) so killpg targets only this job.
         assert leader and leader[:3] == [child.pid] * 3
         record: dict[str, Any] = {
             "state": "running",
@@ -77,6 +82,7 @@ def supervise(directory: Path, command: str, ready: int, job_umask: int) -> None
             "boot": Path("/proc/sys/kernel/random/boot_id").read_text(),
         }
         save(directory, record)
+        # Unblock ssh_job_start only after initial state is persisted on disk.
         with suppress(BrokenPipeError):
             os.write(ready, b"1")
         os.close(ready)
@@ -135,6 +141,7 @@ def supervise(directory: Path, command: str, ready: int, job_umask: int) -> None
                 if current["state"] != "running" or current["leader"] != leader:
                     record["state"] = "lost"
                     break
+                # Two-phase stop: SIGTERM first, escalate to SIGKILL after 1s, mark lost if still alive 1s later.
                 try:
                     os.killpg(
                         child.pid,
@@ -153,6 +160,7 @@ def supervise(directory: Path, command: str, ready: int, job_umask: int) -> None
 
 def main() -> None:
     request = json.load(sys.stdin)
+    # Lock down job metadata/logs to 0700/0600, then restore original umask inside the spawned child.
     job_umask = os.umask(0o077)
     base = Path.home() / ".ghosthand-jobs"
     project = base / hashlib.sha256(os.fsencode(request["root"])).hexdigest()
@@ -162,6 +170,7 @@ def main() -> None:
         elif not path.exists():
             print(json.dumps({"error": "JOB_NOT_FOUND"}))
             return
+        # Refuse symlinked, non-owned, or group/world-accessible job store directories.
         info = path.lstat()
         if (
             not stat.S_ISDIR(info.st_mode)
@@ -173,6 +182,7 @@ def main() -> None:
     action = request["action"]
     if action == "start":
         os.chdir(request["cwd"])
+        # Re-verify cwd after chdir to catch TOCTOU symlink swaps outside REMOTE_PROJECT_ROOT.
         if not Path.cwd().is_relative_to(request["root"]):
             raise ValueError("cwd moved outside project")
         directory.mkdir()
@@ -182,6 +192,7 @@ def main() -> None:
             try:
                 supervise(directory, request["command"], writer, job_umask)
             finally:
+                # Bypass parent stdio flushing and atexit handlers in the forked monitor.
                 os._exit(0)
         os.close(writer)
         if not os.read(reader, 1):

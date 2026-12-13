@@ -96,3 +96,167 @@ async def test_lazy_settings_retry_and_cache(project_env, monkeypatch, remote):
     await asyncio.gather(*(project.ssh_exec("true") for _ in range(4)))
     assert load_settings.call_count == 2
     connect.assert_awaited_once()
+
+
+def test_wsl_settings_explicit_default_and_empty_override(project_env, monkeypatch):
+    (project_env / ".env").write_text(
+        "WSL_DISTRO=Ubuntu-22.04\nREMOTE_PROJECT_ROOT=/home/dev/app\n",
+        encoding="utf-8",
+    )
+    settings = Settings.from_env()
+    assert settings.is_wsl
+    assert settings.wsl_distro == "Ubuntu-22.04"
+    assert settings.wsl_user is None
+    assert settings.target == "wsl:Ubuntu-22.04"
+    assert settings.root == PurePosixPath("/home/dev/app")
+
+    monkeypatch.setenv("WSL_DISTRO", "*")
+    monkeypatch.setenv("WSL_USER", "alice")
+    default_settings = Settings.from_env()
+    assert default_settings.is_wsl
+    assert default_settings.wsl_distro == "*"
+    assert default_settings.wsl_user == "alice"
+    assert default_settings.target == "wsl:alice@*"
+
+    monkeypatch.delenv("WSL_DISTRO")
+    monkeypatch.delenv("WSL_USER")
+    (project_env / ".ghosthand.env").write_text(
+        "WSL_DISTRO=\nSSH_HOST=ssh.example\nSSH_USER=dev\n",
+        encoding="utf-8",
+    )
+    switched = Settings.from_env()
+    assert not switched.is_wsl
+    assert switched.wsl_distro is None
+    assert switched.host == "ssh.example"
+    assert switched.target == "dev@ssh.example:22"
+
+
+def test_wsl_settings_ignores_ssh_credentials_and_keeps_shared_policies(
+    project_env, monkeypatch
+):
+    monkeypatch.setenv("WSL_DISTRO", "Ubuntu-22.04")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    monkeypatch.setenv("SSH_PORT", "not-an-int")
+    monkeypatch.setenv("SSH_KEEPALIVE_INTERVAL", "-99")
+    monkeypatch.setenv("SSH_KNOWN_HOSTS", "/nonexistent/known_hosts")
+    monkeypatch.setenv("SSH_KEY_PATH", "/nonexistent/id_ed25519")
+    monkeypatch.setenv("SSH_KEY_PASSPHRASE", "never-load-passphrase")
+    monkeypatch.setenv("SSH_PASSWORD", "never-load-password")
+    monkeypatch.setenv("SSH_COMMAND_BLACKLIST", '["rm -rf /"]')
+    monkeypatch.setenv("SSH_MAX_CONCURRENT_EXEC", "6")
+    monkeypatch.setenv("SSH_MAX_OUTPUT_CHARS", "5000")
+    monkeypatch.setenv("SSH_TARGET_NAME", "local-wsl")
+    monkeypatch.setenv("SSH_MCP_COMPAT_FULL_CONTENT", "true")
+
+    settings = Settings.from_env()
+    assert settings.is_wsl
+    assert settings.key is None
+    assert settings.key_passphrase is None
+    assert settings.password is None
+    assert settings.max_concurrent_exec == 6
+    assert settings.output_limit == 5000
+    assert settings.target == "local-wsl"
+    assert settings.compat_full_content is True
+    assert len(settings.command_blacklist) == 1
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "expected_snippet"),
+    [
+        ({"SSH_HOST": "example.com"}, "SSH_HOST"),
+        ({"SSH_HOST_ALIAS": "app"}, "SSH_HOST_ALIAS"),
+        ({"SSH_USER": "dev"}, "WSL_USER"),
+    ],
+)
+def test_wsl_settings_mutual_exclusion(
+    project_env, monkeypatch, extra_env, expected_snippet
+):
+    monkeypatch.setenv("WSL_DISTRO", "Ubuntu-22.04")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    for key, value in extra_env.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"
+    assert expected_snippet in str(error.value)
+
+
+def test_wsl_user_without_distro_rejected(project_env, monkeypatch):
+    monkeypatch.setenv("SSH_HOST", "example.com")
+    monkeypatch.setenv("SSH_USER", "dev")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    monkeypatch.setenv("WSL_USER", "alice")
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"
+
+
+@pytest.mark.parametrize(
+    "bad_distro",
+    [
+        "-Ubuntu",
+        "Ubuntu 22.04",
+        "Ubuntu\t22",
+        "Ubuntu\x07",
+        "Ubuntu/22",
+        "Ubuntu\\22",
+        "Ubuntu:22",
+        "Ubuntu*",
+        "Ubuntu?",
+        'Ubuntu"',
+        "Ubuntu<22>",
+        "Ubuntu|22",
+    ],
+)
+def test_wsl_invalid_distro_names(project_env, monkeypatch, bad_distro):
+    monkeypatch.setenv("WSL_DISTRO", bad_distro)
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"
+
+
+@pytest.mark.parametrize(
+    "bad_user",
+    [
+        "-root",
+        "0user",
+        "alice bob",
+        "alice:root",
+        "alice/bob",
+        "alice\\bob",
+        "a" * 65,
+    ],
+)
+def test_wsl_invalid_user_names(project_env, monkeypatch, bad_user):
+    monkeypatch.setenv("WSL_DISTRO", "Ubuntu-22.04")
+    monkeypatch.setenv("WSL_USER", bad_user)
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"
+
+
+@pytest.mark.parametrize(
+    "bad_root",
+    [
+        r"D:\project",
+        "D:/project",
+        r"\\wsl.localhost\Ubuntu-22.04\home\dev",
+    ],
+)
+def test_wsl_rejects_windows_root_with_clear_hint(project_env, monkeypatch, bad_root):
+    monkeypatch.setenv("WSL_DISTRO", "Ubuntu-22.04")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", bad_root)
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"
+    assert "WSL" in str(error.value)
+
+
+def test_wsl_missing_root_reports_config_missing(project_env, monkeypatch):
+    monkeypatch.setenv("WSL_DISTRO", "Ubuntu-22.04")
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_MISSING"
+    assert "REMOTE_PROJECT_ROOT" in str(error.value)

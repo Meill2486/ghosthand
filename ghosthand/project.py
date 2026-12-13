@@ -1,3 +1,5 @@
+"""Session lifecycle, lock coordination, and MCP tool entrypoints for a remote project."""
+
 from __future__ import annotations
 
 import asyncio
@@ -15,10 +17,19 @@ import asyncssh
 from pydantic import Field
 
 from . import remote_exec, remote_files, remote_jobs, sudo
-from .errors import MISSING_PATH, RECONNECT_ERRORS, GhosthandError
+from .backend import RemoteConnection, RemoteFileSystem
+from .errors import (
+    FS_ERRORS,
+    MISSING_PATH,
+    NOT_A_DIRECTORY,
+    PERMISSION_ERRORS,
+    RECONNECT_ERRORS,
+    GhosthandError,
+)
 from .exec_output import OUTPUT_PAGE_CHARS, OutputCache
 from .settings import Settings
 from .ssh_config import Endpoint
+from .wsl_backend import open_wsl_session
 
 logger = logging.getLogger("ghosthand-mcp")
 
@@ -26,20 +37,25 @@ T = TypeVar("T")
 
 
 class SSHProject:
-    """Single multiplexed AsyncSSH connection + persistent SFTP channel scoped to REMOTE_PROJECT_ROOT."""
+    """Single multiplexed SSH/WSL session + persistent filesystem channel scoped to REMOTE_PROJECT_ROOT."""
 
     def __init__(self, settings: Settings | None = None):
         if settings is not None:
             self.settings = settings
+        # Lock order: _write_lock / _sudo_slot -> _connection_lock (never acquire in reverse).
         self._connection_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+        # Opt-in from process env only (never project .env) so untrusted repos cannot enable sudo.
         self.sudo_enabled = os.environ.get("SSH_MCP_ENABLE_SUDO") == "1"
         self._sudo_slot = asyncio.Lock()
-        self._connection: asyncssh.SSHClientConnection | None = None
+        self._connection: RemoteConnection | None = None
         self._jumps: list[asyncssh.SSHClientConnection] = []
-        self._sftp: asyncssh.SFTPClient | None = None
+        self._sftp: RemoteFileSystem | None = None
         self._root: PurePosixPath | None = None
+        self._resolved_target: str | None = None
+        self._resolved_wsl: tuple[str, str, int] | None = None
         self.outputs = OutputCache()
+        # Bounded (8-entry) append-only raw log prefix cache shared across ssh_job_status polls.
         self._job_logs: dict[str, bytes] = {}
 
     @cached_property
@@ -50,6 +66,21 @@ class SSHProject:
     def _exec_slots(self) -> asyncio.Semaphore:
         return asyncio.Semaphore(self.settings.max_concurrent_exec)
 
+    def _effective_target(self, cfg: Settings | None = None) -> str | None:
+        # Inspect __dict__ to avoid triggering lazy Settings.from_env() during error formatting.
+        cfg = cfg if cfg is not None else self.__dict__.get("settings")
+        if cfg is None:
+            return None
+        if cfg.target_name:
+            return cfg.target_name
+        return self._resolved_target or cfg.target
+
+    def _with_target(self, result: dict[str, Any]) -> dict[str, Any]:
+        target = self._effective_target()
+        if target is not None:
+            result["target"] = target
+        return result
+
     def _request_details(
         self, location: str, path: Any, *, load: bool = False
     ) -> dict[str, Any]:
@@ -57,7 +88,7 @@ class SSHProject:
         if load and cfg is None:
             with suppress(GhosthandError, OSError):
                 cfg = self.settings
-        target = cfg.target if cfg else None
+        target = self._effective_target(cfg)
         return {"request_id": uuid4().hex[:12], "target": target, location: path}
 
     @asynccontextmanager
@@ -65,19 +96,30 @@ class SSHProject:
         self, location: str, path: str
     ) -> AsyncGenerator[dict[str, Any]]:
         details = self._request_details(location, path)
+
+        def current_details() -> dict[str, Any]:
+            target = self._effective_target()
+            if target is not None:
+                details["target"] = target
+            return details
+
         try:
-            details["target"] = self.settings.target
+            details["target"] = self._effective_target(self.settings)
             yield details
         except GhosthandError as exc:
-            exc.details = {**details, **exc.details}
+            exc.details = {**current_details(), **exc.details}
             raise
-        except MISSING_PATH + (asyncssh.SFTPNotADirectory,) as exc:
+        except MISSING_PATH + NOT_A_DIRECTORY as exc:
             raise GhosthandError(
-                "PATH_NOT_FOUND", "File or directory does not exist", **details
+                "PATH_NOT_FOUND",
+                "File or directory does not exist",
+                **current_details(),
             ) from exc
         except asyncssh.HostKeyNotVerifiable as exc:
             raise GhosthandError(
-                "HOST_KEY_FAILED", "SSH host key verification failed", **details
+                "HOST_KEY_FAILED",
+                "SSH host key verification failed",
+                **current_details(),
             ) from exc
         except (
             asyncssh.PermissionDenied,
@@ -87,23 +129,27 @@ class SSHProject:
             raise GhosthandError(
                 "AUTH_FAILED",
                 "SSH authentication or private key loading failed",
-                **details,
+                **current_details(),
             ) from exc
-        except asyncssh.SFTPPermissionDenied as exc:
+        except PERMISSION_ERRORS as exc:
             raise GhosthandError(
-                "PERMISSION_DENIED", "Remote file access denied", **details
+                "PERMISSION_DENIED",
+                "Remote file access denied",
+                **current_details(),
             ) from exc
         except asyncio.TimeoutError as exc:
             raise GhosthandError(
-                "TIMEOUT", "SSH operation timed out", **details
+                "TIMEOUT", "SSH operation timed out", **current_details()
             ) from exc
         except RECONNECT_ERRORS + (asyncssh.ChannelOpenError,) as exc:
             raise GhosthandError(
-                "CONNECTION_FAILED", "SSH connection or channel failed", **details
+                "CONNECTION_FAILED",
+                "SSH connection or channel failed",
+                **current_details(),
             ) from exc
-        except (asyncssh.SFTPError, OSError) as exc:
+        except FS_ERRORS as exc:
             raise GhosthandError(
-                "IO_ERROR", "Remote file operation failed", **details
+                "IO_ERROR", "Remote file operation failed", **current_details()
             ) from exc
 
     async def _close(self) -> None:
@@ -111,9 +157,13 @@ class SSHProject:
         self._sftp = None
         self._connection = None
         self._root = None
-        connections, self._jumps = self._jumps, []
+        self._resolved_target = None
+        self._resolved_wsl = None
+        connections: list[RemoteConnection] = [*self._jumps]
+        self._jumps = []
         if connection is not None:
             connections.append(connection)
+        # Close target before jump tunnels; shield teardown so cancellation cannot leak connections/subprocesses.
         connections.reverse()
         with anyio.CancelScope(shield=True):
             if sftp is not None:
@@ -133,6 +183,7 @@ class SSHProject:
         self, endpoint: Endpoint, *, target: bool
     ) -> asyncssh.SSHClientConnection:
         cfg = self.settings
+        # Disable ~/.ssh/config re-parsing, ambient forwarding, and GSS/X.509; client_keys=() keeps AsyncSSH default key discovery when no explicit key is configured.
         connect_kwargs: dict[str, Any] = {
             "port": endpoint.port,
             "username": endpoint.user,
@@ -148,6 +199,7 @@ class SSHProject:
         }
         if self._jumps:
             connect_kwargs["tunnel"] = self._jumps[-1]
+        # Isolate target password/passphrase so jump hops never receive target credentials.
         if target:
             if cfg.key_passphrase:
                 connect_kwargs["passphrase"] = cfg.key_passphrase
@@ -162,6 +214,7 @@ class SSHProject:
         try:
             if endpoint.port != 22:
                 # AsyncSSH normally retries a missing port-specific key against port 22.
+                # shortcut: calls private _match to enforce exact [host]:port lookup, replace if AsyncSSH adds a strict option.
                 connect_kwargs["known_hosts"] = asyncssh.read_known_hosts(
                     cfg.known_hosts
                 )._match
@@ -189,9 +242,7 @@ class SSHProject:
     @asynccontextmanager
     async def _session(
         self,
-    ) -> AsyncGenerator[
-        tuple[asyncssh.SSHClientConnection, asyncssh.SFTPClient, PurePosixPath]
-    ]:
+    ) -> AsyncGenerator[tuple[RemoteConnection, RemoteFileSystem, PurePosixPath]]:
         async with self._connection_lock:
             if (
                 self._connection is None
@@ -201,33 +252,64 @@ class SSHProject:
             ):
                 await self._close()
                 cfg = self.settings
-                target = Endpoint(
-                    cfg.host,
-                    cfg.user,
-                    cfg.port,
-                    (cfg.key,) if cfg.key else cfg.identity_files,
-                )
                 try:
-                    for jump in cfg.jumps:
-                        self._jumps.append(await self._connect(jump, target=False))
-                    self._connection = await self._connect(target, target=True)
-                    self._sftp = await self._connection.start_sftp_client()
-                    self._root = PurePosixPath(await self._sftp.realpath(str(cfg.root)))
-                    if not self._root.is_absolute() or not await self._sftp.isdir(
-                        str(self._root)
-                    ):
-                        raise GhosthandError(
-                            "PATH_NOT_FOUND",
-                            "REMOTE_PROJECT_ROOT must resolve to a directory",
+                    if cfg.is_wsl:
+                        if os.name != "nt":
+                            raise GhosthandError(
+                                "CONFIG_INVALID",
+                                "WSL targets are only supported when running on Windows",
+                            )
+                        wsl_conn, wsl_fs, wsl_root = await open_wsl_session(cfg)
+                        self._connection = wsl_conn
+                        self._sftp = wsl_fs
+                        self._root = wsl_root
+                        self._resolved_wsl = (
+                            wsl_conn.resolved_distro,
+                            wsl_conn.resolved_user,
+                            wsl_conn.resolved_uid,
                         )
+                        self._resolved_target = (
+                            f"wsl:{wsl_conn.resolved_user}@{wsl_conn.resolved_distro}"
+                        )
+                    else:
+                        target = Endpoint(
+                            cfg.host,
+                            cfg.user,
+                            cfg.port,
+                            (cfg.key,) if cfg.key else cfg.identity_files,
+                        )
+                        for jump in cfg.jumps:
+                            self._jumps.append(await self._connect(jump, target=False))
+                        ssh_conn = await self._connect(target, target=True)
+                        self._connection = ssh_conn
+                        sftp_client = await ssh_conn.start_sftp_client()
+                        self._sftp = sftp_client
+                        ssh_root = PurePosixPath(
+                            await sftp_client.realpath(str(cfg.root))
+                        )
+                        self._root = ssh_root
+                        if not ssh_root.is_absolute() or not await sftp_client.isdir(
+                            str(ssh_root)
+                        ):
+                            raise GhosthandError(
+                                "PATH_NOT_FOUND",
+                                "REMOTE_PROJECT_ROOT must resolve to a directory",
+                            )
                 except BaseException:
+                    # Tear down partial jump chains or bootstrapped WSL agents on error or cancellation.
                     await self._close()
                     raise
+            assert (
+                self._connection is not None
+                and self._sftp is not None
+                and self._root is not None
+            )
             connection, sftp, root = self._connection, self._sftp, self._root
         try:
             yield connection, sftp, root
         except RECONNECT_ERRORS:
             async with self._connection_lock:
+                # Only close if no concurrent caller has already replaced the broken session.
                 if self._connection is connection:
                     await self._close()
             raise
@@ -235,7 +317,7 @@ class SSHProject:
     async def _run_idempotent(
         self,
         operation: Callable[
-            [asyncssh.SSHClientConnection, asyncssh.SFTPClient, PurePosixPath],
+            [RemoteConnection, RemoteFileSystem, PurePosixPath],
             Awaitable[T],
         ],
     ) -> T:
@@ -255,19 +337,23 @@ class SSHProject:
     ) -> dict[str, Any]:
         """Run a non-interactive shell command; use ssh_output when an output_id is returned."""
         async with self._request("cwd", cwd) as details:
-            return await remote_exec.execute(self, details, command, cwd, timeout)
+            return self._with_target(
+                await remote_exec.execute(self, details, command, cwd, timeout)
+            )
 
     async def ssh_job_start(self, command: str, cwd: str = ".") -> dict[str, Any]:
         """Explicitly start a persistent background shell job. Never retry automatically."""
         async with self._request("cwd", cwd) as details:
-            return await remote_jobs.perform(
-                self._session(),
-                self.settings,
-                details,
-                "start",
-                uuid4().hex,
-                command=command,
-                cwd=cwd,
+            return self._with_target(
+                await remote_jobs.perform(
+                    self._session(),
+                    self.settings,
+                    details,
+                    "start",
+                    uuid4().hex,
+                    command=command,
+                    cwd=cwd,
+                )
             )
 
     async def ssh_job_status(
@@ -275,22 +361,26 @@ class SSHProject:
     ) -> dict[str, Any]:
         """Read job state and merged redacted log by character offset. Poll using next_offset."""
         async with self._request("job_id", job_id) as details:
-            return await remote_jobs.perform(
-                self._session(),
-                self.settings,
-                details,
-                "status",
-                job_id,
-                log_prefixes=self._job_logs,
-                offset=offset,
-                length=length,
+            return self._with_target(
+                await remote_jobs.perform(
+                    self._session(),
+                    self.settings,
+                    details,
+                    "status",
+                    job_id,
+                    log_prefixes=self._job_logs,
+                    offset=offset,
+                    length=length,
+                )
             )
 
     async def ssh_job_kill(self, job_id: str) -> dict[str, Any]:
         """Request verified group termination. Check status after uncertain delivery."""
         async with self._request("job_id", job_id) as details:
-            return await remote_jobs.perform(
-                self._session(), self.settings, details, "kill", job_id
+            return self._with_target(
+                await remote_jobs.perform(
+                    self._session(), self.settings, details, "kill", job_id
+                )
             )
 
     async def ssh_output(
@@ -305,13 +395,15 @@ class SSHProject:
             page = self.outputs.page(
                 output_id, stream, offset, length, self.settings.output_limit
             )
-            return {**details, **page}
+            return self._with_target({**details, **page})
 
     async def ssh_sudo_exec(
         self, argv: list[str], cwd: str = ".", timeout: int = 30
     ) -> dict[str, Any]:
         async with self._request("cwd", cwd) as details:
-            return await sudo.execute(self, details, argv, cwd, timeout)
+            return self._with_target(
+                await sudo.execute(self, details, argv, cwd, timeout)
+            )
 
     async def ssh_search(
         self,
@@ -322,8 +414,10 @@ class SSHProject:
     ) -> dict[str, Any]:
         """Search literal text. Include hidden files on request while honoring ignore rules."""
         async with self._request("path", sub_path) as details:
-            return await remote_exec.search(
-                self, details, pattern, sub_path, max_results, include_hidden
+            return self._with_target(
+                await remote_exec.search(
+                    self, details, pattern, sub_path, max_results, include_hidden
+                )
             )
 
     async def ssh_ls(
@@ -331,8 +425,8 @@ class SSHProject:
     ) -> dict[str, Any]:
         """List immediate SFTP directory entries with project-relative paths and types."""
         async with self._request("path", rel_path) as details:
-            return await remote_files.list_directory(
-                self, details, rel_path, max_entries
+            return self._with_target(
+                await remote_files.list_directory(self, details, rel_path, max_entries)
             )
 
     async def ssh_read_file(
@@ -340,8 +434,10 @@ class SSHProject:
     ) -> dict[str, Any]:
         """Read a 1-based inclusive range with capped content and full-file SHA-256 and line count."""
         async with self._request("path", rel_path) as details:
-            return await remote_files.read_file(
-                self, details, rel_path, start_line, end_line
+            return self._with_target(
+                await remote_files.read_file(
+                    self, details, rel_path, start_line, end_line
+                )
             )
 
     async def ssh_write_file(
@@ -353,13 +449,15 @@ class SSHProject:
     ) -> dict[str, Any]:
         """Write UTF-8 atomically with optional SHA-256 or create-only protection."""
         async with self._request("path", rel_path) as details:
-            return await remote_files.update_file(
-                self,
-                details,
-                rel_path,
-                content.encode("utf-8"),
-                expected_sha256,
-                create_only,
+            return self._with_target(
+                await remote_files.update_file(
+                    self,
+                    details,
+                    rel_path,
+                    content.encode("utf-8"),
+                    expected_sha256,
+                    create_only,
+                )
             )
 
     async def ssh_patch_file(
@@ -370,6 +468,8 @@ class SSHProject:
     ) -> dict[str, Any]:
         """Atomically apply ordered unique text replacements to an existing UTF-8 file matching the required SHA-256."""
         async with self._request("path", rel_path) as details:
-            return await remote_files.update_file(
-                self, details, rel_path, edits, expected_sha256, False
+            return self._with_target(
+                await remote_files.update_file(
+                    self, details, rel_path, edits, expected_sha256, False
+                )
             )

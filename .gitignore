@@ -3,6 +3,8 @@
 /.vscode/
 /.idea/
 /.openidea/
+/.winc/
+/AGENTS.override.md
 
 # Python 环境、缓存与构建产物
 .venv/

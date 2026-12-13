@@ -65,6 +65,7 @@ class Review:
     timeout: str
     argv: tuple[str, ...]
     raw: str
+    require_password: bool = True
 
 
 def parse_payload(payload: bytes) -> Review:
@@ -79,15 +80,26 @@ def parse_payload(payload: bytes) -> Review:
         value = data.get(key)
         return value if isinstance(value, str) and value else "—"
 
-    host = field("host")
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    user, port = data.get("user"), data.get("port")
-    target = f"{user}@{host}" if isinstance(user, str) and user else host
-    if type(port) is int and 1 <= port <= 65535:
-        target = f"{target}:{port}"
+    user = data.get("user")
+    wsl_distro = data.get("wsl_distro")
+    if isinstance(wsl_distro, str) and wsl_distro:
+        target = (
+            f"wsl:{user}@{wsl_distro}"
+            if isinstance(user, str) and user
+            else f"wsl:{wsl_distro}"
+        )
+    else:
+        host = field("host")
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = data.get("port")
+        target = f"{user}@{host}" if isinstance(user, str) and user else host
+        # Use exact type check because isinstance(True, int) is True in Python.
+        if type(port) is int and 1 <= port <= 65535:
+            target = f"{target}:{port}"
     timeout = data.get("timeout_seconds")
     argv = data.get("argv")
+    require_password = data.get("require_password") is not False
     return Review(
         target=target,
         run_as=field("run_as"),
@@ -99,6 +111,7 @@ def parse_payload(payload: bytes) -> Review:
         raw=json.dumps(decoded, ensure_ascii=True, indent=2)
         if isinstance(decoded, dict)
         else "\n".join(visible_line(line) for line in raw.split("\n")),
+        require_password=require_password,
     )
 
 
@@ -115,6 +128,7 @@ def format_command(argv: tuple[str, ...]) -> tuple[str, str]:
 
 
 def valid_password(value: bytes) -> bool:
+    # 127-byte cap stays under sudo's line buffer; NUL/CR/LF would truncate or inject extra stdin lines.
     if not 1 <= len(value) <= 127 or any(c in value for c in (0, 10, 13)):
         return False
     try:
@@ -153,6 +167,7 @@ def show_prompt(review: Review, theme: Literal["light", "dark"]) -> int:
     import tkinter as tk
     from tkinter import font, ttk
 
+    # Withdraw before laying out widgets so the centered window appears without an initial corner flash.
     root = tk.Tk(useTk=False)
     root.loadtk()
     root.withdraw()
@@ -474,60 +489,88 @@ def show_prompt(review: Review, theme: Literal["light", "dark"]) -> int:
     raw_button.pack(side="left")
     render_command(False)
 
-    password_header = tk.Frame(content, bg=background)
-    password_header.pack(fill="x")
-    label(password_header, "Sudo Password", background, text, label_font).pack(
-        side="left"
-    )
-    notice = label(password_header, "", background, colors["red"], small_font)
-    notice.pack(side="right")
-    password_box = tk.Frame(content, bg=colors["input"], highlightthickness=px(1))
-    password_box.pack(fill="x", pady=(px(5), 0))
-    secret = tk.StringVar(root)
-    password = tk.Entry(
-        password_box,
-        textvariable=secret,
-        show="*",
-        exportselection=False,
-        fg=text,
-        bg=colors["input"],
-        insertbackground=text,
-        font=body_font,
-        relief="flat",
-        borderwidth=0,
-        highlightthickness=0,
-    )
-    password.pack(side="left", fill="x", expand=True, padx=px(10), pady=px(8))
+    password: tk.Entry | None = None
+    notice: tk.Label | None = None
+    update_password_border: Callable[[], None] | None = None
 
-    def toggle_password() -> None:
-        hidden = bool(password.cget("show"))
-        password.configure(show="" if hidden else "*")
-        reveal.configure(text="Hide" if hidden else "Show")
-
-    reveal = button(
-        password_box, "Show", toggle_password, colors["input"], muted, colors["input"]
-    )
-    reveal.configure(width=5, padx=0)
-    reveal.pack(side="right", padx=px(4))
-
-    def update_password_border() -> None:
-        color = (
-            colors["red"]
-            if notice.cget("text")
-            else accent
-            if root.focus_get() == password
-            else border
+    if review.require_password:
+        password_header = tk.Frame(content, bg=background)
+        password_header.pack(fill="x")
+        label(password_header, "Sudo Password", background, text, label_font).pack(
+            side="left"
         )
-        password_box.configure(highlightbackground=color, highlightcolor=color)
+        notice = label(password_header, "", background, colors["red"], small_font)
+        notice.pack(side="right")
+        password_box = tk.Frame(content, bg=colors["input"], highlightthickness=px(1))
+        password_box.pack(fill="x", pady=(px(5), 0))
+        secret = tk.StringVar(root)
+        password = tk.Entry(
+            password_box,
+            textvariable=secret,
+            show="*",
+            exportselection=False,
+            fg=text,
+            bg=colors["input"],
+            insertbackground=text,
+            font=body_font,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        password.pack(side="left", fill="x", expand=True, padx=px(10), pady=px(8))
 
-    def clear_error(*_: str) -> None:
-        notice.configure(text="")
-        update_password_border()
+        def toggle_password() -> None:
+            assert password is not None
+            hidden = bool(password.cget("show"))
+            password.configure(show="" if hidden else "*")
+            reveal.configure(text="Hide" if hidden else "Show")
 
-    secret.trace_add("write", clear_error)
-    password.bind("<FocusIn>", lambda _: update_password_border())
-    password.bind("<FocusOut>", lambda _: update_password_border())
-    update_password_border()
+        reveal = button(
+            password_box,
+            "Show",
+            toggle_password,
+            colors["input"],
+            muted,
+            colors["input"],
+        )
+        reveal.configure(width=5, padx=0)
+        reveal.pack(side="right", padx=px(4))
+
+        def _update_border() -> None:
+            assert notice is not None and password is not None
+            color = (
+                colors["red"]
+                if notice.cget("text")
+                else accent
+                if root.focus_get() == password
+                else border
+            )
+            password_box.configure(highlightbackground=color, highlightcolor=color)
+
+        update_password_border = _update_border
+
+        def clear_error(*_: str) -> None:
+            assert notice is not None
+            notice.configure(text="")
+            _update_border()
+
+        secret.trace_add("write", clear_error)
+        password.bind("<FocusIn>", lambda _: _update_border())
+        password.bind("<FocusOut>", lambda _: _update_border())
+        _update_border()
+    else:
+        root_notice = tk.Frame(
+            content, bg=surface, highlightthickness=px(1), highlightbackground=border
+        )
+        root_notice.pack(fill="x")
+        label(
+            root_notice,
+            "Target WSL user is already root; no sudo password is required.",
+            surface,
+            muted,
+            small_font,
+            wrap=px(490),
+        ).pack(fill="x", padx=px(12), pady=px(9))
 
     result = CANCELLED_EXIT_CODE
     deadline = 0.0
@@ -547,7 +590,13 @@ def show_prompt(review: Review, theme: Literal["light", "dark"]) -> int:
         nonlocal result
         if monotonic() >= deadline:
             expire()
+        elif not review.require_password:
+            result = 0
+            close()
         else:
+            assert password is not None and notice is not None
+            assert update_password_border is not None
+            # Encode with surrogatepass so lone surrogates reach valid_password() cleanly instead of crashing Tk.
             value = password.get().encode("utf-8", errors="surrogatepass")
             if valid_password(value):
                 sys.stdout.buffer.write(value)
@@ -563,9 +612,12 @@ def show_prompt(review: Review, theme: Literal["light", "dark"]) -> int:
 
     footer = tk.Frame(content, bg=background)
     footer.pack(fill="x", pady=(px(16), 0))
-    label(footer, "Enter Approve · Esc Cancel", background, muted, small_font).pack(
-        side="left"
+    hint = (
+        "Enter Approve · Esc Cancel"
+        if review.require_password
+        else "Click Approve or Esc Cancel"
     )
+    label(footer, hint, background, muted, small_font).pack(side="left")
     cancel_button = button(footer, "Cancel", close, hover_outline=muted)
     button(
         footer, "Approve & Run Once", approve, accent, colors["primary_text"], accent
@@ -599,7 +651,9 @@ def show_prompt(review: Review, theme: Literal["light", "dark"]) -> int:
         )
         timer_id = root.after(40, tick)
 
-    root.bind("<Return>", lambda _: approve())
+    # Disable Enter-to-approve when uid == 0 (passwordless WSL root) to prevent accidental confirmation on focus steal.
+    if review.require_password:
+        root.bind("<Return>", lambda _: approve())
     root.bind("<Escape>", lambda _: close())
     root.protocol("WM_DELETE_WINDOW", close)
     root.update_idletasks()
@@ -610,13 +664,18 @@ def show_prompt(review: Review, theme: Literal["light", "dark"]) -> int:
     root.deiconify()
     root.update_idletasks()
     if theme == "dark":
+        # DWMWA_USE_IMMERSIVE_DARK_MODE: 20 on Win11/20H1+, fallback 19 on older Win10 builds.
         dark = ctypes.c_int(1)
         hwnd = ctypes.c_void_p(int(root.wm_frame(), 0))
         set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
         if set_attribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark)) != 0:
             set_attribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
     root.lift()
-    password.focus_force()
+    if password is not None:
+        password.focus_force()
+    else:
+        # Focus Cancel (not Approve) in passwordless mode so stray Space/Enter defaults to safe cancellation.
+        cancel_button.focus_force()
     deadline = monotonic() + TIMEOUT_SECONDS
     tick()
     root.mainloop()
@@ -629,6 +688,7 @@ def main() -> int:
     # Services can create invisible Tk windows on a noninteractive window station.
     user32 = ctypes.windll.user32
     user32.GetProcessWindowStation.restype = ctypes.c_void_p
+    # UOI_FLAGS (1): bit 0 of dwFlags is WSF_VISIBLE; abort if the window station is non-interactive.
     flags = (ctypes.c_uint32 * 3)()
     if (
         not user32.GetUserObjectInformationW(
@@ -641,6 +701,7 @@ def main() -> int:
         or not flags[2] & 1
     ):
         return 2
+    # Enable system DPI awareness (1) before Tk initializes so winfo_fpixels reflects display scaling.
     try:
         if ctypes.windll.shcore.SetProcessDpiAwareness(1) != 0:
             user32.SetProcessDPIAware()

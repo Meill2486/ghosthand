@@ -1,3 +1,5 @@
+"""Remote shell execution, process-group cancellation, and ripgrep/git literal search."""
+
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +13,7 @@ import anyio
 import asyncssh
 from asyncssh.constants import FILEXFER_TYPE_DIRECTORY, FILEXFER_TYPE_REGULAR
 
+from .backend import RemoteConnection, RemoteFileSystem
 from .errors import GhosthandError
 from .exec_output import OutputBuffer, PagedOutputBuffer, collect_streams
 from .remote_files import relative_path, resolve_path
@@ -20,6 +23,7 @@ if TYPE_CHECKING:
 
 
 _SEARCH_BACKEND_UNAVAILABLE = 69  # EX_UNAVAILABLE
+# Exit codes: 0 = group gone, 1 = still live after SIGTERM+SIGKILL, 2 = ps/probe failed.
 _CANCEL_GROUP = """
 group=$1
 active() {
@@ -47,7 +51,7 @@ case $? in 1) exit 0;; 0) exit 1;; *) exit 2;; esac
 
 async def run_command(
     project: SSHProject,
-    connection: asyncssh.SSHClientConnection,
+    connection: RemoteConnection,
     command: str,
     cwd: PurePosixPath,
     timeout: int,
@@ -77,6 +81,7 @@ async def run_command(
             'IFS= read -r start && [ "$start" = start ] || exit 125; '
             'exec "${SHELL:-/bin/sh}" -c "$1"'
         )
+        # setsid --wait keeps the session leader alive so PGID stays pinned until the command exits.
         process = await connection.create_process(
             f"cd -P {shlex.quote(str(cwd))} || exit; "
             f"exec setsid --wait sh -c {shlex.quote(wrapper)} sh {shlex.quote(command)}",
@@ -84,7 +89,8 @@ async def run_command(
             encoding="utf-8",
             errors="replace",
         )
-        header = (await process.stderr.readline()).rstrip("\n")
+        header = (await process.stderr.readline()).rstrip("\r\n")
+        # Reject PID <= 1 or non-numeric output so cancel_group can never signal init or process group 0.
         if not header.isascii() or not header.isdecimal() or int(header) <= 1:
             raise GhosthandError(
                 "EXEC_START_FAILED",
@@ -96,8 +102,11 @@ async def run_command(
         return await collect_streams(process, stdout, stderr)
 
     async def cancel_group() -> str:
+        # Use clean_path on WSL so ps/awk/kill resolve to Linux binaries instead of Windows tools.
+        clean_path = getattr(connection, "clean_path", None)
+        path_prefix = f"PATH={shlex.quote(clean_path)} " if clean_path else ""
         control = await connection.create_process(
-            f"sh -c {shlex.quote(_CANCEL_GROUP)} sh {group}",
+            f"{path_prefix}sh -c {shlex.quote(_CANCEL_GROUP)} sh {group}",
             request_pty=False,
         )
         try:
@@ -110,6 +119,10 @@ async def run_command(
             return "unknown"
         finally:
             control.close()
+            aclose = getattr(control, "aclose", None)
+            if aclose is not None:
+                with anyio.move_on_after(3, shield=True), suppress(Exception):
+                    await aclose()
 
     async with project._exec_slots:
         started = monotonic()
@@ -119,20 +132,33 @@ async def run_command(
             state = "exited" if exit_code is not None else "unknown"
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             state = "unknown"
+            # Kill the Linux process group BEFORE closing wsl.exe in finally; killing wsl.exe alone orphans Linux children.
             if group is not None:
                 with (
                     anyio.move_on_after(3, shield=True),
-                    suppress(asyncssh.Error, asyncio.TimeoutError, OSError),
+                    suppress(
+                        asyncssh.Error, asyncio.TimeoutError, OSError, GhosthandError
+                    ),
                 ):
                     state = await cancel_group()
             if isinstance(exc, asyncio.CancelledError):
                 raise
+            # Re-raise external cancellation if it arrived while cancel_group was shielded.
             await anyio.lowlevel.checkpoint_if_cancelled()
             exit_code = None
             timed_out = True
         finally:
             if process is not None:
+                if group is None:
+                    # Release the wrapper's blocking read if startup failed before sending 'start'.
+                    with suppress(Exception):
+                        process.stdin.write_eof()
                 process.close()
+                # Reap WSL subprocesses under a shielded timeout; AsyncSSH processes only need close().
+                aclose = getattr(process, "aclose", None)
+                if aclose is not None:
+                    with anyio.move_on_after(3, shield=True), suppress(Exception):
+                        await aclose()
 
     if streams is not None:
         for stream in streams.values():
@@ -203,8 +229,8 @@ async def search(
     needle = shlex.quote(pattern)
 
     async def _op(
-        connection: asyncssh.SSHClientConnection,
-        sftp: asyncssh.SFTPClient,
+        connection: RemoteConnection,
+        sftp: RemoteFileSystem,
         root: PurePosixPath,
     ) -> dict[str, Any]:
         details["path"] = str(root / path)
@@ -241,12 +267,17 @@ async def search(
             if include_hidden
             else " ':(glob,exclude)**/.*' ':(glob,exclude)**/.*/**'"
         )
+        # :(literal) prevents git pathspec metacharacters in sub_path from acting as globs.
         literal_target = shlex.quote(":(literal)" + str(rel))
         git = (
             "git grep --no-index --exclude-standard --no-color --no-column "
             f"--null -n -F -I -e {needle} -- {literal_target}{exclusions}"
         )
+        # Prefer Linux rg/git on WSL rather than Windows binaries on DrvFs PATH.
+        clean_path = getattr(connection, "clean_path", None)
+        path_setup = f"export PATH={shlex.quote(clean_path)}; " if clean_path else ""
         command = (
+            f"{path_setup}"
             f"if command -v rg >/dev/null 2>&1; then {rg_command}; "
             f"elif command -v git >/dev/null 2>&1; then {git}; "
             f"else exit {_SEARCH_BACKEND_UNAVAILABLE}; fi"
@@ -264,12 +295,14 @@ async def search(
     output = result.pop("stdout")
     truncated = result.pop("stdout_truncated")
     matches = []
+    # Collect up to max_results+1 records to detect truncation; normalize rg (path\0line:text) and git grep (path\0line\0text).
     while output and len(matches) <= max_results:
         filename, separator, record = output.partition("\0")
         row, newline, output = record.partition("\n")
         if not separator or not newline:
             break
         line, _, text = row.replace("\0", ":", 1).partition(":")
+        # Skip malformed or non-UTF-8 (replacement-char) filenames from remote output.
         if line.isdecimal() and "\\" not in filename and "\ufffd" not in filename:
             matches.append(
                 {

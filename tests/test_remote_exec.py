@@ -104,18 +104,23 @@ async def test_timeout_before_group_id_does_not_start_command(remote, process):
 @pytest.fixture
 async def linux_shell(tmp_path):
     launcher = []
+    env = dict(os.environ)
     if os.name == "nt":
         if not shutil.which("wsl.exe"):
             pytest.skip("process-group verification requires Linux or WSL")
         launcher = ["wsl.exe", "--exec"]
+        env["WSL_UTF8"] = "1"
 
     async def spawn(command):
         return await asyncio.create_subprocess_exec(
             *launcher,
             "sh",
             "-c",
+            'printf "\\nGH-TEST-READY\\n" >&2; exec sh -c "$1"',
+            "_",
             command,
             cwd=tmp_path,
+            env=env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -133,13 +138,17 @@ async def linux_shell(tmp_path):
 def shell_connection(spawn) -> asyncssh.SSHClientConnection:
     async def create_process(command, **_kwargs):
         proc = await spawn(command)
+        while True:
+            line = await proc.stderr.readline()
+            if not line or line.rstrip(b"\r\n") == b"GH-TEST-READY":
+                break
 
         def text_reader(reader):
             async def read(size):
-                return (await reader.read(size)).decode()
+                return (await reader.read(size)).decode("utf-8", errors="replace")
 
             async def readline():
-                return (await reader.readline()).decode()
+                return (await reader.readline()).decode("utf-8", errors="replace")
 
             return SimpleNamespace(read=read, readline=readline)
 
@@ -152,6 +161,11 @@ def shell_connection(spawn) -> asyncssh.SSHClientConnection:
             stderr = text_reader(proc.stderr)
             wait_closed = proc.wait
             close = proc.stdin.close
+
+            async def aclose(self):
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.wait()
 
             @property
             def returncode(self):

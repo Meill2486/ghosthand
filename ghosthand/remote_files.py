@@ -1,3 +1,5 @@
+"""Project-scoped remote filesystem operations with atomic write and optimistic SHA-256 locking."""
+
 from __future__ import annotations
 
 import codecs
@@ -21,7 +23,14 @@ from asyncssh.constants import (
 from pydantic import ConfigDict, Field, with_config
 from typing_extensions import TypedDict
 
-from .errors import MISSING_PATH, GhosthandError
+from .backend import DirEntry, RemoteConnection, RemoteFile, RemoteFileSystem
+from .errors import (
+    EXISTS_ERRORS,
+    FS_ERRORS,
+    MISSING_PATH,
+    UNSUPPORTED_ERRORS,
+    GhosthandError,
+)
 
 if TYPE_CHECKING:
     from .project import SSHProject
@@ -36,6 +45,7 @@ _SFTP_READ_SIZE = 64 * 1024
 
 
 def relative_path(value: str) -> PurePosixPath:
+    # Reject '\' so Windows separators are never treated as literal POSIX filename characters.
     if not value or "\0" in value or "\\" in value:
         raise GhosthandError(
             "INVALID_ARGUMENT",
@@ -51,10 +61,11 @@ def relative_path(value: str) -> PurePosixPath:
 
 
 async def resolve_path(
-    sftp: asyncssh.SFTPClient,
+    sftp: RemoteFileSystem,
     root: PurePosixPath,
     path: PurePosixPath,
 ) -> PurePosixPath:
+    # Canonicalize on the remote host to block symlink escapes outside REMOTE_PROJECT_ROOT.
     resolved = PurePosixPath(await sftp.realpath(str(root / path)))
     if not resolved.is_relative_to(root) or ".." in resolved.parts:
         raise GhosthandError(
@@ -64,7 +75,7 @@ async def resolve_path(
 
 
 async def _read_file_range(
-    file: asyncssh.SFTPClientFile, start_line: int, end_line: int, limit: int
+    file: RemoteFile, start_line: int, end_line: int, limit: int
 ) -> dict[str, Any]:
     digest = sha256()
     # Carry incomplete UTF-8 and CRLF across reads, preserving the original line endings.
@@ -98,7 +109,7 @@ async def _read_file_range(
 
 
 async def _ensure_parent_dir(
-    sftp: asyncssh.SFTPClient,
+    sftp: RemoteFileSystem,
     root: PurePosixPath,
     rel_parent: PurePosixPath,
 ) -> PurePosixPath:
@@ -111,6 +122,7 @@ async def _ensure_parent_dir(
             )
         return parent
     except MISSING_PATH:
+        # Walk segment-by-segment with lstat so an existing symlink component cannot redirect mkdir.
         current = root
         for part in rel_parent.parts:
             if part in ("", "."):
@@ -125,7 +137,8 @@ async def _ensure_parent_dir(
             except MISSING_PATH:
                 try:
                     await sftp.mkdir(str(next_path))
-                except (asyncssh.SFTPFileAlreadyExists, asyncssh.SFTPFailure):
+                except EXISTS_ERRORS + (asyncssh.SFTPFailure,):
+                    # Treat SFTPFailure alongside FileExistsError as a possible concurrent mkdir race.
                     if (
                         await sftp.lstat(str(next_path))
                     ).type != FILEXFER_TYPE_DIRECTORY:
@@ -145,8 +158,8 @@ async def list_directory(
         raise GhosthandError("INVALID_ARGUMENT", "Expected 1 <= max_entries <= 500")
 
     async def _op(
-        _connection: asyncssh.SSHClientConnection,
-        sftp: asyncssh.SFTPClient,
+        _connection: RemoteConnection,
+        sftp: RemoteFileSystem,
         root: PurePosixPath,
     ) -> dict[str, Any]:
         details["path"] = str(root / path)
@@ -158,7 +171,7 @@ async def list_directory(
         truncated = False
         # AsyncSSH declares an iterator but implements scandir as an async generator.
         scan = cast(
-            AsyncGenerator[asyncssh.SFTPName, None],
+            AsyncGenerator[DirEntry, None],
             sftp.scandir(str(resolved).encode("utf-8")),
         )
         # Decode each filename separately so one invalid name doesn't abort the listing.
@@ -208,8 +221,8 @@ async def read_file(
         raise GhosthandError("INVALID_ARGUMENT", "Expected 1 <= start_line <= end_line")
 
     async def _op(
-        _connection: asyncssh.SSHClientConnection,
-        sftp: asyncssh.SFTPClient,
+        _connection: RemoteConnection,
+        sftp: RemoteFileSystem,
         root: PurePosixPath,
     ) -> dict[str, Any]:
         details["path"] = str(root / path)
@@ -234,6 +247,7 @@ class TextEdit(TypedDict):
 def _apply_patch(
     original: bytearray, edits: list[TextEdit], path: PurePosixPath, limit: int
 ) -> tuple[bytes, dict[str, Any]]:
+    # Strip any UTF-8 BOM during matching, then re-emit BOM only if the original file had one.
     try:
         before = original.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -245,6 +259,7 @@ def _apply_patch(
     for index, edit in enumerate(edits, 1):
         old = edit["old_text"]
         start = after.find(old)
+        # Reject missing or ambiguous matches so sequential edits cannot patch the wrong occurrence.
         if start < 0 or after.find(old, start + 1) >= 0:
             raise GhosthandError(
                 "PATCH_MATCH_FAILED", f"Edit {index} must match exactly once"
@@ -311,6 +326,7 @@ async def update_file(
         )
     preview = {}
 
+    # Serialize in-process writes; external writers are caught by expected_sha256 or create_only.
     async with project._write_lock, project._session() as (_, sftp, root):
         details["path"] = str(root / path)
         if isinstance(content, bytes):
@@ -355,6 +371,7 @@ async def update_file(
         else:
             data = content
 
+        # Stage into a 0o600 sibling temp file so the final link/rename stays atomic on one filesystem.
         temporary = str(parent / f".ssh-mcp-{uuid4().hex}.tmp")
         created = False
         try:
@@ -365,29 +382,33 @@ async def update_file(
                 if await file.write(data) != len(data):
                     raise GhosthandError("IO_ERROR", "Incomplete SFTP write")
             if existing is not None and existing.permissions is not None:
-                with suppress(asyncssh.SFTPOpUnsupported):
+                # Preserve existing file mode where supported; DrvFs and restricted SFTP servers may refuse chmod.
+                with suppress(*UNSUPPORTED_ERRORS):
                     await sftp.chmod(temporary, S_IMODE(existing.permissions))
             try:
+                # Atomic commit ladder: create_only prefers hardlink (atomic no-clobber) then SFTP v3 rename; overwrites use posix_rename.
                 if create_only:
                     try:
                         await sftp.link(temporary, destination)
                         atomic_method = "hardlink"
-                    except asyncssh.SFTPOpUnsupported:
+                    except UNSUPPORTED_ERRORS:
                         await sftp.rename(temporary, destination)
                         atomic_method = "rename"
                 elif existing is None:
+                    # New-file writes also use non-overwriting rename so an external concurrent create is not silently clobbered.
                     await sftp.rename(temporary, destination)
                     atomic_method = "rename"
                 else:
                     await sftp.posix_rename(temporary, destination)
                     atomic_method = "posix_rename"
-            except asyncssh.SFTPFileAlreadyExists as exc:
+            except EXISTS_ERRORS as exc:
                 if existing is not None:
                     raise
                 raise GhosthandError(
                     "TARGET_EXISTS", "Destination already exists"
                 ) from exc
             except asyncssh.SFTPFailure as exc:
+                # Some SFTP servers return generic FX_FAILURE instead of FX_FILE_ALREADY_EXISTS when rename/link collides.
                 if existing is None:
                     with suppress(*MISSING_PATH):
                         await sftp.lstat(destination)
@@ -395,15 +416,16 @@ async def update_file(
                             "TARGET_EXISTS", "Destination already exists"
                         ) from exc
                 raise
-            except asyncssh.SFTPOpUnsupported as exc:
+            except UNSUPPORTED_ERRORS as exc:
                 raise GhosthandError(
                     "ATOMIC_UNSUPPORTED",
                     "Server does not support the required atomic write operation",
                 ) from exc
+            # Hardlink leaves the temp path behind; rename and posix_rename already moved it away.
             created = atomic_method == "hardlink"
         finally:
             if created:
-                with suppress(asyncssh.SFTPError):
+                with suppress(*FS_ERRORS):
                     await sftp.remove(temporary)
 
     return {

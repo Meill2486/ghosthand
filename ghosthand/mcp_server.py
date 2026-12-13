@@ -1,3 +1,5 @@
+"""FastMCP server wiring, strict argument validation, and structured error/summary formatting."""
+
 from __future__ import annotations
 
 import json
@@ -30,6 +32,7 @@ TOOL_DESCRIPTIONS = {
 
 
 def _summarize_result(name: str, payload: dict[str, Any]) -> str:
+    # Compact text fallback for MCP clients that read text content; full data lives in structuredContent.
     if name in ("ssh_exec", "ssh_sudo_exec"):
         paging = f" output_id={payload['output_id']}" if "output_id" in payload else ""
         return (
@@ -87,6 +90,7 @@ class GhosthandMCP(FastMCP):
                 )
             result = await super().call_tool(name, arguments)
         except (ToolError, ValidationError) as exc:
+            # Convert GhosthandError and Pydantic ValidationError into structured MCP errors without leaking raw inputs or tracebacks.
             cause = exc if isinstance(exc, ValidationError) else exc.__cause__
             if isinstance(cause, GhosthandError):
                 payload = cause.payload()
@@ -136,6 +140,7 @@ class GhosthandMCP(FastMCP):
         return CallToolResult(
             content=[TextContent(type="text", text=summary)],
             structuredContent=payload,
+            # ssh_sudo_exec returns error_code in normal payloads for TIMEOUT, SUDO_NOT_STARTED, or missing-exit-code CONNECTION_FAILED; mark isError while preserving structuredContent.
             isError=name == "ssh_sudo_exec" and "error_code" in payload,
         )
 
@@ -168,6 +173,7 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
     for fn in functions:
         tool = Tool.from_function(fn, description=TOOL_DESCRIPTIONS.get(fn.__name__))
         model = tool.fn_metadata.arg_model
+        # Reject unknown tool arguments strictly instead of silently ignoring typos in client calls.
         model.model_config["extra"] = "forbid"
         model.model_rebuild(force=True)
         tool.parameters = model.model_json_schema(by_alias=True)

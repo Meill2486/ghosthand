@@ -1,3 +1,5 @@
+"""Host-side orchestration for persistent background Linux jobs and incremental log paging."""
+
 from __future__ import annotations
 
 import json
@@ -7,8 +9,7 @@ from contextlib import AbstractAsyncContextManager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-import asyncssh
-
+from .backend import RemoteConnection, RemoteFileSystem
 from .errors import GhosthandError
 from .exec_output import OUTPUT_PAGE_CHARS, RedactedOutputBuffer
 from .linux_job import LOG_LIMIT
@@ -18,7 +19,7 @@ from .settings import Settings
 
 async def perform(
     session: AbstractAsyncContextManager[
-        tuple[asyncssh.SSHClientConnection, asyncssh.SFTPClient, PurePosixPath]
+        tuple[RemoteConnection, RemoteFileSystem, PurePosixPath]
     ],
     settings: Settings,
     details: dict[str, Any],
@@ -47,6 +48,7 @@ async def perform(
                 raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")
             details["cwd"] = str(directory)
             request.update(command=command, cwd=str(directory))
+        # Run linux_job.py isolated (-I) with JSON on stdin so command strings never touch shell quoting.
         source = Path(__file__).with_name("linux_job.py").read_text(encoding="utf-8")
         reply = await connection.run(
             "python3 -I -c " + shlex.quote(source),
@@ -69,6 +71,7 @@ async def perform(
         if action == "status":
             assert log_prefixes is not None
             log_path = str(result.pop("log_path"))
+            # Read up to LOG_LIMIT+1 bytes so the extra byte signals raw log overflow.
             size = min(result.pop("log_size"), LOG_LIMIT + 1)
             raw = log_prefixes.get(log_path, b"")
             if len(raw) < size:
@@ -76,6 +79,7 @@ async def perform(
                     raw += await log.read(size - len(raw), offset=len(raw))
             # Another poll may have finished a longer read of this append-only log.
             raw = max(raw, log_prefixes.pop(log_path, b""), key=len)
+            # shortcut: fixed 8-job in-memory log prefix cache, switch to LRU if many concurrent jobs are polled simultaneously.
             if len(log_prefixes) >= 8:
                 del log_prefixes[next(iter(log_prefixes))]
             log_prefixes[log_path] = raw
@@ -84,6 +88,7 @@ async def perform(
             if result["state"] in ("running", "lost") and not truncated:
                 # Publish complete lines so later bytes cannot change a page already read.
                 text = text[: max(text.rfind("\n"), text.rfind("\r")) + 1]
+            # 4x bound prevents OutputBuffer truncation from firing when [REDACTED] expands short secrets.
             output = RedactedOutputBuffer(LOG_LIMIT * 4)
             output.append(text, final=True)
             content = output.display()
