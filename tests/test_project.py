@@ -282,8 +282,7 @@ async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(
                 assert payload is not None
                 text = res.content[0]
                 assert isinstance(text, TextContent)
-                assert "target=loopback-test" in text.text
-                assert "echo verified" not in text.text
+                assert json.loads(text.text) == payload
                 assert payload["stdout"] == "echo verified"
                 assert payload["target"] == "loopback-test"
                 assert payload["cwd"] == "/"
@@ -301,7 +300,7 @@ async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(
                 output_id = long_run.structuredContent["output_id"]
                 text = long_run.content[0]
                 assert isinstance(text, TextContent)
-                assert f"output_id={output_id}" in text.text
+                assert json.loads(text.text) == long_run.structuredContent
                 page = await session.call_tool(
                     "ssh_output",
                     {
@@ -342,19 +341,19 @@ async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(
                 assert (project_dir / "sample.txt").read_bytes() == b"new\n"
 
             assert params.env is not None
-            compat_params = StdioServerParameters(
+            compact_params = StdioServerParameters(
                 command=sys.executable,
                 args=[str(server_script)],
                 cwd=tmp_path,
                 env={
                     **params.env,
-                    "SSH_MCP_COMPAT_FULL_CONTENT": "1",
+                    "SSH_MCP_COMPAT_FULL_CONTENT": "0",
                 },
             )
             log_path = tmp_path / "server.stderr"
             with log_path.open("w") as errlog:
                 async with (
-                    stdio_client(compat_params, errlog=errlog) as (reader, writer),
+                    stdio_client(compact_params, errlog=errlog) as (reader, writer),
                     ClientSession(reader, writer) as session,
                 ):
                     await session.initialize()
@@ -364,7 +363,17 @@ async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(
                     assert not res.isError
                     text = res.content[0]
                     assert isinstance(text, TextContent)
-                    assert res.structuredContent == json.loads(text.text)
+                    assert "target=loopback-test" in text.text
+                    assert "command_marker" not in text.text
+                    long_compact = await session.call_tool(
+                        "ssh_exec", {"command": "y" * OUTPUT_LIMIT + "tail"}
+                    )
+                    assert not long_compact.isError
+                    assert long_compact.structuredContent is not None
+                    compact_output_id = long_compact.structuredContent["output_id"]
+                    long_text = long_compact.content[0]
+                    assert isinstance(long_text, TextContent)
+                    assert f"output_id={compact_output_id}" in long_text.text
                     res = await session.call_tool(
                         "ssh_search", {"pattern": "search_marker"}
                     )

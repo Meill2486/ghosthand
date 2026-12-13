@@ -51,7 +51,7 @@ class Settings:
     max_concurrent_exec: int = 4
     output_limit: int = OUTPUT_LIMIT
     target_name: str | None = None
-    compat_full_content: bool = False
+    compat_full_content: bool = True
     jumps: tuple[Endpoint, ...] = ()
     identity_files: tuple[str, ...] | None = None
     command_blacklist: tuple[re.Pattern[str], ...] = ()
@@ -215,7 +215,15 @@ class Settings:
             ) from None
 
         target_name = get("SSH_TARGET_NAME").strip() or None
-        compat_full_content = compat_raw in ("1", "true", "yes", "on")
+        if not compat_raw or compat_raw in ("1", "true", "yes", "on"):
+            compat_full_content = True
+        elif compat_raw in ("0", "false", "no", "off"):
+            compat_full_content = False
+        else:
+            raise GhosthandError(
+                "CONFIG_INVALID",
+                "SSH_MCP_COMPAT_FULL_CONTENT must be a boolean (1/0, true/false, yes/no, on/off)",
+            )
 
         if wsl_distro:
             return cls(

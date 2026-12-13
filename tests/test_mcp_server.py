@@ -1,6 +1,7 @@
 # pyright: standard
 import json
 import sys
+from dataclasses import replace
 from hashlib import sha256
 
 import pytest
@@ -69,7 +70,29 @@ async def test_patch_result_and_diff(remote, mock_files, replacement):
     assert payload["diff"] == diff[:OUTPUT_LIMIT]
     assert payload["diff_truncated"] == (len(diff) > OUTPUT_LIMIT)
     text = result.content[0]
-    assert isinstance(text, TextContent) and replacement not in text.text
+    assert isinstance(text, TextContent) and json.loads(text.text) == payload
+
+
+async def test_patch_compact_summary_when_compat_disabled(remote, mock_files):
+    project, _, _, sftp = remote
+    project.settings = replace(project.settings, compat_full_content=False)
+    original = b"old\n"
+    mock_files(sftp, original)
+    result = await create_server(project).call_tool(
+        "ssh_patch_file",
+        {
+            "rel_path": "file",
+            "edits": [{"old_text": "old", "new_text": "edited"}],
+            "expected_sha256": sha256(original).hexdigest(),
+        },
+    )
+    assert isinstance(result, CallToolResult)
+    assert not result.isError
+    assert result.structuredContent is not None
+    text = result.content[0]
+    assert isinstance(text, TextContent)
+    assert "bytes_written=" in text.text
+    assert "edited" not in text.text
 
 
 @pytest.mark.parametrize(

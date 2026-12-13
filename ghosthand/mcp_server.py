@@ -32,7 +32,7 @@ TOOL_DESCRIPTIONS = {
 
 
 def _summarize_result(name: str, payload: dict[str, Any]) -> str:
-    # Compact text fallback for MCP clients that read text content; full data lives in structuredContent.
+    # Compact single-line text summary used when SSH_MCP_COMPAT_FULL_CONTENT is disabled.
     if name in ("ssh_exec", "ssh_sudo_exec"):
         paging = f" output_id={payload['output_id']}" if "output_id" in payload else ""
         return (
@@ -131,14 +131,14 @@ class GhosthandMCP(FastMCP):
             return result
         payload = result[1]
         cfg = self.project.__dict__.get("settings")
-        compat_full = cfg.compat_full_content if cfg is not None else False
-        summary = (
+        compat_full = cfg.compat_full_content if cfg is not None else True
+        text = (
             json.dumps(payload, ensure_ascii=False)
             if compat_full
             else _summarize_result(name, payload)
         )
         return CallToolResult(
-            content=[TextContent(type="text", text=summary)],
+            content=[TextContent(type="text", text=text)],
             structuredContent=payload,
             # ssh_sudo_exec returns error_code in normal payloads for TIMEOUT, SUDO_NOT_STARTED, or missing-exit-code CONNECTION_FAILED; mark isError while preserving structuredContent.
             isError=name == "ssh_sudo_exec" and "error_code" in payload,

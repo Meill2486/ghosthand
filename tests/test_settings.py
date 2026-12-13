@@ -146,7 +146,7 @@ def test_wsl_settings_ignores_ssh_credentials_and_keeps_shared_policies(
     monkeypatch.setenv("SSH_MAX_CONCURRENT_EXEC", "6")
     monkeypatch.setenv("SSH_MAX_OUTPUT_CHARS", "5000")
     monkeypatch.setenv("SSH_TARGET_NAME", "local-wsl")
-    monkeypatch.setenv("SSH_MCP_COMPAT_FULL_CONTENT", "true")
+    monkeypatch.setenv("SSH_MCP_COMPAT_FULL_CONTENT", "false")
 
     settings = Settings.from_env()
     assert settings.is_wsl
@@ -156,7 +156,7 @@ def test_wsl_settings_ignores_ssh_credentials_and_keeps_shared_policies(
     assert settings.max_concurrent_exec == 6
     assert settings.output_limit == 5000
     assert settings.target == "local-wsl"
-    assert settings.compat_full_content is True
+    assert settings.compat_full_content is False
     assert len(settings.command_blacklist) == 1
 
 
@@ -260,3 +260,29 @@ def test_wsl_missing_root_reports_config_missing(project_env, monkeypatch):
         Settings.from_env()
     assert error.value.error_code == "CONFIG_MISSING"
     assert "REMOTE_PROJECT_ROOT" in str(error.value)
+
+
+def test_compat_full_content_default_and_values(project_env, monkeypatch):
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    assert Settings.from_env().compat_full_content is True
+
+    for raw in ("0", "false", "FALSE", "no", "off", " False "):
+        monkeypatch.setenv("SSH_MCP_COMPAT_FULL_CONTENT", raw)
+        assert Settings.from_env().compat_full_content is False
+
+    for raw in ("1", "true", "TRUE", "yes", "on", ""):
+        monkeypatch.setenv("SSH_MCP_COMPAT_FULL_CONTENT", raw)
+        assert Settings.from_env().compat_full_content is True
+
+    monkeypatch.delenv("SSH_MCP_COMPAT_FULL_CONTENT")
+    (project_env / ".env").write_text("SSH_MCP_COMPAT_FULL_CONTENT=0\n")
+    assert Settings.from_env().compat_full_content is False
+    (project_env / ".ghosthand.env").write_text("SSH_MCP_COMPAT_FULL_CONTENT=\n")
+    assert Settings.from_env().compat_full_content is True
+
+    monkeypatch.setenv("SSH_MCP_COMPAT_FULL_CONTENT", "maybe")
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"

@@ -146,13 +146,13 @@ WSL boundaries to keep in mind:
 | `SSH_COMMAND_BLACKLIST` | No | `[]` | JSON array of Python regexes blocking matching `ssh_exec`/`ssh_job_start` commands (`COMMAND_BLOCKED`; guardrail, not a sandbox) |
 | `SSH_MAX_OUTPUT_CHARS` | No | `20000` | Per-stream preview limit for `ssh_exec` and content cap for `ssh_read_file` |
 | `SSH_TARGET_NAME` | No | Auto | Display label in tool responses (never overrides the `ssh_sudo_exec` approval window) |
-| `SSH_MCP_COMPAT_FULL_CONTENT` | No | `false` | Set `1`/`true` to echo full JSON in text `content` alongside `structuredContent` |
+| `SSH_MCP_COMPAT_FULL_CONTENT` | No | `true` | Echo full JSON in text `content` alongside `structuredContent` for clients that ignore `structuredContent`; set `0`/`false` for a compact single-line summary |
 | `SSH_MCP_LOG_LEVEL` | No | `INFO` | Log level to `stderr` (`DEBUG` logs full commands and search patterns) |
 | `SSH_MCP_ENABLE_SUDO` | No | Off | Set `1` in trusted MCP client process env only (dotenv cannot enable it) |
 
 ## MCP Tools
 
-All tool names stay `ssh_*` in both SSH and WSL modes. Responses return full data in `structuredContent` and a compact summary in `content`, echoing `request_id` and `target`.
+All tool names stay `ssh_*` in both SSH and WSL modes. Responses return full data in `structuredContent` and echo full JSON in `content` by default (set `SSH_MCP_COMPAT_FULL_CONTENT=0` for a compact summary), echoing `request_id` and `target`.
 
 | Tool | Signature | Purpose |
 | --- | --- | --- |

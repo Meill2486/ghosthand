@@ -146,13 +146,13 @@ WSL 边界注意事项：
 | `SSH_COMMAND_BLACKLIST` | 否 | `[]` | Python 正则 JSON 数组，在打开会话前拦截 `ssh_exec`/`ssh_job_start`（`COMMAND_BLOCKED`；防误操作而非沙箱） |
 | `SSH_MAX_OUTPUT_CHARS` | 否 | `20000` | `ssh_exec` 单流预览和 `ssh_read_file` 正文上限 |
 | `SSH_TARGET_NAME` | 否 | 自动生成 | 常规响应中的目标展示标签（不会覆盖 `ssh_sudo_exec` 审批窗显示的真实目标） |
-| `SSH_MCP_COMPAT_FULL_CONTENT` | 否 | `false` | 设为 `1`/`true` 时在 `content` 文本中也输出完整 JSON |
+| `SSH_MCP_COMPAT_FULL_CONTENT` | 否 | `true` | 默认在 `content` 文本中也输出完整 JSON 以兼容只读取 `content` 的客户端；设为 `0`/`false` 可切回单行摘要 |
 | `SSH_MCP_LOG_LEVEL` | 否 | `INFO` | 写往 `stderr` 的日志级别（`DEBUG` 会记录完整命令与搜索词） |
 | `SSH_MCP_ENABLE_SUDO` | 否 | 关闭 | 仅在可信 MCP 客户端进程环境设 `1` 生效（dotenv 无法启用） |
 
 ## MCP 工具一览
 
-SSH 与 WSL 模式共用全部 `ssh_*` 工具名。响应默认在 `structuredContent` 返回完整结构、在 `content` 返回简短摘要，并回显 `request_id` 与 `target`。
+SSH 与 WSL 模式共用全部 `ssh_*` 工具名。响应默认在 `structuredContent` 返回完整结构，并在 `content` 同步输出完整 JSON（设为 `SSH_MCP_COMPAT_FULL_CONTENT=0` 可切回简短摘要），同时回显 `request_id` 与 `target`。
 
 | 工具 | 签名 | 用途 |
 | --- | --- | --- |
