@@ -9,7 +9,12 @@ import pytest
 
 from ghosthand.errors import GhosthandError
 from ghosthand.project import SSHProject
-from ghosthand.settings import Settings
+from ghosthand.settings import (
+    Settings,
+    config_fingerprint,
+    file_fingerprint,
+    find_project_dir,
+)
 
 
 def test_command_blacklist_precedence(project_env, monkeypatch):
@@ -286,3 +291,48 @@ def test_compat_full_content_default_and_values(project_env, monkeypatch):
     with pytest.raises(GhosthandError) as error:
         Settings.from_env()
     assert error.value.error_code == "CONFIG_INVALID"
+
+
+def test_upward_project_search_and_fallback(project_env, monkeypatch):
+    nested = project_env / "a" / "b"
+    nested.mkdir(parents=True)
+    assert find_project_dir(nested) == nested.resolve()
+    (project_env / ".env").write_text("SSH_HOST=env-only\n")
+    # .env alone does not mark a project root, so the search falls back to the start dir.
+    assert find_project_dir(nested) == nested.resolve()
+    (project_env / ".ghosthand.env").write_text(
+        "SSH_HOST=upper.example\nSSH_USER=dev\nREMOTE_PROJECT_ROOT=/srv/app\n"
+    )
+    assert find_project_dir(nested) == project_env.resolve()
+    monkeypatch.chdir(nested)
+    assert find_project_dir() == project_env.resolve()
+    settings = Settings.from_env()
+    assert (settings.host, settings.root) == ("upper.example", PurePosixPath("/srv/app"))
+    (nested / ".ghosthand.env").write_text(
+        "SSH_HOST=inner.example\nSSH_USER=dev\nREMOTE_PROJECT_ROOT=/srv/inner\n"
+    )
+    assert Settings.from_env(nested).host == "inner.example"
+
+
+def test_process_env_can_be_ignored(project_env, monkeypatch):
+    (project_env / ".ghosthand.env").write_text(
+        "SSH_HOST=file.example\nSSH_USER=dev\nREMOTE_PROJECT_ROOT=/srv/app\n"
+    )
+    monkeypatch.setenv("SSH_HOST", "env.example")
+    assert Settings.from_env(project_env).host == "env.example"
+    assert Settings.from_env(project_env, process_env=False).host == "file.example"
+
+
+def test_config_fingerprint_tracks_dotenv_edits(project_env):
+    assert config_fingerprint(project_env) == (None, None)
+    env_file = project_env / ".ghosthand.env"
+    env_file.write_text("SSH_HOST=a\n")
+    first = config_fingerprint(project_env)
+    assert first[0] is not None and first[1] is None
+    env_file.write_text("SSH_HOST=longer\n")
+    assert config_fingerprint(project_env) != first
+    stat = env_file.stat()
+    os.utime(env_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    assert file_fingerprint(env_file) == (stat.st_mtime_ns + 1_000_000_000, stat.st_size)
+    (project_env / ".env").write_text("X=1\n")
+    assert config_fingerprint(project_env)[1] is not None

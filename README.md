@@ -2,20 +2,25 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Lightweight `stdio` MCP server for operating remote Linux hosts over **AsyncSSH** or local **WSL** distributions on Windows.
+Lightweight toolkit for operating remote Linux hosts over **AsyncSSH** or local **WSL** distributions on Windows: a thin `ghosthand` CLI backed by a local session daemon (with an Agent Skill), plus a compatible `stdio` MCP server.
 
+- CLI + daemon + Skill (primary): any agent shell can run `ghosthand ls/read/patch/exec/...`; a background daemon keeps one connection per project, and the `ghosthand` Skill tells agents when and how to use it. No per-host MCP configuration needed.
 - Zero remote agent setup: accesses remote Linux via standard `sshd` (`exec` + SFTP), or connects natively to local Windows WSL distros via `wsl.exe` without `sshd`.
 - Multiplexed and resilient: single AsyncSSH connection + persistent SFTP channel (or persistent `wsl_fs.py` stdio agent in WSL mode), bounded concurrent execution (`Semaphore`, default 4), and automatic single reconnect for read-only tools.
-- Project templates included: ready-to-use SSH and WSL templates (`.ghosthand.env.example` + `AGENTS.md`) with a lightweight `ghosthand-init` CLI.
+- Project templates included: ready-to-use SSH and WSL templates (`.ghosthand.env.example` + `AGENTS.md`) via `ghosthand init` (alias `ghosthand-init`).
 - Security baseline: strict SSH host key verification (`known_hosts`), disabled agent/X11 forwarding, server-side `realpath` root confinement, symlink-safe atomic writes, and optional Windows desktop approval for one-time `sudo`.
 
 ## Architecture
 
 ```text
-Local AI Client (Codex / Claude / Cursor / Antigravity)
-   │  stdio (JSON-RPC)
-   ▼
-server.py → ghosthand.mcp_server (FastMCP) → ghosthand.project (SSHProject)
+Agent shell / terminal                         Local AI Client (MCP, compatible mode)
+   │  ghosthand <command> (stdlib-only CLI)       │  stdio (JSON-RPC)
+   ▼                                              ▼
+ghosthand.daemon (127.0.0.1 + token, NDJSON)   server.py → ghosthand.mcp_server (FastMCP)
+   │  one session per project root                │
+   └──────────────► ghosthand.project (SSHProject) ◄┘
+                      │
+   ┌──────────────────┘
    │
    ├─[SSH mode] Single AsyncSSH Connection (keepalive=30s)
    │   ├──► Persistent SFTP Channel      ──► ssh_ls / ssh_read_file / ssh_write_file / ssh_patch_file
@@ -32,68 +37,55 @@ server.py → ghosthand.mcp_server (FastMCP) → ghosthand.project (SSHProject)
 
 ## Requirements & Installation
 
-- MCP server host: Python 3.10+ (`tkinter` on interactive Windows desktop only if enabling `ssh_sudo_exec`).
+- Local host: Python 3.10+ (`tkinter` on an interactive Windows desktop only if enabling `sudo`).
 - Target Linux (SSH or WSL): POSIX shell, util-linux `setsid --wait`, `ps`, `awk`, fractional `sleep`, and Linux `rg` (with `xargs -0 -r`) or `git` for search. Background jobs (`ssh_job_*`) and WSL mode require Python 3.9+ on the target Linux side (no `sshd` needed for WSL).
 
-Install in a virtual environment (Windows PowerShell):
+Install in a virtual environment and register the global command (Windows PowerShell, pure Python, no `uv`/`pipx` required):
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\ghosthand.exe install --with-skill   # CLI on PATH + global Skill
 # Include test dependencies:
 # .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
+`ghosthand install` copies only the `.venv\Scripts\ghosthand.exe` launcher (which embeds the venv interpreter path) to `%USERPROFILE%\.local\bin\ghosthand.exe` and appends that directory to the user `PATH` (`HKCU\Environment`) if missing; open a new terminal afterwards. It never adds `.venv\Scripts` to `PATH`. On Linux/macOS it symlinks `~/.local/bin/ghosthand`. Re-run it after moving the repository or rebuilding `.venv`; source edits take effect immediately. `ghosthand uninstall` stops the daemon and removes the launcher (PATH and Skills are left untouched). `uv tool install -e .` / `pipx install -e .` work too.
+
 ## Quick Start
 
-### 1. Register the MCP Server Once
+### 1. Install the Agent Skill
 
-Configure `ghosthand-mcp` globally in your MCP client. When the client launches the server with the project folder as `cwd`, configuration is loaded lazily from that project's `.ghosthand.env` (or `.env`) on the first tool call—normal local projects initialize cleanly without SSH settings.
-
-Standard `mcpServers` JSON:
-
-```json
-{
-  "mcpServers": {
-    "ghosthand-mcp": {
-      "command": "D:/ghosthand-mcp/.venv/Scripts/python.exe",
-      "args": ["D:/ghosthand-mcp/server.py"]
-    }
-  }
-}
+```powershell
+ghosthand skill install                 # global: ~/.agents/skills/ghosthand/SKILL.md (default, same as -g)
+ghosthand skill install --project .     # project: ./.agents/skills/ghosthand/SKILL.md
+ghosthand skill install --dir .claude/skills   # custom: <dir>/ghosthand/SKILL.md
+ghosthand skill status                  # not_installed / up_to_date / outdated_or_modified
 ```
 
-Codex CLI (`~/.codex/config.toml`):
-
-```toml
-[mcp_servers.ghosthand_mcp]
-command = "D:/ghosthand-mcp/.venv/Scripts/python.exe"
-args = ["D:/ghosthand-mcp/server.py"]
-```
-
-Static client-level `env` can also be added directly if you only target a single host.
+Skills are copied (no symlinks); unchanged installs are idempotent, modified copies are only overwritten with `--force`, and symlinked targets are refused. `ghosthand skill uninstall` removes `ghosthand/SKILL.md` and the folder when empty.
 
 ### 2. Initialize a Project Folder from Templates
 
-Built-in templates live under `ghosthand/templates/ssh/` and `ghosthand/templates/wsl/` (`.ghosthand.env.example` + `AGENTS.md`). Use `python -m ghosthand.init` or `ghosthand-init`:
+Built-in templates live under `ghosthand/templates/ssh/` and `ghosthand/templates/wsl/` (`.ghosthand.env.example` + `AGENTS.md`). Use `ghosthand init` (or the `ghosthand-init` alias / `python -m ghosthand.init`):
 
 ```powershell
 # SSH direct connection (omit flags to keep template placeholders)
-ghosthand-init ssh D:\work\my-app --host dev.example.com --user developer --root /srv/my-app
+ghosthand init ssh D:\work\my-app --host dev.example.com --user developer --root /srv/my-app
 
 # SSH alias / ProxyJump mode (comments out SSH_HOST and default SSH_USER)
-ghosthand-init ssh D:\work\my-app --alias app --root /srv/my-app
+ghosthand init ssh D:\work\my-app --alias app --root /srv/my-app
 
-# Windows local WSL mode (defaults to WSL_DISTRO=*)
-ghosthand-init wsl D:\work\my-wsl-app
-ghosthand-init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app
+# Windows local WSL mode (defaults to WSL_DISTRO=*); --with-skill also writes the project Skill
+ghosthand init wsl D:\work\my-wsl-app
+ghosthand init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app --with-skill
 ```
 
 Existing `.ghosthand.env` or `AGENTS.md` files are never overwritten unless `--force` is passed (symlinks are always refused). A minimal `.gitignore` is created only if absent (`--no-gitignore` skips it); existing `.gitignore` files are never modified and only checked for a `.ghosthand.env` rule.
 
 ### 3. Configure `.ghosthand.env`
 
-Precedence: non-empty process env > `.ghosthand.env` > `.env` (an empty assignment in `.ghosthand.env` clears the key from `.env`; values are literal with no interpolation). Always keep `.ghosthand.env` out of Git.
+The CLI and MCP server find the project by searching upward from the current directory for `.ghosthand.env` (falling back to the current directory). MCP precedence: non-empty process env > `.ghosthand.env` > `.env` (an empty assignment in `.ghosthand.env` clears the key from `.env`; values are literal with no interpolation). The CLI daemon ignores process environment variables and reads each project's dotenv files only. Always keep `.ghosthand.env` out of Git.
 
 SSH direct example:
 
@@ -126,6 +118,69 @@ WSL boundaries to keep in mind:
 - DrvFs atomic writes: on `/mnt/*` filesystems lacking both hard links and `renameat2(RENAME_NOREPLACE)`, new/`create_only` writes fail strictly with `ATOMIC_UNSUPPORTED` rather than clobbering.
 - WSL2 idle shutdown: `ssh_job_start` jobs terminate (reporting `lost`) if WSL2 shuts down due to idle timeout or `wsl --shutdown`. Closing MCP never invokes `wsl --shutdown`/`--terminate`.
 
+## CLI Usage
+
+Run from the project folder (or pass `-C <dir>`); `-C` and `--json` work before or after the subcommand. Remote paths are POSIX paths relative to `REMOTE_PROJECT_ROOT`. Run `ghosthand <command> --help` for all options.
+
+```powershell
+ghosthand ls src
+ghosthand search "TODO" src --max-results 20
+ghosthand read src/app.py --start-line 1 --end-line 120      # first line shows sha256 and total_lines
+ghosthand patch src/app.py --sha256 <sha> --old "DEBUG = True" --new "DEBUG = False"
+ghosthand patch src/app.py --sha256 <sha> --edits-file .\edits.json   # [{"old_text": ..., "new_text": ...}]
+ghosthand write notes.md --create-only --from-file .\notes.md
+'cd build && make 2>&1 | tail -n 50' | ghosthand exec --stdin --timeout 300
+ghosthand exec --cwd src -- ls -la                            # options go before the command
+ghosthand output <output_id> --stream stderr --offset 8000
+ghosthand job start -- make test; ghosthand job status <job_id> --tail-lines 50; ghosthand job kill <job_id>
+ghosthand sudo --timeout 60 -- /usr/bin/systemctl restart nginx
+ghosthand daemon status | reload | stop
+```
+
+- Output: compact text by default (key fields such as `sha256`, `total_lines`, `output_id`, `job_id`, `exit_code`, truncation notices); `--json` prints the raw structured result. Errors go to stderr as `ERROR [<error_code>]: <message>` (a JSON error object with `--json`) with a non-zero exit code; `exec`/`sudo` exit with the remote exit code.
+- PowerShell: pass multi-line, quoted, or non-ASCII content with `--from-file`, `--edits-file`, or `--stdin` instead of arguments. Windows PowerShell 5.1 pipes text as ASCII by default and appends a newline; set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` for non-ASCII stdin (a leading UTF-8 BOM is stripped).
+
+### Local Daemon & `config.toml`
+
+The first CLI call starts `python -m ghosthand.daemon` in the background (no console window; Windows keeps the interactive desktop for the sudo dialog). It listens on `127.0.0.1` with a random port and per-run token stored in `%LOCALAPPDATA%\ghosthand\daemon.json` (POSIX: `$XDG_RUNTIME_DIR/ghosthand/` or `~/.cache/ghosthand/`; override with `GHOSTHAND_STATE_DIR`), guarded by a single-instance lock. Sessions are pooled per project root and rebuilt automatically when `.ghosthand.env`/`.env` or `config.toml` change. The daemon exits after 20 idle minutes (never during a request). Run `ghosthand daemon stop` after upgrading ghosthand so the next call starts the new code.
+
+User-level policy lives in `%APPDATA%\ghosthand\config.toml` (POSIX: `$XDG_CONFIG_HOME/ghosthand/config.toml` or `~/.config/ghosthand/config.toml`):
+
+```toml
+enable_sudo = false                      # allow `ghosthand sudo` for every project
+sudo_projects = ["D:/work/my-app"]       # or only for these project roots (canonical path match)
+idle_timeout_seconds = 1200
+```
+
+Sudo is enabled for a project only if `enable_sudo = true` or its root matches `sudo_projects`. CLI flags, caller environment variables (including `SSH_MCP_ENABLE_SUDO`), and project `.ghosthand.env` can never enable it, and every call still requires approval in the Windows desktop dialog. Unknown keys or invalid values are reported as `CONFIG_INVALID`.
+
+## MCP Server (Compatible Mode)
+
+The original MCP server stays fully supported in parallel. Configure `ghosthand-mcp` globally in your MCP client; when the client launches the server with the project folder as `cwd`, configuration is loaded lazily from that project's `.ghosthand.env` (or `.env`) on the first tool call—normal local projects initialize cleanly without SSH settings.
+
+Standard `mcpServers` JSON:
+
+```json
+{
+  "mcpServers": {
+    "ghosthand-mcp": {
+      "command": "D:/ghosthand-mcp/.venv/Scripts/python.exe",
+      "args": ["D:/ghosthand-mcp/server.py"]
+    }
+  }
+}
+```
+
+Codex CLI (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.ghosthand_mcp]
+command = "D:/ghosthand-mcp/.venv/Scripts/python.exe"
+args = ["D:/ghosthand-mcp/server.py"]
+```
+
+Static client-level `env` can also be added directly if you only target a single host.
+
 ## Configuration Reference
 
 | Variable | Required | Default | Description |
@@ -148,11 +203,11 @@ WSL boundaries to keep in mind:
 | `SSH_TARGET_NAME` | No | Auto | Display label in tool responses (never overrides the `ssh_sudo_exec` approval window) |
 | `SSH_MCP_COMPAT_FULL_CONTENT` | No | `true` | Echo full JSON in text `content` alongside `structuredContent` for clients that ignore `structuredContent`; set `0`/`false` for a compact single-line summary |
 | `SSH_MCP_LOG_LEVEL` | No | `INFO` | Log level to `stderr` (`DEBUG` logs full commands and search patterns) |
-| `SSH_MCP_ENABLE_SUDO` | No | Off | Set `1` in trusted MCP client process env only (dotenv cannot enable it) |
+| `SSH_MCP_ENABLE_SUDO` | No | Off | MCP mode only: set `1` in trusted MCP client process env (dotenv cannot enable it; the CLI uses `config.toml`) |
 
 ## MCP Tools
 
-All tool names stay `ssh_*` in both SSH and WSL modes. Responses return full data in `structuredContent` and echo full JSON in `content` by default (set `SSH_MCP_COMPAT_FULL_CONTENT=0` for a compact summary), echoing `request_id` and `target`.
+All tool names stay `ssh_*` in both SSH and WSL modes (CLI commands map 1:1: `ls`, `search`, `read`, `write`, `patch`, `exec`, `output`, `job start|status|kill`, `sudo`). Responses return full data in `structuredContent` and echo full JSON in `content` by default (set `SSH_MCP_COMPAT_FULL_CONTENT=0` for a compact summary), echoing `request_id` and `target`.
 
 | Tool | Signature | Purpose |
 | --- | --- | --- |
@@ -175,7 +230,7 @@ Key contracts:
 ## Privilege Escalation (`sudo`)
 
 - Unattended recurring tasks: configure narrow `NOPASSWD` sudoers rules for dedicated wrapper scripts on the host and invoke `sudo -n` via `ssh_exec`.
-- One-time root commands (`ssh_sudo_exec`): set `SSH_MCP_ENABLE_SUDO=1` in the MCP client process environment on an interactive Windows desktop with `tkinter`. The Agent submits an absolute-path `argv` array; a local Tk window (automatically following Windows dark/light theme) displays the real target (`user@host:port` or `wsl:<user>@<distro>`), `cwd`, `argv`, and timeout for manual review.
+- One-time root commands (`ghosthand sudo` / `ssh_sudo_exec`): enable via `config.toml` (CLI) or `SSH_MCP_ENABLE_SUDO=1` in the MCP client process environment, on an interactive Windows desktop with `tkinter`. The Agent submits an absolute-path `argv` array; a local Tk window (automatically following Windows dark/light theme) displays the real target (`user@host:port` or `wsl:<user>@<distro>`), `cwd`, `argv`, and timeout for manual review.
   - Non-root users: uses `/usr/bin/sudo -k -S` with a per-call random prompt token and `/bin/dash` release gate (verified on Ubuntu 22.04 with `!use_pty`, single-password `pam_unix`, and no sudo lecture; MFA/PTY prompts are unsupported).
   - WSL default `root` (`uid=0`): still requires manual click approval in the Windows window (password input hidden, initial focus on Cancel, Enter-key approval disabled), then runs directly through the `/bin/sh` release gate.
   - On `process_state=unknown`, timeout, or cancellation, inspect remote state read-only before retrying.

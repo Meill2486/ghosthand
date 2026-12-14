@@ -39,14 +39,21 @@ T = TypeVar("T")
 class SSHProject:
     """Single multiplexed SSH/WSL session + persistent filesystem channel scoped to REMOTE_PROJECT_ROOT."""
 
-    def __init__(self, settings: Settings | None = None):
+    def __init__(
+        self, settings: Settings | None = None, *, sudo_enabled: bool | None = None
+    ):
         if settings is not None:
             self.settings = settings
         # Lock order: _write_lock / _sudo_slot -> _connection_lock (never acquire in reverse).
         self._connection_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
-        # Opt-in from process env only (never project .env) so untrusted repos cannot enable sudo.
-        self.sudo_enabled = os.environ.get("SSH_MCP_ENABLE_SUDO") == "1"
+        # MCP mode (None): opt-in from process env only (never project .env) so untrusted repos cannot enable sudo.
+        # Daemon mode passes the user-level config.toml decision explicitly.
+        self.sudo_enabled = (
+            os.environ.get("SSH_MCP_ENABLE_SUDO") == "1"
+            if sudo_enabled is None
+            else sudo_enabled
+        )
         self._sudo_slot = asyncio.Lock()
         self._connection: RemoteConnection | None = None
         self._jumps: list[asyncssh.SSHClientConnection] = []
@@ -178,6 +185,11 @@ class SSHProject:
             for conn in connections:
                 with suppress(Exception):
                     await conn.wait_closed()
+
+    async def close(self) -> None:
+        """Close the active SSH/WSL session, filesystem channel, and jump tunnels; later calls reconnect lazily."""
+        async with self._connection_lock:
+            await self._close()
 
     async def _connect(
         self, endpoint: Endpoint, *, target: bool

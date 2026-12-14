@@ -1,4 +1,4 @@
-"""Lightweight project initializer for ghosthand-mcp SSH and WSL templates."""
+"""Lightweight project initializer for ghosthand SSH and WSL templates."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Literal
 
+from . import skill
+from .ipc import ClientError
 from .settings import _WINDOWS_PATH_RE, _WSL_USER_RE, _valid_wsl_distro
 
 Mode = Literal["ssh", "wsl"]
@@ -245,10 +247,10 @@ def init_project(
     )
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(prog: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="ghosthand-init",
-        description="Initialize ghosthand-mcp project files (.ghosthand.env and AGENTS.md).",
+        prog=prog,
+        description="Initialize ghosthand project files (.ghosthand.env, AGENTS.md, .gitignore).",
     )
     subparsers = parser.add_subparsers(dest="mode", required=True)
 
@@ -321,18 +323,30 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Do not create or check .gitignore",
     )
 
+    for mode_parser in (ssh_parser, wsl_parser):
+        mode_parser.add_argument(
+            "--with-skill",
+            action="store_true",
+            help="Also install the project-level Skill (.agents/skills/ghosthand/SKILL.md); "
+            "--force overwrites a modified copy",
+        )
+
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for python -m ghosthand.init and ghosthand-init."""
-    parser = _build_parser()
+def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> int:
+    """CLI entry point for `ghosthand init`, python -m ghosthand.init, and ghosthand-init."""
+    parser = _build_parser(prog)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 1
 
+    skills_dir = skill.project_skills_dir(Path(args.target_dir))
     try:
+        # Check Skill conflicts before writing anything so a refusal leaves no partial files.
+        if args.with_skill:
+            skill.preflight_install(skills_dir, force=args.force)
         if args.mode == "ssh":
             result = init_project(
                 "ssh",
@@ -355,22 +369,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 force=args.force,
                 no_gitignore=args.no_gitignore,
             )
-    except (ValueError, OSError) as exc:
+        skill_report = skill.install(skills_dir, force=args.force) if args.with_skill else None
+    except (ValueError, OSError, ClientError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    print(f"Initialized ghosthand-mcp ({result.mode}) in {result.target_dir}:")
+    print(f"Initialized ghosthand ({result.mode}) in {result.target_dir}:")
     for path in result.created_files:
         print(f"  - {path}")
+    if skill_report is not None:
+        print(skill_report["message"])
     if result.gitignore_warning:
         print(f"Note: {result.gitignore_warning}")
     if result.mode == "ssh":
         print(
-            "Next: review .ghosthand.env and ensure host keys are present in SSH_KNOWN_HOSTS."
+            "Next: review .ghosthand.env, ensure host keys are present in SSH_KNOWN_HOSTS, "
+            "then verify with `ghosthand ls`."
         )
     else:
         print(
-            "Next: review .ghosthand.env to confirm WSL_DISTRO and REMOTE_PROJECT_ROOT."
+            "Next: review .ghosthand.env to confirm WSL_DISTRO and REMOTE_PROJECT_ROOT, "
+            "then verify with `ghosthand ls`."
         )
     return 0
 

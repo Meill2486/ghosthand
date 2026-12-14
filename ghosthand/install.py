@@ -1,0 +1,148 @@
+"""Stdlib-only global registration of the ghosthand launcher in ~/.local/bin (plus user PATH on Windows)."""
+
+from __future__ import annotations
+
+import filecmp
+import os
+import shutil
+import sys
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+from .ipc import ClientError, request
+
+_LAUNCHER = "ghosthand.exe" if os.name == "nt" else "ghosthand"
+
+
+def bin_dir() -> Path:
+    return Path.home() / ".local" / "bin"
+
+
+def _source_launcher() -> Path:
+    # pip/uv console-script launchers live next to the interpreter and embed its absolute path,
+    # so a copied (Windows) or symlinked (POSIX) launcher keeps using this environment.
+    source = Path(sys.executable).with_name(_LAUNCHER)
+    if not source.is_file():
+        raise ClientError(
+            "INSTALL_FAILED",
+            f"Launcher {source} not found; run `pip install -e .` in this environment first",
+        )
+    return source
+
+
+def _normalize(entry: str) -> str:
+    expanded = os.path.expandvars(entry.strip().strip('"'))
+    return os.path.normcase(os.path.normpath(expanded)).rstrip("\\/")
+
+
+def _on_process_path(directory: Path) -> bool:
+    entries = os.environ.get("PATH", "").split(os.pathsep)
+    return _normalize(str(directory)) in {_normalize(e) for e in entries if e.strip()}
+
+
+def _broadcast_environment_change() -> None:
+    import ctypes
+
+    # Best-effort WM_SETTINGCHANGE so Explorer-launched terminals see the new PATH.
+    result = ctypes.c_size_t()
+    with suppress(OSError, AttributeError):
+        ctypes.windll.user32.SendMessageTimeoutW(
+            0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, ctypes.byref(result)
+        )
+
+
+def _add_to_user_path(directory: Path) -> bool:
+    """Append directory to HKCU\\Environment\\Path unless present; returns whether it changed."""
+    import winreg
+
+    with winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER,
+        "Environment",
+        0,
+        winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE,
+    ) as key:
+        try:
+            value, kind = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            value, kind = "", winreg.REG_EXPAND_SZ
+        if not isinstance(value, str) or kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+            raise ClientError(
+                "INSTALL_FAILED",
+                f"User PATH has an unexpected registry type; add {directory} manually",
+            )
+        existing = {_normalize(e) for e in value.split(";") if e.strip()}
+        if _normalize(str(directory)) in existing:
+            return False
+        # Preserve the original value type (REG_EXPAND_SZ keeps %VAR% entries expandable).
+        updated = f"{value.rstrip(';')};{directory}" if value.strip(";") else str(directory)
+        winreg.SetValueEx(key, "Path", 0, kind, updated)
+    _broadcast_environment_change()
+    return True
+
+
+def install() -> dict[str, Any]:
+    """Copy (Windows) or symlink (POSIX) this environment's launcher into ~/.local/bin."""
+    source = _source_launcher()
+    directory = bin_dir()
+    target = directory / _LAUNCHER
+    directory.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    path_updated = False
+    if os.name == "nt":
+        if target.is_file() and filecmp.cmp(source, target, shallow=False):
+            lines.append(f"Launcher up to date: {target}")
+        else:
+            try:
+                shutil.copy2(source, target)
+            except OSError as exc:
+                raise ClientError(
+                    "INSTALL_FAILED",
+                    f"Cannot write {target} ({exc.strerror}); if it is running, rerun `{source} install`",
+                ) from exc
+            lines.append(f"Installed launcher: {target} (copied from {source})")
+        path_updated = _add_to_user_path(directory)
+        if path_updated:
+            lines.append(f"Added {directory} to the user PATH; open a new terminal to use `ghosthand`.")
+        elif not _on_process_path(directory):
+            lines.append(f"{directory} is already on the user PATH; open a new terminal to use `ghosthand`.")
+    else:
+        if target.is_symlink() and Path(os.readlink(target)) == source:
+            lines.append(f"Launcher up to date: {target} -> {source}")
+        else:
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            target.symlink_to(source)
+            lines.append(f"Linked launcher: {target} -> {source}")
+        if not _on_process_path(directory):
+            lines.append(f'Note: {directory} is not on PATH; add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile.')
+    return {
+        "launcher": str(target),
+        "source": str(source),
+        "path_updated": path_updated,
+        "message": "\n".join(lines),
+    }
+
+
+def uninstall() -> dict[str, Any]:
+    """Best-effort stop the daemon, then remove the launcher from ~/.local/bin (PATH is left as is)."""
+    lines: list[str] = []
+    with suppress(ClientError):
+        request("daemon.stop", start=False)
+        lines.append("Stopped the ghosthand daemon.")
+    target = bin_dir() / _LAUNCHER
+    removed = target.is_symlink() or target.exists()
+    if removed:
+        try:
+            target.unlink()
+        except OSError as exc:
+            raise ClientError(
+                "UNINSTALL_FAILED",
+                f"Cannot remove {target} ({exc.strerror}); if it is running, rerun "
+                f"`{Path(sys.executable).with_name(_LAUNCHER)} uninstall`",
+            ) from exc
+        lines.append(f"Removed launcher: {target}")
+    else:
+        lines.append(f"Launcher not installed: {target}")
+    lines.append("PATH and installed Skills were left unchanged (see `ghosthand skill uninstall`).")
+    return {"launcher": str(target), "removed": removed, "message": "\n".join(lines)}

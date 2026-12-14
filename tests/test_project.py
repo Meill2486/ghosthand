@@ -384,3 +384,30 @@ async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(
             assert "search_marker" not in stderr
         finally:
             await project._close()
+
+
+async def test_explicit_sudo_flag_overrides_process_env(remote, monkeypatch):
+    project, connect, _, _ = remote
+    monkeypatch.setenv("SSH_MCP_ENABLE_SUDO", "1")
+    assert SSHProject(project.settings).sudo_enabled
+    disabled = SSHProject(project.settings, sudo_enabled=False)
+    assert not disabled.sudo_enabled
+    with pytest.raises(GhosthandError) as error:
+        await disabled.ssh_sudo_exec(["/usr/bin/id"])
+    assert error.value.error_code == "SUDO_DISABLED"
+    monkeypatch.delenv("SSH_MCP_ENABLE_SUDO")
+    assert SSHProject(project.settings, sudo_enabled=True).sudo_enabled
+    connect.assert_not_awaited()
+
+
+async def test_public_close_releases_session_and_reconnects(remote):
+    project, connect, connection, sftp = remote
+    await project.ssh_exec("true")
+    await project.close()
+    sftp.exit.assert_called_once()
+    connection.close.assert_called_once()
+    assert project._connection is None and project._sftp is None
+    await project.close()
+    connection.close.assert_called_once()
+    await project.ssh_exec("true")
+    assert connect.await_count == 2

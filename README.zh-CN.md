@@ -2,20 +2,25 @@
 
 [English](README.md) | 简体中文
 
-轻量级、基于 `stdio` 传输的 **AsyncSSH / 本地 WSL MCP Server**，供 AI Agent 开发与运维远端 Linux 主机或 Windows 本机 WSL 发行版。
+轻量级 **AsyncSSH / 本地 WSL** 远端开发工具：以薄 `ghosthand` CLI + 本地会话 Daemon + Agent Skill 为主用形态，同时保留兼容的 `stdio` MCP Server，供 AI Agent 开发与运维远端 Linux 主机或 Windows 本机 WSL 发行版。
 
+- CLI + Daemon + Skill（主用）：任意 Agent 的 Shell 都能直接调用 `ghosthand ls/read/patch/exec/...`；后台 Daemon 按项目复用连接，`ghosthand` Skill 告诉 Agent 何时及如何使用，无需为每个宿主维护 MCP 配置。
 - 远端零安装与本地 WSL 原生直连：远端通过标准 `sshd`（`exec` + SFTP）访问；Windows 上也可通过 `wsl.exe` 直连本机 WSL，无需在 WSL 中安装或启动 `sshd`。
 - 多路复用与断线自愈：SSH 模式维护单条加密长连接与常驻 SFTP 通道；WSL 模式通过常驻轻量 `wsl_fs.py` 提供原生 POSIX 文件操作；默认 4 并发执行槽，只读工具断线时自动重连一次。
-- 内置项目模板：提供开箱即用的 SSH / WSL 模板目录（`.ghosthand.env.example` + `AGENTS.md`）与轻量初始化命令 `ghosthand-init`。
+- 内置项目模板：提供开箱即用的 SSH / WSL 模板目录（`.ghosthand.env.example` + `AGENTS.md`），通过 `ghosthand init`（兼容别名 `ghosthand-init`）生成。
 - 安全基线：严格校验 SSH 主机公钥（`known_hosts`）、禁用 agent/X11 转发、服务端 `realpath` 根目录约束、拒绝覆盖符号链接的原子写入，以及可选的 Windows 桌面逐次 `sudo` 审批。
 
 ## 架构概览
 
 ```text
-Local AI Client (Codex / Claude / Cursor / Antigravity)
-   │  stdio (JSON-RPC)
-   ▼
-server.py → ghosthand.mcp_server (FastMCP) → ghosthand.project (SSHProject)
+Agent Shell / 终端                              Local AI Client（MCP 兼容模式）
+   │  ghosthand <command>（仅标准库的薄 CLI）       │  stdio (JSON-RPC)
+   ▼                                              ▼
+ghosthand.daemon（127.0.0.1 + token, NDJSON）   server.py → ghosthand.mcp_server (FastMCP)
+   │  按项目根目录隔离会话                          │
+   └──────────────► ghosthand.project (SSHProject) ◄┘
+                      │
+   ┌──────────────────┘
    │
    ├─[SSH 模式] Single AsyncSSH Connection (keepalive=30s)
    │   ├──► Persistent SFTP Channel      ──► ssh_ls / ssh_read_file / ssh_write_file / ssh_patch_file
@@ -32,68 +37,55 @@ server.py → ghosthand.mcp_server (FastMCP) → ghosthand.project (SSHProject)
 
 ## 环境准备与安装
 
-- MCP 宿主环境：Python 3.10+（仅启用 `ssh_sudo_exec` 时要求带 `tkinter` 的交互式 Windows 桌面）。
+- 本机环境：Python 3.10+（仅启用 `sudo` 时要求带 `tkinter` 的交互式 Windows 桌面）。
 - 目标 Linux（SSH 或 WSL）：支持 POSIX shell、util-linux `setsid --wait`、`ps`/`awk`/小数秒 `sleep`，以及 Linux 侧的 `rg`（配 `xargs -0 -r`）或 `git`。后台任务（`ssh_job_*`）和 WSL 模式要求目标 Linux 装有 Python 3.9+（WSL 无需 `sshd`）。
 
-Windows PowerShell 安装示例：
+Windows PowerShell 安装示例（纯 Python 环境即可，无需 `uv` / `pipx`）：
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\ghosthand.exe install --with-skill   # 注册全局 ghosthand 命令并安装全局 Skill
 # 如需运行本地测试：
 # .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
+`ghosthand install` 仅把 `.venv\Scripts\ghosthand.exe` 启动器（内部绑定 venv 解释器绝对路径）复制到 `%USERPROFILE%\.local\bin\ghosthand.exe`，并在用户级 `PATH`（`HKCU\Environment`）缺少该目录时追加，新开终端后生效；不会把 `.venv\Scripts` 加入 `PATH`，也不生成 `.bat/.cmd` 包装。Linux/macOS 下创建 `~/.local/bin/ghosthand` 软链。日常修改源码即时生效，仅在移动仓库或重建 `.venv` 后需重新执行一次。`ghosthand uninstall` 会停止 Daemon 并删除启动器（不改动 `PATH` 与已装 Skill）。也兼容 `uv tool install -e .` / `pipx install -e .`。
+
 ## 快速开始
 
-### 1. 在客户端全局配置一次
+### 1. 安装 Agent Skill
 
-支持以项目目录作为 `cwd` 启动 MCP 服务的客户端（Orca、Codex、Claude 等）只需全局配置一次。服务采用延迟校验，仅在首次调用 `ssh_*` 工具时读取当前目录的 `.ghosthand.env`（或 `.env`），普通本地项目不受影响。
-
-标准 `mcpServers` JSON：
-
-```json
-{
-  "mcpServers": {
-    "ghosthand-mcp": {
-      "command": "D:/ghosthand-mcp/.venv/Scripts/python.exe",
-      "args": ["D:/ghosthand-mcp/server.py"]
-    }
-  }
-}
+```powershell
+ghosthand skill install                 # 全局（默认，等价 -g）：~/.agents/skills/ghosthand/SKILL.md
+ghosthand skill install --project .     # 项目级：./.agents/skills/ghosthand/SKILL.md
+ghosthand skill install --dir .claude/skills   # 自定义目录：<dir>/ghosthand/SKILL.md
+ghosthand skill status                  # not_installed / up_to_date / outdated_or_modified
 ```
 
-Codex CLI（`~/.codex/config.toml`）：
-
-```toml
-[mcp_servers.ghosthand_mcp]
-command = "D:/ghosthand-mcp/.venv/Scripts/python.exe"
-args = ["D:/ghosthand-mcp/server.py"]
-```
-
-如果只固定连接单一目标，也可以直接在客户端配置块中写静态 `env`。
+Skill 以复制方式落盘（不用 symlink）：内容一致时幂等，已修改的副本需显式 `--force` 才覆盖，目标为符号链接时一律拒绝；`ghosthand skill uninstall` 仅删除 `ghosthand/SKILL.md` 并在目录为空时清理。
 
 ### 2. 用内置模板初始化项目目录
 
-仓库内置两套模板：`ghosthand/templates/ssh/` 与 `ghosthand/templates/wsl/`（均含 `.ghosthand.env.example` 与 `AGENTS.md`），可通过 `python -m ghosthand.init` 或 `ghosthand-init` 快速生成：
+仓库内置两套模板：`ghosthand/templates/ssh/` 与 `ghosthand/templates/wsl/`（均含 `.ghosthand.env.example` 与 `AGENTS.md`），可通过 `ghosthand init`（或兼容别名 `ghosthand-init`、`python -m ghosthand.init`）快速生成：
 
 ```powershell
 # SSH 直连模式（省略参数时保留模板占位值）
-ghosthand-init ssh D:\work\my-app --host dev.example.com --user developer --root /srv/my-app
+ghosthand init ssh D:\work\my-app --host dev.example.com --user developer --root /srv/my-app
 
 # SSH 别名 / 跳板模式（自动注释 SSH_HOST 与默认 SSH_USER）
-ghosthand-init ssh D:\work\my-app --alias app --root /srv/my-app
+ghosthand init ssh D:\work\my-app --alias app --root /srv/my-app
 
-# Windows 本地 WSL 模式（默认 WSL_DISTRO=*）
-ghosthand-init wsl D:\work\my-wsl-app
-ghosthand-init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app
+# Windows 本地 WSL 模式（默认 WSL_DISTRO=*）；--with-skill 同时写入项目级 Skill
+ghosthand init wsl D:\work\my-wsl-app
+ghosthand init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app --with-skill
 ```
 
 已有 `.ghosthand.env` 或 `AGENTS.md` 时默认拒绝覆盖且不写半成品（传 `--force` 可覆盖普通文件，符号链接始终拒绝）。目标目录缺少 `.gitignore` 时自动生成最小忽略文件（可用 `--no-gitignore` 跳过）；已有 `.gitignore` 绝不修改，仅在未忽略 `.ghosthand.env` 时给出提醒。
 
 ### 3. 配置 `.ghosthand.env`
 
-配置优先级：非空进程环境变量 > `.ghosthand.env` > `.env`（`.ghosthand.env` 中赋空值可清空 `.env` 同名键；按字面量读取不做变量插值）。切勿将 `.ghosthand.env` 提交到 Git。
+CLI 与 MCP 均从当前目录向上查找 `.ghosthand.env` 确定项目目录（找不到时回退当前目录）。MCP 模式配置优先级：非空进程环境变量 > `.ghosthand.env` > `.env`（`.ghosthand.env` 中赋空值可清空 `.env` 同名键；按字面量读取不做变量插值）；CLI 的 Daemon 忽略进程环境变量，只读取各项目自己的 dotenv 文件。切勿将 `.ghosthand.env` 提交到 Git。
 
 SSH 直连示例：
 
@@ -126,6 +118,69 @@ WSL 边界注意事项：
 - DrvFs 原子写：位于 `/mnt/*` 且不支持硬链和 `renameat2(RENAME_NOREPLACE)` 的文件系统上，新建或 `create_only` 写入严格报 `ATOMIC_UNSUPPORTED`，不会静默覆盖。
 - WSL2 空闲休眠：若所有 WSL 会话退出触发空闲休眠或执行 `wsl --shutdown`，后台 `ssh_job_start` 任务会终止并变为 `lost`。MCP 关闭会话时绝不调用 `wsl --shutdown`/`--terminate`。
 
+## CLI 用法
+
+在项目目录中执行（或用 `-C <dir>` 指定）；`-C` 与 `--json` 写在子命令前后均可。远端路径为相对 `REMOTE_PROJECT_ROOT` 的 POSIX 路径，完整参数见 `ghosthand <command> --help`。
+
+```powershell
+ghosthand ls src
+ghosthand search "TODO" src --max-results 20
+ghosthand read src/app.py --start-line 1 --end-line 120      # 首行输出 sha256 与 total_lines
+ghosthand patch src/app.py --sha256 <sha> --old "DEBUG = True" --new "DEBUG = False"
+ghosthand patch src/app.py --sha256 <sha> --edits-file .\edits.json   # [{"old_text": ..., "new_text": ...}]
+ghosthand write notes.md --create-only --from-file .\notes.md
+'cd build && make 2>&1 | tail -n 50' | ghosthand exec --stdin --timeout 300
+ghosthand exec --cwd src -- ls -la                            # 选项须写在命令之前
+ghosthand output <output_id> --stream stderr --offset 8000
+ghosthand job start -- make test; ghosthand job status <job_id> --tail-lines 50; ghosthand job kill <job_id>
+ghosthand sudo --timeout 60 -- /usr/bin/systemctl restart nginx
+ghosthand daemon status | reload | stop
+```
+
+- 输出约定：默认输出清爽文本（突出 `sha256`、`total_lines`、`output_id`、`job_id`、`exit_code` 与截断提示）；`--json` 输出原始结构化结果。失败时向 stderr 输出 `ERROR [<error_code>]: <message>`（`--json` 下为 JSON 错误对象）并返回非零退出码；`exec`/`sudo` 透传远端退出码。
+- PowerShell：多行、含引号或非 ASCII 的内容请用 `--from-file`、`--edits-file` 或 `--stdin` 传入，不要直接写进参数。Windows PowerShell 5.1 管道默认按 ASCII 编码并追加换行，传非 ASCII 内容前先设置 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`（stdin 开头的 UTF-8 BOM 会被去除）。
+
+### 本地 Daemon 与 `config.toml`
+
+首次调用 CLI 时会在后台拉起 `python -m ghosthand.daemon`（不弹控制台窗口；Windows 下保留交互式桌面以显示 sudo 审批弹窗）。Daemon 监听 `127.0.0.1` 随机端口，端口与每次启动随机生成的 token 写入 `%LOCALAPPDATA%\ghosthand\daemon.json`（POSIX：`$XDG_RUNTIME_DIR/ghosthand/` 或 `~/.cache/ghosthand/`；可用 `GHOSTHAND_STATE_DIR` 覆盖），并以单实例锁防止重复启动。会话按项目根目录缓存，`.ghosthand.env`/`.env` 或 `config.toml` 变化时自动重建；空闲 20 分钟后自动退出（请求进行中绝不退出）。升级 ghosthand 后执行 `ghosthand daemon stop`，下次调用即加载新代码。
+
+用户级策略位于 `%APPDATA%\ghosthand\config.toml`（POSIX：`$XDG_CONFIG_HOME/ghosthand/config.toml` 或 `~/.config/ghosthand/config.toml`）：
+
+```toml
+enable_sudo = false                      # 为所有项目启用 `ghosthand sudo`
+sudo_projects = ["D:/work/my-app"]       # 或仅对这些项目根目录启用（按规范化路径匹配）
+idle_timeout_seconds = 1200
+```
+
+仅当 `enable_sudo = true` 或项目根目录命中 `sudo_projects` 时才启用 sudo；CLI 参数、调用方环境变量（含 `SSH_MCP_ENABLE_SUDO`）与项目 `.ghosthand.env` 均无法开启，且每次提权仍须在 Windows 桌面弹窗中人工审批。未知键或非法取值统一报 `CONFIG_INVALID`。
+
+## MCP Server（兼容模式）
+
+原有 MCP 服务继续完整保留、可并行使用。支持以项目目录作为 `cwd` 启动 MCP 服务的客户端（Orca、Codex、Claude 等）只需全局配置一次。服务采用延迟校验，仅在首次调用 `ssh_*` 工具时读取项目的 `.ghosthand.env`（或 `.env`），普通本地项目不受影响。
+
+标准 `mcpServers` JSON：
+
+```json
+{
+  "mcpServers": {
+    "ghosthand-mcp": {
+      "command": "D:/ghosthand-mcp/.venv/Scripts/python.exe",
+      "args": ["D:/ghosthand-mcp/server.py"]
+    }
+  }
+}
+```
+
+Codex CLI（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.ghosthand_mcp]
+command = "D:/ghosthand-mcp/.venv/Scripts/python.exe"
+args = ["D:/ghosthand-mcp/server.py"]
+```
+
+如果只固定连接单一目标，也可以直接在客户端配置块中写静态 `env`。
+
 ## 环境变量说明
 
 | 变量名 | 必填 | 默认值 | 说明 |
@@ -148,11 +203,11 @@ WSL 边界注意事项：
 | `SSH_TARGET_NAME` | 否 | 自动生成 | 常规响应中的目标展示标签（不会覆盖 `ssh_sudo_exec` 审批窗显示的真实目标） |
 | `SSH_MCP_COMPAT_FULL_CONTENT` | 否 | `true` | 默认在 `content` 文本中也输出完整 JSON 以兼容只读取 `content` 的客户端；设为 `0`/`false` 可切回单行摘要 |
 | `SSH_MCP_LOG_LEVEL` | 否 | `INFO` | 写往 `stderr` 的日志级别（`DEBUG` 会记录完整命令与搜索词） |
-| `SSH_MCP_ENABLE_SUDO` | 否 | 关闭 | 仅在可信 MCP 客户端进程环境设 `1` 生效（dotenv 无法启用） |
+| `SSH_MCP_ENABLE_SUDO` | 否 | 关闭 | 仅 MCP 模式：在可信 MCP 客户端进程环境设 `1` 生效（dotenv 无法启用；CLI 改用 `config.toml`） |
 
 ## MCP 工具一览
 
-SSH 与 WSL 模式共用全部 `ssh_*` 工具名。响应默认在 `structuredContent` 返回完整结构，并在 `content` 同步输出完整 JSON（设为 `SSH_MCP_COMPAT_FULL_CONTENT=0` 可切回简短摘要），同时回显 `request_id` 与 `target`。
+SSH 与 WSL 模式共用全部 `ssh_*` 工具名（与 CLI 命令一一对应：`ls`、`search`、`read`、`write`、`patch`、`exec`、`output`、`job start|status|kill`、`sudo`）。响应默认在 `structuredContent` 返回完整结构，并在 `content` 同步输出完整 JSON（设为 `SSH_MCP_COMPAT_FULL_CONTENT=0` 可切回简短摘要），同时回显 `request_id` 与 `target`。
 
 | 工具 | 签名 | 用途 |
 | --- | --- | --- |
@@ -175,7 +230,7 @@ SSH 与 WSL 模式共用全部 `ssh_*` 工具名。响应默认在 `structuredCo
 ## 提权与桌面审批（`sudo`）
 
 - 固定无人值守操作：由管理员在目标机为固定封装脚本配置精确 `NOPASSWD` sudoers 规则，Agent 通过 `ssh_exec` 调用 `sudo -n`。
-- 临时 root 命令（`ssh_sudo_exec`）：在带 `tkinter` 的交互式 Windows 桌面下，于 MCP 客户端进程环境设置 `SSH_MCP_ENABLE_SUDO=1`。Agent 提交绝对路径 `argv` 数组，本机弹窗（自动跟随 Windows 深色/浅色主题）显示真实目标（`user@host:port` 或 `wsl:<user>@<distro>`）、`cwd`、`argv` 和超时供人工核对。
+- 临时 root 命令（`ghosthand sudo` / `ssh_sudo_exec`）：在带 `tkinter` 的交互式 Windows 桌面下，通过 `config.toml`（CLI）或 MCP 客户端进程环境 `SSH_MCP_ENABLE_SUDO=1`（MCP）启用。Agent 提交绝对路径 `argv` 数组，本机弹窗（自动跟随 Windows 深色/浅色主题）显示真实目标（`user@host:port` 或 `wsl:<user>@<distro>`）、`cwd`、`argv` 和超时供人工核对。
   - 普通用户：使用 `/usr/bin/sudo -k -S` 随机提示令牌与 `/bin/dash` 放行门控（已在 Ubuntu 22.04、`!use_pty`、单密码 `pam_unix`、无首次 lecture 下验证；不支持 MFA/PTY 交互）。
   - WSL 默认 `root`（`uid=0`）：仍需在 Windows 窗口人工点击批准（隐藏密码框、初始焦点在 Cancel、禁用回车误批准），随后经 `/bin/sh` 门控直接执行。
   - 返回 `process_state=unknown`、超时或取消后，请先通过只读命令核查目标状态再决定是否重试。

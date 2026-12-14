@@ -4,6 +4,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
+from ghosthand import skill
 from ghosthand.init import init_project, main, read_template
 from ghosthand.settings import Settings
 
@@ -342,3 +343,35 @@ def test_invalid_arguments_rejected_without_side_effects(project_env, capsys):
     assert main(["ssh", str(regular_file)]) == 1
     assert "not a directory" in capsys.readouterr().err
     assert regular_file.read_text(encoding="utf-8") == "file-content\n"
+
+
+def test_with_skill_installs_project_skill_and_preflights_conflicts(project_env, capsys):
+    target = project_env / "with-skill"
+    skill_file = target / ".agents" / "skills" / "ghosthand" / "SKILL.md"
+    assert main(["ssh", str(target), "--with-skill"]) == 0
+    assert skill_file.read_text(encoding="utf-8") == skill.template()
+    assert "Skill installed" in capsys.readouterr().out
+
+    conflict = project_env / "skill-conflict"
+    conflict_skill = conflict / ".agents" / "skills" / "ghosthand" / "SKILL.md"
+    conflict_skill.parent.mkdir(parents=True)
+    conflict_skill.write_text("custom\n", encoding="utf-8")
+    assert main(["wsl", str(conflict), "--with-skill"]) == 1
+    assert "SKILL_CONFLICT" not in capsys.readouterr().out
+    assert not (conflict / ".ghosthand.env").exists()
+    assert not (conflict / "AGENTS.md").exists()
+    assert conflict_skill.read_text(encoding="utf-8") == "custom\n"
+    assert main(["wsl", str(conflict), "--with-skill", "--force"]) == 0
+    assert conflict_skill.read_text(encoding="utf-8") == skill.template()
+
+    plain = project_env / "plain"
+    assert main(["wsl", str(plain)]) == 0
+    assert not (plain / ".agents").exists()
+
+
+@pytest.mark.parametrize("mode", ["ssh", "wsl"])
+def test_slim_agents_templates_point_to_cli_and_skill(mode):
+    text = read_template(mode, "AGENTS.md")
+    assert "`ghosthand` CLI" in text and "Skill" in text
+    assert "ssh_*" in text and "ghosthand sudo" in text
+    assert len(text.splitlines()) <= 20

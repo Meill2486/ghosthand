@@ -1,0 +1,440 @@
+"""Local session daemon: authenticated NDJSON over 127.0.0.1, pooling one SSHProject per project root.
+
+Started in the background by the ghosthand CLI (or `python -m ghosthand.daemon`). Sudo policy comes
+only from the user-level config.toml, never from CLI flags, caller env vars, or project dotenv files.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import os
+import secrets
+import sys
+import time
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .errors import GhosthandError
+from .exec_output import OUTPUT_PAGE_CHARS
+from .ipc import LOCK_FILE, STATE_FILE, read_state, release_lock, state_dir, try_lock
+from .project import SSHProject
+from .settings import Settings, config_fingerprint, file_fingerprint, find_project_dir
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
+DEFAULT_IDLE_TIMEOUT = 1200
+# Generous NDJSON line limit so whole-file writes fit in a single request.
+MAX_REQUEST_BYTES = 64 * 1024 * 1024
+_CONFIG_KEYS = frozenset({"enable_sudo", "sudo_projects", "idle_timeout_seconds"})
+_REQUIRED = object()
+_PAGE = OUTPUT_PAGE_CHARS
+_NONE = type(None)
+
+# action -> (SSHProject method, {parameter: (accepted types, default)}); names mirror the MCP tool arguments.
+_PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]]]] = {
+    "ls": ("ssh_ls", {"rel_path": ((str,), "."), "max_entries": ((int,), 100)}),
+    "search": (
+        "ssh_search",
+        {
+            "pattern": ((str,), _REQUIRED),
+            "sub_path": ((str,), "."),
+            "max_results": ((int,), 50),
+            "include_hidden": ((bool,), False),
+        },
+    ),
+    "read": (
+        "ssh_read_file",
+        {
+            "rel_path": ((str,), _REQUIRED),
+            "start_line": ((int,), 1),
+            "end_line": ((int,), 200),
+        },
+    ),
+    "write": (
+        "ssh_write_file",
+        {
+            "rel_path": ((str,), _REQUIRED),
+            "content": ((str,), _REQUIRED),
+            "expected_sha256": ((str, _NONE), None),
+            "create_only": ((bool,), False),
+        },
+    ),
+    "patch": (
+        "ssh_patch_file",
+        {
+            "rel_path": ((str,), _REQUIRED),
+            "edits": ((list,), _REQUIRED),
+            "expected_sha256": ((str,), _REQUIRED),
+        },
+    ),
+    "exec": (
+        "ssh_exec",
+        {"command": ((str,), _REQUIRED), "cwd": ((str,), "."), "timeout": ((int,), 30)},
+    ),
+    "output": (
+        "ssh_output",
+        {
+            "output_id": ((str,), _REQUIRED),
+            "stream": ((str,), "stdout"),
+            "offset": ((int,), 0),
+            "length": ((int,), _PAGE),
+        },
+    ),
+    "job_start": ("ssh_job_start", {"command": ((str,), _REQUIRED), "cwd": ((str,), ".")}),
+    "job_status": (
+        "ssh_job_status",
+        {"job_id": ((str,), _REQUIRED), "offset": ((int,), 0), "length": ((int,), _PAGE)},
+    ),
+    "job_kill": ("ssh_job_kill", {"job_id": ((str,), _REQUIRED)}),
+    "sudo": (
+        "ssh_sudo_exec",
+        {"argv": ((list,), _REQUIRED), "cwd": ((str,), "."), "timeout": ((int,), 30)},
+    ),
+}
+
+
+def user_config_path() -> Path:
+    """User-level daemon policy file (%APPDATA%/ghosthand or $XDG_CONFIG_HOME/ghosthand)."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        root = Path(base) if base else Path.home() / "AppData" / "Roaming"
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME")
+        root = Path(base) if base else Path.home() / ".config"
+    return root / "ghosthand" / "config.toml"
+
+
+def _canonical(path: Path) -> str:
+    return os.path.normcase(str(path.resolve()))
+
+
+@dataclass(frozen=True)
+class UserConfig:
+    """Trusted user-level daemon policy; sudo_projects holds canonical (resolved, normcased) paths."""
+
+    enable_sudo: bool = False
+    sudo_projects: frozenset[str] = frozenset()
+    idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT
+
+    def sudo_allowed(self, project_dir: Path) -> bool:
+        return self.enable_sudo or _canonical(project_dir) in self.sudo_projects
+
+
+def load_user_config(path: Path) -> UserConfig:
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return UserConfig()
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise GhosthandError(
+            "CONFIG_INVALID", f"Cannot parse user config {path}"
+        ) from exc
+    enable = data.get("enable_sudo", False)
+    projects = data.get("sudo_projects", [])
+    idle = data.get("idle_timeout_seconds", DEFAULT_IDLE_TIMEOUT)
+    # Reject unknown keys so a typo cannot silently leave policy at an unexpected default.
+    if (
+        set(data) - _CONFIG_KEYS
+        or not isinstance(enable, bool)
+        or not isinstance(projects, list)
+        or not all(
+            isinstance(item, str) and Path(item).expanduser().is_absolute()
+            for item in projects
+        )
+        or isinstance(idle, bool)
+        or not isinstance(idle, int)
+        or idle < 1
+    ):
+        raise GhosthandError(
+            "CONFIG_INVALID",
+            f"Invalid user config {path}: allowed keys are enable_sudo (bool), "
+            "sudo_projects (list of absolute paths), idle_timeout_seconds (int >= 1)",
+        )
+    return UserConfig(
+        enable_sudo=enable,
+        sudo_projects=frozenset(_canonical(Path(item).expanduser()) for item in projects),
+        idle_timeout_seconds=idle,
+    )
+
+
+def _arguments(action: str, params: object) -> dict[str, Any]:
+    spec = _PROJECT_ACTIONS[action][1]
+    if not isinstance(params, dict):
+        raise GhosthandError("INVALID_ARGUMENT", "params must be an object")
+    unknown = sorted(set(params) - set(spec))
+    if unknown:
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "Unknown parameters", fields=[str(n) for n in unknown]
+        )
+    arguments: dict[str, Any] = {}
+    for name, (kinds, default) in spec.items():
+        value = params.get(name, default)
+        if (
+            value is _REQUIRED
+            or (isinstance(value, bool) and bool not in kinds)
+            or not isinstance(value, kinds)
+        ):
+            raise GhosthandError(
+                "INVALID_ARGUMENT", f"Missing or invalid parameter: {name}", fields=[name]
+            )
+        arguments[name] = value
+    # Element checks the MCP layer gets from pydantic models.
+    if action == "output" and arguments["stream"] not in ("stdout", "stderr"):
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "stream must be stdout or stderr", fields=["stream"]
+        )
+    if action == "sudo" and not all(isinstance(arg, str) for arg in arguments["argv"]):
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "argv must be a list of strings", fields=["argv"]
+        )
+    if action == "patch" and not all(
+        isinstance(edit, dict)
+        and set(edit) == {"old_text", "new_text"}
+        and all(isinstance(text, str) for text in edit.values())
+        for edit in arguments["edits"]
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            'edits must be a list of {"old_text": str, "new_text": str}',
+            fields=["edits"],
+        )
+    return arguments
+
+
+@dataclass
+class ManagedSession:
+    project: SSHProject
+    env_fingerprint: tuple[tuple[int, int] | None, ...]
+    config_fingerprint: tuple[int, int] | None
+
+
+def _write_state(state: dict[str, Any]) -> None:
+    path = state_dir() / STATE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{STATE_FILE}.{os.getpid()}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        json.dump(state, file)
+    os.replace(temporary, path)
+
+
+class Daemon:
+    """Serves one NDJSON request per connection and pools SSHProject sessions by canonical project root."""
+
+    def __init__(self, config_path: Path | None = None) -> None:
+        self.config_path = config_path or user_config_path()
+        self.token = secrets.token_urlsafe(32)
+        self.port = 0
+        self.started_at = time.time()
+        self.sessions: dict[Path, ManagedSession] = {}
+        self._config = UserConfig()
+        self._config_fingerprint: tuple[int, int] | None = None
+        self._pool_lock = asyncio.Lock()
+        self._stop = asyncio.Event()
+        self._active = 0
+        self._last_activity = time.monotonic()
+
+    def _user_config(self) -> UserConfig:
+        fingerprint = file_fingerprint(self.config_path)
+        if fingerprint != self._config_fingerprint:
+            # On parse failure keep the old fingerprint so every request reports CONFIG_INVALID until fixed.
+            self._config = load_user_config(self.config_path)
+            self._config_fingerprint = fingerprint
+        return self._config
+
+    async def _project(self, start: Path) -> SSHProject:
+        config = self._user_config()
+        root = find_project_dir(start)
+        async with self._pool_lock:
+            env_fingerprint = config_fingerprint(root)
+            session = self.sessions.get(root)
+            if session is not None:
+                if (
+                    session.env_fingerprint == env_fingerprint
+                    and session.config_fingerprint == self._config_fingerprint
+                ):
+                    return session.project
+                # Project dotenv or user config changed: drop the old connection before rebuilding.
+                del self.sessions[root]
+                await session.project.close()
+            project = SSHProject(
+                Settings.from_env(root, process_env=False),
+                sudo_enabled=config.sudo_allowed(root),
+            )
+            self.sessions[root] = ManagedSession(
+                project, env_fingerprint, self._config_fingerprint
+            )
+            return project
+
+    async def _close_sessions(self) -> int:
+        async with self._pool_lock:
+            sessions = list(self.sessions.values())
+            self.sessions.clear()
+            for session in sessions:
+                await session.project.close()
+        return len(sessions)
+
+    def _status(self) -> dict[str, Any]:
+        return {
+            "pid": os.getpid(),
+            "port": self.port,
+            "started_at": self.started_at,
+            "uptime_seconds": round(time.time() - self.started_at),
+            "idle_timeout_seconds": self._config.idle_timeout_seconds,
+            "config_path": str(self.config_path),
+            "executable": sys.executable,
+            "sessions": [
+                {
+                    "project_dir": str(root),
+                    # Resolved user@distro / host once connected, configured target before.
+                    "target": session.project._effective_target(),
+                    "sudo_enabled": session.project.sudo_enabled,
+                }
+                for root, session in self.sessions.items()
+            ],
+        }
+
+    async def _dispatch(self, request: dict[str, Any]) -> Any:
+        action = request.get("action")
+        if action == "daemon.status":
+            return self._status()
+        if action == "daemon.stop":
+            return {"stopping": True}
+        if action == "daemon.reload":
+            closed = await self._close_sessions()
+            config = self._user_config()
+            return {
+                "closed_sessions": closed,
+                "idle_timeout_seconds": config.idle_timeout_seconds,
+            }
+        if not isinstance(action, str) or action not in _PROJECT_ACTIONS:
+            raise GhosthandError("INVALID_ARGUMENT", "Unknown action")
+        project_dir = request.get("project_dir")
+        if not isinstance(project_dir, str) or not Path(project_dir).is_absolute():
+            raise GhosthandError(
+                "INVALID_ARGUMENT", "project_dir must be an absolute local path"
+            )
+        arguments = _arguments(action, request.get("params", {}))
+        project = await self._project(Path(project_dir))
+        return await getattr(project, _PROJECT_ACTIONS[action][0])(**arguments)
+
+    async def _respond(self, request: object) -> dict[str, Any]:
+        token = request.get("token") if isinstance(request, dict) else None
+        if not isinstance(token, str) or not hmac.compare_digest(
+            token.encode(), self.token.encode()
+        ):
+            return {
+                "ok": False,
+                "error": GhosthandError("AUTH_FAILED", "Invalid daemon token").payload(),
+            }
+        assert isinstance(request, dict)
+        try:
+            return {"ok": True, "result": await self._dispatch(request)}
+        except GhosthandError as exc:
+            return {"ok": False, "error": exc.payload()}
+        except Exception as exc:  # noqa: BLE001
+            # IPC trust boundary: report only the exception type so tracebacks and secrets never leak.
+            error = GhosthandError(
+                "INTERNAL_ERROR", f"Unexpected daemon error ({type(exc).__name__})"
+            )
+            return {"ok": False, "error": error.payload()}
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self._active += 1
+        self._last_activity = time.monotonic()
+        stop = False
+        try:
+            try:
+                # readline raises ValueError when a line exceeds MAX_REQUEST_BYTES.
+                request = json.loads(await reader.readline())
+            except ValueError:
+                response = {
+                    "ok": False,
+                    "error": GhosthandError(
+                        "INVALID_REQUEST", "Malformed or oversized request"
+                    ).payload(),
+                }
+            else:
+                response = await self._respond(request)
+                stop = response["ok"] and request.get("action") == "daemon.stop"
+            writer.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
+            with suppress(ConnectionError):
+                await writer.drain()
+        finally:
+            writer.close()
+            with suppress(ConnectionError):
+                await writer.wait_closed()
+            self._active -= 1
+            self._last_activity = time.monotonic()
+        if stop:
+            self._stop.set()
+
+    async def _watch_idle(self) -> None:
+        while True:
+            timeout = self._config.idle_timeout_seconds
+            idle = time.monotonic() - self._last_activity
+            # Never exit mid-request; in-flight work keeps the daemon alive.
+            if self._active == 0 and idle >= timeout:
+                self._stop.set()
+                return
+            # Poll every second so a changed idle_timeout_seconds applies promptly.
+            await asyncio.sleep(1.0)
+
+    async def serve(self) -> None:
+        """Listen on 127.0.0.1, publish daemon.json, and run until stopped or idle."""
+        with suppress(GhosthandError):
+            # An invalid config.toml still lets the daemon start; requests then report CONFIG_INVALID.
+            self._user_config()
+        server = await asyncio.start_server(
+            self._handle, "127.0.0.1", 0, limit=MAX_REQUEST_BYTES
+        )
+        self.port = server.sockets[0].getsockname()[1]
+        _write_state(
+            {
+                "pid": os.getpid(),
+                "port": self.port,
+                "token": self.token,
+                "started_at": self.started_at,
+            }
+        )
+        watcher = asyncio.create_task(self._watch_idle())
+        try:
+            await self._stop.wait()
+        finally:
+            watcher.cancel()
+            server.close()
+            await server.wait_closed()
+            await self._close_sessions()
+            state = read_state()
+            if state is not None and state.get("token") == self.token:
+                with suppress(FileNotFoundError):
+                    (state_dir() / STATE_FILE).unlink()
+
+
+def main() -> int:
+    """Run the daemon in the foreground; exits immediately if another daemon owns the state dir."""
+    lock = try_lock(state_dir() / LOCK_FILE)
+    if lock is None:
+        return 0
+    try:
+        # Holding the lock proves any daemon.json is from a crashed daemon; drop it so clients
+        # polling during startup never connect to the stale port.
+        with suppress(FileNotFoundError):
+            (state_dir() / STATE_FILE).unlink()
+        asyncio.run(Daemon().serve())
+    finally:
+        release_lock(lock)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

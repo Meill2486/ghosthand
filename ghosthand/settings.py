@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -14,6 +15,8 @@ from .errors import GhosthandError
 from .ssh_config import Endpoint, resolve_alias
 
 OUTPUT_LIMIT = 20_000
+# Project dotenv files in precedence order; the first marks the project root for upward search.
+PROJECT_ENV_FILES = (".ghosthand.env", ".env")
 # Disallow Windows path chars and leading '-' (wsl.exe option injection); '*' selects default distro.
 _WSL_DISTRO_FORBIDDEN = set('/\\:*?"<>|')
 # Match POSIX usernames (plus domain/machine accounts ending in '$') passed to wsl.exe --user.
@@ -33,6 +36,29 @@ def _valid_wsl_distro(name: str) -> bool:
         or char in _WSL_DISTRO_FORBIDDEN
         for char in name
     )
+
+
+def find_project_dir(start: Path | None = None) -> Path:
+    """Return the nearest resolved directory at or above start containing .ghosthand.env, else resolved start."""
+    base = (start or Path.cwd()).resolve()
+    for directory in (base, *base.parents):
+        if (directory / PROJECT_ENV_FILES[0]).is_file():
+            return directory
+    return base
+
+
+def file_fingerprint(path: Path) -> tuple[int, int] | None:
+    """Cheap change marker (mtime_ns, size) for a config file; None when it does not exist."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def config_fingerprint(project_dir: Path) -> tuple[tuple[int, int] | None, ...]:
+    """Fingerprint of the project dotenv files so long-lived sessions can detect edits."""
+    return tuple(file_fingerprint(project_dir / name) for name in PROJECT_ENV_FILES)
 
 
 @dataclass(frozen=True)
@@ -79,11 +105,16 @@ class Settings:
         return f"{self.user}@{self.host}:{self.port}"
 
     @classmethod
-    def from_env(cls, cwd: Path | None = None) -> Settings:
-        base_dir = cwd or Path.cwd()
+    def from_env(cls, cwd: Path | None = None, *, process_env: bool = True) -> Settings:
+        """Load settings for the project found upward from cwd.
+
+        process_env=False ignores process environment variables so a shared daemon
+        configures each project only from its own dotenv files.
+        """
+        base_dir = find_project_dir(cwd)
         project_values: dict[str, str] = {}
         # Precedence: process env > .ghosthand.env > .env; disable interpolation so '$' in secrets stays literal.
-        for filename in (".ghosthand.env", ".env"):
+        for filename in PROJECT_ENV_FILES:
             env_path = base_dir / filename
             if env_path.is_file():
                 try:
@@ -98,8 +129,10 @@ class Settings:
                     if value is not None:
                         project_values.setdefault(name, value)
 
+        environ: Mapping[str, str] = os.environ if process_env else {}
+
         def get(name: str, default: str = "") -> str:
-            return os.environ.get(name) or project_values.get(name, default)
+            return environ.get(name) or project_values.get(name, default)
 
         host, user, root = (
             get(name).strip()

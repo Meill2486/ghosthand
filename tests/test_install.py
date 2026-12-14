@@ -1,0 +1,185 @@
+# pyright: standard
+import contextlib
+import os
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from ghosthand import cli, skill
+from ghosthand import install as installer
+from ghosthand.ipc import ClientError
+
+LAUNCHER = "ghosthand.exe" if os.name == "nt" else "ghosthand"
+
+
+class FakeWinreg(types.ModuleType):
+    HKEY_CURRENT_USER = "HKCU"
+    KEY_QUERY_VALUE = 1
+    KEY_SET_VALUE = 2
+    REG_SZ = 1
+    REG_EXPAND_SZ = 2
+
+    def __init__(self, value=None, kind=2):
+        super().__init__("winreg")
+        self.values = {} if value is None else {"Path": (value, kind)}
+        self.writes = []
+
+    def OpenKey(self, root, sub_key, reserved, access):
+        assert (root, sub_key, access) == ("HKCU", "Environment", 3)
+        return contextlib.nullcontext(self)
+
+    def QueryValueEx(self, key, name):
+        if name not in self.values:
+            raise FileNotFoundError(name)
+        return self.values[name]
+
+    def SetValueEx(self, key, name, reserved, kind, value):
+        self.values[name] = (value, kind)
+        self.writes.append((name, kind, value))
+
+
+@pytest.fixture
+def fake_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    for name in ("USERPROFILE", "HOME"):
+        monkeypatch.setenv(name, str(home))
+    scripts = tmp_path / "venv" / ("Scripts" if os.name == "nt" else "bin")
+    scripts.mkdir(parents=True)
+    (scripts / LAUNCHER).write_bytes(b"launcher-v1")
+    monkeypatch.setattr(sys, "executable", str(scripts / "python.exe"))
+    monkeypatch.setattr(installer, "request", lambda *a, **k: (_ for _ in ()).throw(ClientError("DAEMON_NOT_RUNNING", "x")))
+    assert Path.home() == home
+    return home, scripts
+
+
+@pytest.fixture
+def broadcasts(monkeypatch):
+    calls = []
+    monkeypatch.setattr(installer, "_broadcast_environment_change", lambda: calls.append(1))
+    return calls
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows launcher copy and HKCU PATH")
+def test_windows_install_copies_launcher_and_updates_user_path(fake_home, monkeypatch, broadcasts, capsys):
+    home, scripts = fake_home
+    registry = FakeWinreg(r"C:\Windows;%SystemRoot%\system32;", FakeWinreg.REG_EXPAND_SZ)
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    monkeypatch.setenv("PATH", r"C:\Windows")
+    bin_dir = home / ".local" / "bin"
+
+    assert cli.main(["install"]) == 0
+    assert (bin_dir / LAUNCHER).read_bytes() == b"launcher-v1"
+    assert registry.writes == [
+        ("Path", FakeWinreg.REG_EXPAND_SZ, rf"C:\Windows;%SystemRoot%\system32;{bin_dir}")
+    ]
+    assert broadcasts == [1]
+    out = capsys.readouterr().out
+    assert "Installed launcher" in out and "open a new terminal" in out
+    assert not (scripts / "ghosthand.bat").exists() and not (bin_dir / "ghosthand.cmd").exists()
+
+    # Second run: launcher unchanged, PATH entry recognized case-insensitively with a trailing slash.
+    registry.values["Path"] = (rf"C:\Windows;{str(bin_dir).upper()}\\", FakeWinreg.REG_EXPAND_SZ)
+    registry.writes.clear()
+    report = installer.install()
+    assert "up to date" in report["message"] and report["path_updated"] is False
+    assert registry.writes == [] and broadcasts == [1]
+
+    (scripts / LAUNCHER).write_bytes(b"launcher-v2")
+    installer.install()
+    assert (bin_dir / LAUNCHER).read_bytes() == b"launcher-v2"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows HKCU PATH")
+@pytest.mark.parametrize(
+    ("initial", "expected_kind"),
+    [(None, FakeWinreg.REG_EXPAND_SZ), ("C:\\Tools", FakeWinreg.REG_SZ)],
+)
+def test_windows_path_value_type_preserved(fake_home, monkeypatch, broadcasts, initial, expected_kind):
+    home, _ = fake_home
+    registry = FakeWinreg(initial, FakeWinreg.REG_SZ) if initial else FakeWinreg()
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    report = installer.install()
+    bin_dir = home / ".local" / "bin"
+    expected = f"C:\\Tools;{bin_dir}" if initial else str(bin_dir)
+    assert registry.values["Path"] == (expected, expected_kind)
+    assert report["path_updated"] is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows HKCU PATH")
+def test_windows_path_with_expandable_entry_is_deduplicated(fake_home, monkeypatch, broadcasts):
+    registry = FakeWinreg(r"%USERPROFILE%\.local\bin", FakeWinreg.REG_EXPAND_SZ)
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    assert installer.install()["path_updated"] is False
+    assert registry.writes == [] and broadcasts == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink launcher")
+def test_posix_install_symlinks_launcher(fake_home, monkeypatch):
+    home, scripts = fake_home
+    monkeypatch.setenv("PATH", "/usr/bin")
+    report = installer.install()
+    target = home / ".local" / "bin" / LAUNCHER
+    assert target.is_symlink() and target.resolve() == (scripts / LAUNCHER).resolve()
+    assert "not on PATH" in report["message"]
+    assert "up to date" in installer.install()["message"]
+
+
+def test_install_requires_launcher_next_to_interpreter(fake_home, monkeypatch, capsys):
+    _, scripts = fake_home
+    (scripts / LAUNCHER).unlink()
+    assert cli.main(["install"]) == 1
+    assert "ERROR [INSTALL_FAILED]" in capsys.readouterr().err
+    assert not (fake_home[0] / ".local").exists()
+
+
+@pytest.mark.parametrize("problem", ["modified", "symlink"])
+def test_install_with_skill_preflight_fails_before_mutating(fake_home, monkeypatch, broadcasts, capsys, problem):
+    home, _ = fake_home
+    registry = FakeWinreg("C:\\Tools", FakeWinreg.REG_SZ)
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    skill_dir = home / ".agents" / "skills" / "ghosthand"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("custom\n", encoding="utf-8")
+    if problem == "symlink":
+        original = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda self: self == skill_dir or original(self))
+    expected = "SKILL_CONFLICT" if problem == "modified" else "SKILL_SYMLINK"
+    assert cli.main(["install", "--with-skill"]) == 1
+    assert f"ERROR [{expected}]" in capsys.readouterr().err
+    assert not (home / ".local").exists()
+    assert registry.writes == [] and broadcasts == []
+    assert (skill_dir / "SKILL.md").read_text(encoding="utf-8") == "custom\n"
+
+
+def test_install_with_skill_and_uninstall(fake_home, monkeypatch, broadcasts, capsys):
+    home, _ = fake_home
+    monkeypatch.setitem(sys.modules, "winreg", FakeWinreg(""))
+    stops = []
+
+    def fake_request(action, params=None, *, project_dir=None, start=True):
+        stops.append((action, start))
+        return {"stopping": True}
+
+    assert cli.main(["install", "--with-skill"]) == 0
+    skill_file = home / ".agents" / "skills" / "ghosthand" / "SKILL.md"
+    assert skill_file.read_text(encoding="utf-8") == skill.template()
+    skill_file.write_text("custom", encoding="utf-8")
+    assert cli.main(["install", "--with-skill"]) == 1
+    assert "SKILL_CONFLICT" in capsys.readouterr().err
+    assert cli.main(["install", "--with-skill", "--force"]) == 0
+    assert skill_file.read_text(encoding="utf-8") == skill.template()
+
+    monkeypatch.setattr(installer, "request", fake_request)
+    assert cli.main(["uninstall"]) == 0
+    assert stops == [("daemon.stop", False)]
+    assert not (home / ".local" / "bin" / LAUNCHER).exists()
+    out = capsys.readouterr().out
+    assert "Stopped the ghosthand daemon" in out and "Removed launcher" in out
+    assert skill_file.is_file()
+
+    monkeypatch.setattr(installer, "request", lambda *a, **k: (_ for _ in ()).throw(ClientError("DAEMON_NOT_RUNNING", "x")))
+    report = installer.uninstall()
+    assert report["removed"] is False and "not installed" in report["message"]
