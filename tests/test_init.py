@@ -375,3 +375,52 @@ def test_slim_agents_templates_point_to_cli_and_skill(mode):
     assert "`ghosthand` CLI" in text and "Skill" in text
     assert "ssh_*" in text and "ghosthand sudo" in text
     assert len(text.splitlines()) <= 20
+
+
+def test_skip_existing_keeps_env_and_creates_missing_files(project_env, capsys):
+    target = project_env / "existing-env"
+    target.mkdir()
+    custom_env = "SSH_HOST=my.real.host\nSSH_USER=me\nREMOTE_PROJECT_ROOT=/srv/me\n"
+    (target / ".ghosthand.env").write_text(custom_env, encoding="utf-8")
+
+    assert main(["ssh", str(target), "--skip-existing"]) == 0
+    out = capsys.readouterr().out
+    assert (target / ".ghosthand.env").read_text(encoding="utf-8") == custom_env
+    assert (target / "AGENTS.md").read_text(encoding="utf-8") == read_template(
+        "ssh", "AGENTS.md"
+    )
+    assert (target / ".gitignore").is_file()
+    assert "Skipped existing:" in out and str(target / ".ghosthand.env") in out
+
+    # Second run is a safe no-op when both files already exist.
+    assert main(["ssh", str(target), "--skip-existing"]) == 0
+    assert (target / ".ghosthand.env").read_text(encoding="utf-8") == custom_env
+
+
+def test_skip_existing_with_skill_and_mutual_exclusion(project_env, capsys):
+    target = project_env / "skip-with-skill"
+    skill_file = target / ".agents" / "skills" / "ghosthand" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+    (target / ".ghosthand.env").write_text("WSL_DISTRO=*\nREMOTE_PROJECT_ROOT=/srv/a\n", encoding="utf-8")
+    skill_file.write_text("my-custom-skill\n", encoding="utf-8")
+
+    assert main(["wsl", str(target), "--skip-existing", "--with-skill"]) == 0
+    out = capsys.readouterr().out
+    assert (target / ".ghosthand.env").read_text(encoding="utf-8") == "WSL_DISTRO=*\nREMOTE_PROJECT_ROOT=/srv/a\n"
+    assert skill_file.read_text(encoding="utf-8") == "my-custom-skill\n"
+    assert (target / "AGENTS.md").read_text(encoding="utf-8") == read_template("wsl", "AGENTS.md")
+    assert "Skipped existing Skill:" in out
+
+    # Missing Skill is still created under --skip-existing --with-skill.
+    fresh_skill = project_env / "skip-create-skill"
+    fresh_skill.mkdir()
+    (fresh_skill / ".ghosthand.env").write_text("WSL_DISTRO=*\nREMOTE_PROJECT_ROOT=/srv/b\n", encoding="utf-8")
+    assert main(["wsl", str(fresh_skill), "--skip-existing", "--with-skill"]) == 0
+    assert (fresh_skill / ".agents" / "skills" / "ghosthand" / "SKILL.md").read_text(
+        encoding="utf-8"
+    ) == skill.template()
+
+    # --force and --skip-existing are mutually exclusive.
+    assert main(["ssh", str(target), "--force", "--skip-existing"]) == 2
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        init_project("ssh", target, force=True, skip_existing=True)

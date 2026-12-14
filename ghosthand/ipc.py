@@ -51,6 +51,17 @@ def state_dir() -> Path:
     return (Path(runtime) if runtime else Path.home() / ".cache") / "ghosthand"
 
 
+def user_config_path() -> Path:
+    """User-level daemon policy file (%APPDATA%/ghosthand or $XDG_CONFIG_HOME/ghosthand)."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        root = Path(base) if base else Path.home() / "AppData" / "Roaming"
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME")
+        root = Path(base) if base else Path.home() / ".config"
+    return root / "ghosthand" / "config.toml"
+
+
 def try_lock(path: Path) -> IO[bytes] | None:
     """Take an exclusive non-blocking lock; return the open handle, or None if another holder exists."""
     path.parent.mkdir(parents=True, exist_ok=True)

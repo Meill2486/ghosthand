@@ -50,7 +50,7 @@ py -m venv .venv
 # .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-`ghosthand install` 仅把 `.venv\Scripts\ghosthand.exe` 启动器（内部绑定 venv 解释器绝对路径）复制到 `%USERPROFILE%\.local\bin\ghosthand.exe`，并在用户级 `PATH`（`HKCU\Environment`）缺少该目录时追加，新开终端后生效；不会把 `.venv\Scripts` 加入 `PATH`，也不生成 `.bat/.cmd` 包装。Linux/macOS 下创建 `~/.local/bin/ghosthand` 软链。日常修改源码即时生效，仅在移动仓库或重建 `.venv` 后需重新执行一次。`ghosthand uninstall` 会停止 Daemon 并删除启动器（不改动 `PATH` 与已装 Skill）。也兼容 `uv tool install -e .` / `pipx install -e .`。
+`ghosthand install` 仅把 `.venv\Scripts\ghosthand.exe` 启动器（内部绑定 venv 解释器绝对路径）复制到 `%USERPROFILE%\.local\bin\ghosthand.exe`，在用户级 `PATH`（`HKCU\Environment`）缺少该目录时追加，并在用户级 `config.toml` 不存在时自动生成带注释的默认模板（`enable_sudo = false`，已有文件绝不覆盖），新开终端后生效；不会把 `.venv\Scripts` 加入 `PATH`，也不生成 `.bat/.cmd` 包装。Linux/macOS 下创建 `~/.local/bin/ghosthand` 软链。日常修改源码即时生效，仅在移动仓库或重建 `.venv` 后需重新执行一次。`ghosthand uninstall` 会停止 Daemon 并删除启动器（不改动 `PATH`、`config.toml` 与已装 Skill）。也兼容 `uv tool install -e .` / `pipx install -e .`。
 
 ## 快速开始
 
@@ -81,7 +81,7 @@ ghosthand init wsl D:\work\my-wsl-app
 ghosthand init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app --with-skill
 ```
 
-已有 `.ghosthand.env` 或 `AGENTS.md` 时默认拒绝覆盖且不写半成品（传 `--force` 可覆盖普通文件，符号链接始终拒绝）。目标目录缺少 `.gitignore` 时自动生成最小忽略文件（可用 `--no-gitignore` 跳过）；已有 `.gitignore` 绝不修改，仅在未忽略 `.ghosthand.env` 时给出提醒。
+已有 `.ghosthand.env` 或 `AGENTS.md` 时默认拒绝覆盖且不写半成品（传 `--force` 可覆盖普通文件，符号链接始终拒绝）；若已提前写好 `.ghosthand.env`，可传 `--skip-existing` 保留已有文件、仅补全缺失的 `AGENTS.md`/`.gitignore`（以及可选 `--with-skill`）。目标目录缺少 `.gitignore` 时自动生成最小忽略文件（可用 `--no-gitignore` 跳过）；已有 `.gitignore` 绝不修改，仅在未忽略 `.ghosthand.env` 时给出提醒。
 
 ### 3. 配置 `.ghosthand.env`
 

@@ -20,7 +20,15 @@ from typing import Any
 
 from .errors import GhosthandError
 from .exec_output import OUTPUT_PAGE_CHARS
-from .ipc import LOCK_FILE, STATE_FILE, read_state, release_lock, state_dir, try_lock
+from .ipc import (
+    LOCK_FILE,
+    STATE_FILE,
+    read_state,
+    release_lock,
+    state_dir,
+    try_lock,
+    user_config_path,
+)
 from .project import SSHProject
 from .settings import Settings, config_fingerprint, file_fingerprint, find_project_dir
 
@@ -98,17 +106,6 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
         {"argv": ((list,), _REQUIRED), "cwd": ((str,), "."), "timeout": ((int,), 30)},
     ),
 }
-
-
-def user_config_path() -> Path:
-    """User-level daemon policy file (%APPDATA%/ghosthand or $XDG_CONFIG_HOME/ghosthand)."""
-    if os.name == "nt":
-        base = os.environ.get("APPDATA")
-        root = Path(base) if base else Path.home() / "AppData" / "Roaming"
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME")
-        root = Path(base) if base else Path.home() / ".config"
-    return root / "ghosthand" / "config.toml"
 
 
 def _canonical(path: Path) -> str:

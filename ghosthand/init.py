@@ -47,6 +47,7 @@ class InitResult:
     mode: Mode
     target_dir: Path
     created_files: tuple[Path, ...]
+    skipped_files: tuple[Path, ...] = ()
     gitignore_warning: str | None = None
 
 
@@ -121,11 +122,14 @@ def init_project(
     root: str | None = None,
     known_hosts: str | None = None,
     force: bool = False,
+    skip_existing: bool = False,
     no_gitignore: bool = False,
 ) -> InitResult:
     """Render and write ghosthand-mcp project files into target_dir."""
     if mode not in ("ssh", "wsl"):
         raise ValueError(f"Unsupported mode: {mode}")
+    if force and skip_existing:
+        raise ValueError("--force and --skip-existing are mutually exclusive")
 
     updates: dict[str, str] = {}
     comment_out: set[str] = set()
@@ -196,32 +200,45 @@ def init_project(
     managed_paths = (env_path, agents_path)
 
     # Check all target conflicts before creating the directory or writing any file.
-    if not force:
+    if skip_existing:
+        skipped_set = {p for p in managed_paths if p.exists() or p.is_symlink()}
+    elif not force:
         existing = [p.name for p in managed_paths if p.exists() or p.is_symlink()]
         if existing:
             raise FileExistsError(
                 f"Refusing to overwrite existing file(s) in {target}: "
-                f"{', '.join(existing)} (pass --force to overwrite)"
+                f"{', '.join(existing)} (pass --force to overwrite or --skip-existing to keep them)"
             )
+        skipped_set = set()
     else:
         for path in managed_paths:
             if path.is_symlink():
                 raise FileExistsError(f"Refusing to overwrite symlink: {path}")
             if path.is_dir():
                 raise IsADirectoryError(f"Cannot overwrite directory with file: {path}")
+        skipped_set = set()
 
-    env_content = _render_env_template(
-        read_template(mode, ".ghosthand.env.example"),
-        updates=updates,
-        comment_out=comment_out,
-    )
-    agents_content = read_template(mode, "AGENTS.md")
+    rendered: list[tuple[Path, str]] = []
+    if env_path not in skipped_set:
+        rendered.append(
+            (
+                env_path,
+                _render_env_template(
+                    read_template(mode, ".ghosthand.env.example"),
+                    updates=updates,
+                    comment_out=comment_out,
+                ),
+            )
+        )
+    if agents_path not in skipped_set:
+        rendered.append((agents_path, read_template(mode, "AGENTS.md")))
 
     target.mkdir(parents=True, exist_ok=True)
-    env_path.write_text(env_content, encoding="utf-8", newline="\n")
-    agents_path.write_text(agents_content, encoding="utf-8", newline="\n")
-
-    created: list[Path] = [env_path, agents_path]
+    created: list[Path] = []
+    for path, content in rendered:
+        path.write_text(content, encoding="utf-8", newline="\n")
+        created.append(path)
+    skipped = tuple(p for p in managed_paths if p in skipped_set)
     gitignore_warning: str | None = None
     if not no_gitignore:
         gitignore_path = target / ".gitignore"
@@ -243,6 +260,7 @@ def init_project(
         mode=mode,
         target_dir=target,
         created_files=tuple(created),
+        skipped_files=skipped,
         gitignore_warning=gitignore_warning,
     )
 
@@ -280,16 +298,6 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         dest="known_hosts",
         help="Path to OpenSSH known_hosts file",
     )
-    ssh_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Overwrite existing .ghosthand.env and AGENTS.md",
-    )
-    ssh_parser.add_argument(
-        "--no-gitignore",
-        action="store_true",
-        help="Do not create or check .gitignore",
-    )
 
     wsl_parser = subparsers.add_parser(
         "wsl", help="Initialize a Windows local WSL target project"
@@ -312,18 +320,24 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         "--root",
         help="WSL Linux project root (absolute POSIX path)",
     )
-    wsl_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Overwrite existing .ghosthand.env and AGENTS.md",
-    )
-    wsl_parser.add_argument(
-        "--no-gitignore",
-        action="store_true",
-        help="Do not create or check .gitignore",
-    )
 
     for mode_parser in (ssh_parser, wsl_parser):
+        conflict = mode_parser.add_mutually_exclusive_group()
+        conflict.add_argument(
+            "--force",
+            action="store_true",
+            help="Overwrite existing .ghosthand.env and AGENTS.md",
+        )
+        conflict.add_argument(
+            "--skip-existing",
+            action="store_true",
+            help="Keep existing .ghosthand.env, AGENTS.md, or project Skill and create only missing files",
+        )
+        mode_parser.add_argument(
+            "--no-gitignore",
+            action="store_true",
+            help="Do not create or check .gitignore",
+        )
         mode_parser.add_argument(
             "--with-skill",
             action="store_true",
@@ -345,8 +359,16 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> 
     skills_dir = skill.project_skills_dir(Path(args.target_dir))
     try:
         # Check Skill conflicts before writing anything so a refusal leaves no partial files.
+        skill_skip_report: dict[str, str] | None = None
         if args.with_skill:
-            skill.preflight_install(skills_dir, force=args.force)
+            if args.skip_existing:
+                current_skill = skill.status(skills_dir)
+                if current_skill["status"] != "not_installed":
+                    skill_skip_report = {
+                        "message": f"Skipped existing Skill: {current_skill['path']}"
+                    }
+            else:
+                skill.preflight_install(skills_dir, force=args.force)
         if args.mode == "ssh":
             result = init_project(
                 "ssh",
@@ -357,6 +379,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> 
                 root=args.root,
                 known_hosts=args.known_hosts,
                 force=args.force,
+                skip_existing=args.skip_existing,
                 no_gitignore=args.no_gitignore,
             )
         else:
@@ -367,9 +390,15 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> 
                 user=args.user,
                 root=args.root,
                 force=args.force,
+                skip_existing=args.skip_existing,
                 no_gitignore=args.no_gitignore,
             )
-        skill_report = skill.install(skills_dir, force=args.force) if args.with_skill else None
+        if not args.with_skill:
+            skill_report = None
+        elif skill_skip_report is not None:
+            skill_report = skill_skip_report
+        else:
+            skill_report = skill.install(skills_dir, force=args.force)
     except (ValueError, OSError, ClientError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -377,6 +406,10 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> 
     print(f"Initialized ghosthand ({result.mode}) in {result.target_dir}:")
     for path in result.created_files:
         print(f"  - {path}")
+    if result.skipped_files:
+        print("Skipped existing:")
+        for path in result.skipped_files:
+            print(f"  - {path}")
     if skill_report is not None:
         print(skill_report["message"])
     if result.gitignore_warning:

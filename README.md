@@ -50,7 +50,7 @@ py -m venv .venv
 # .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-`ghosthand install` copies only the `.venv\Scripts\ghosthand.exe` launcher (which embeds the venv interpreter path) to `%USERPROFILE%\.local\bin\ghosthand.exe` and appends that directory to the user `PATH` (`HKCU\Environment`) if missing; open a new terminal afterwards. It never adds `.venv\Scripts` to `PATH`. On Linux/macOS it symlinks `~/.local/bin/ghosthand`. Re-run it after moving the repository or rebuilding `.venv`; source edits take effect immediately. `ghosthand uninstall` stops the daemon and removes the launcher (PATH and Skills are left untouched). `uv tool install -e .` / `pipx install -e .` work too.
+`ghosthand install` copies only the `.venv\Scripts\ghosthand.exe` launcher (which embeds the venv interpreter path) to `%USERPROFILE%\.local\bin\ghosthand.exe`, appends that directory to the user `PATH` (`HKCU\Environment`) if missing, and creates a commented default user `config.toml` (with `enable_sudo = false`) if absent without overwriting an existing one; open a new terminal afterwards. It never adds `.venv\Scripts` to `PATH`. On Linux/macOS it symlinks `~/.local/bin/ghosthand`. Re-run it after moving the repository or rebuilding `.venv`; source edits take effect immediately. `ghosthand uninstall` stops the daemon and removes the launcher (PATH, `config.toml`, and Skills are left untouched). `uv tool install -e .` / `pipx install -e .` work too.
 
 ## Quick Start
 
@@ -81,7 +81,7 @@ ghosthand init wsl D:\work\my-wsl-app
 ghosthand init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app --with-skill
 ```
 
-Existing `.ghosthand.env` or `AGENTS.md` files are never overwritten unless `--force` is passed (symlinks are always refused). A minimal `.gitignore` is created only if absent (`--no-gitignore` skips it); existing `.gitignore` files are never modified and only checked for a `.ghosthand.env` rule.
+Existing `.ghosthand.env` or `AGENTS.md` files are never overwritten unless `--force` is passed (symlinks are always refused); pass `--skip-existing` to keep already-written files (such as a hand-crafted `.ghosthand.env`) and create only the missing ones. A minimal `.gitignore` is created only if absent (`--no-gitignore` skips it); existing `.gitignore` files are never modified and only checked for a `.ghosthand.env` rule.
 
 ### 3. Configure `.ghosthand.env`
 

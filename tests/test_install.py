@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ghosthand import cli, skill
+from ghosthand import cli, daemon, ipc, skill
 from ghosthand import install as installer
 from ghosthand.ipc import ClientError
 
@@ -46,12 +46,16 @@ def fake_home(tmp_path, monkeypatch):
     home.mkdir()
     for name in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(name, str(home))
+    config_root = tmp_path / "config"
+    for name in ("APPDATA", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(name, str(config_root))
     scripts = tmp_path / "venv" / ("Scripts" if os.name == "nt" else "bin")
     scripts.mkdir(parents=True)
     (scripts / LAUNCHER).write_bytes(b"launcher-v1")
     monkeypatch.setattr(sys, "executable", str(scripts / "python.exe"))
     monkeypatch.setattr(installer, "request", lambda *a, **k: (_ for _ in ()).throw(ClientError("DAEMON_NOT_RUNNING", "x")))
     assert Path.home() == home
+    assert ipc.user_config_path() == config_root / "ghosthand" / "config.toml"
     return home, scripts
 
 
@@ -150,6 +154,7 @@ def test_install_with_skill_preflight_fails_before_mutating(fake_home, monkeypat
     assert cli.main(["install", "--with-skill"]) == 1
     assert f"ERROR [{expected}]" in capsys.readouterr().err
     assert not (home / ".local").exists()
+    assert not ipc.user_config_path().exists()
     assert registry.writes == [] and broadcasts == []
     assert (skill_dir / "SKILL.md").read_text(encoding="utf-8") == "custom\n"
 
@@ -183,3 +188,44 @@ def test_install_with_skill_and_uninstall(fake_home, monkeypatch, broadcasts, ca
     monkeypatch.setattr(installer, "request", lambda *a, **k: (_ for _ in ()).throw(ClientError("DAEMON_NOT_RUNNING", "x")))
     report = installer.uninstall()
     assert report["removed"] is False and "not installed" in report["message"]
+
+
+def test_install_creates_default_config_once_and_never_overwrites(fake_home, monkeypatch, broadcasts):
+    monkeypatch.setitem(sys.modules, "winreg", FakeWinreg(""))
+    config_path = ipc.user_config_path()
+    assert not config_path.exists()
+
+    first = installer.install()
+    assert first["config"] == str(config_path)
+    assert first["config_created"] is True
+    assert "Created default config (sudo disabled)" in first["message"]
+    assert config_path.is_file()
+    parsed = daemon.load_user_config(config_path)
+    assert parsed == daemon.UserConfig(
+        enable_sudo=False,
+        sudo_projects=frozenset(),
+        idle_timeout_seconds=daemon.DEFAULT_IDLE_TIMEOUT,
+    )
+
+    custom = "enable_sudo = true\nidle_timeout_seconds = 300\n"
+    config_path.write_text(custom, encoding="utf-8")
+    second = installer.install()
+    assert second["config_created"] is False
+    assert "Created default config" not in second["message"]
+    assert config_path.read_text(encoding="utf-8") == custom
+
+    installer.uninstall()
+    assert config_path.read_text(encoding="utf-8") == custom
+
+
+def test_install_refuses_symlinked_config_directory(fake_home, monkeypatch, broadcasts):
+    monkeypatch.setitem(sys.modules, "winreg", FakeWinreg(""))
+    config_dir = ipc.user_config_path().parent
+    config_dir.mkdir(parents=True)
+    original = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == config_dir or original(self))
+    with pytest.raises(ClientError) as exc_info:
+        installer.install()
+    assert exc_info.value.error_code == "INSTALL_FAILED"
+    assert not ipc.user_config_path().exists()
+

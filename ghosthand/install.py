@@ -10,9 +10,21 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from .ipc import ClientError, request
+from .ipc import ClientError, request, user_config_path
 
 _LAUNCHER = "ghosthand.exe" if os.name == "nt" else "ghosthand"
+_DEFAULT_CONFIG_TEMPLATE = (
+    "# Ghosthand user-level daemon policy.\n"
+    "# Never read from project dotenv files or CLI arguments; changes apply on the next\n"
+    "# request or via `ghosthand daemon reload`.\n\n"
+    "# Enable `ghosthand sudo` for all projects (still requires Windows desktop approval).\n"
+    "enable_sudo = false\n\n"
+    "# Or allow `ghosthand sudo` only for specific local project root directories:\n"
+    '# sudo_projects = ["D:/work/my-app"]\n'
+    "sudo_projects = []\n\n"
+    "# Auto-exit the background daemon after this many idle seconds (must be >= 1).\n"
+    "idle_timeout_seconds = 1200\n"
+)
 
 
 def bin_dir() -> Path:
@@ -81,6 +93,18 @@ def _add_to_user_path(directory: Path) -> bool:
     return True
 
 
+def _ensure_default_config() -> tuple[Path, bool]:
+    """Create a safe default config.toml (sudo disabled) when missing; never overwrite existing files."""
+    path = user_config_path()
+    if path.parent.is_symlink():
+        raise ClientError("INSTALL_FAILED", f"Refusing to write through symlink: {path.parent}")
+    if path.exists() or path.is_symlink():
+        return path, False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_DEFAULT_CONFIG_TEMPLATE, encoding="utf-8", newline="\n")
+    return path, True
+
+
 def install() -> dict[str, Any]:
     """Copy (Windows) or symlink (POSIX) this environment's launcher into ~/.local/bin."""
     source = _source_launcher()
@@ -116,10 +140,15 @@ def install() -> dict[str, Any]:
             lines.append(f"Linked launcher: {target} -> {source}")
         if not _on_process_path(directory):
             lines.append(f'Note: {directory} is not on PATH; add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile.')
+    config_path, config_created = _ensure_default_config()
+    if config_created:
+        lines.append(f"Created default config (sudo disabled): {config_path}")
     return {
         "launcher": str(target),
         "source": str(source),
         "path_updated": path_updated,
+        "config": str(config_path),
+        "config_created": config_created,
         "message": "\n".join(lines),
     }
 
@@ -144,5 +173,7 @@ def uninstall() -> dict[str, Any]:
         lines.append(f"Removed launcher: {target}")
     else:
         lines.append(f"Launcher not installed: {target}")
-    lines.append("PATH and installed Skills were left unchanged (see `ghosthand skill uninstall`).")
+    lines.append(
+        "PATH, config.toml, and installed Skills were left unchanged (see `ghosthand skill uninstall`)."
+    )
     return {"launcher": str(target), "removed": removed, "message": "\n".join(lines)}
