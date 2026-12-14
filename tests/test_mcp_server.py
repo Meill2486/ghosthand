@@ -185,6 +185,8 @@ async def test_stdio_lists_default_tools(project_env, remote_root, server_script
             "ssh_job_start",
             "ssh_job_status",
             "ssh_job_kill",
+            "ssh_job_list",
+            "ssh_job_prune",
             "ssh_output",
             "ssh_search",
             "ssh_ls",
@@ -233,6 +235,8 @@ async def test_stdio_lists_sudo_guidance_when_enabled(project_env, server_script
         "ssh_job_start",
         "ssh_job_status",
         "ssh_job_kill",
+        "ssh_job_list",
+        "ssh_job_prune",
         "ssh_output",
         "ssh_search",
         "ssh_ls",
@@ -274,6 +278,8 @@ async def test_stdio_defers_missing_settings_until_tool_call(
         "ssh_job_start": {"command": "true"},
         "ssh_job_status": {"job_id": "a" * 32},
         "ssh_job_kill": {"job_id": "a" * 32},
+        "ssh_job_list": {},
+        "ssh_job_prune": {},
         "ssh_output": {"output_id": "id"},
         "ssh_search": {"pattern": "needle"},
         "ssh_ls": {},
@@ -328,8 +334,56 @@ async def test_stdio_loads_project_dotenv_with_precedence(
     ):
         await session.initialize()
         tools = await session.list_tools()
-        assert len(tools.tools) == 10
+        assert len(tools.tools) == 12
         result = await session.call_tool("ssh_read_file", {"rel_path": "../outside"})
         assert result.isError
         assert result.structuredContent is not None
         assert result.structuredContent["error_code"] == "PATH_OUTSIDE_ROOT"
+
+
+async def test_job_list_and_prune_compact_summary_and_validation(remote, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    project, connect, connection, _ = remote
+    project.settings = replace(project.settings, compat_full_content=False)
+    server = create_server(project)
+
+    invalid_list = await server.call_tool("ssh_job_list", {"state": "bogus"})
+    assert isinstance(invalid_list, CallToolResult) and invalid_list.isError
+    assert invalid_list.structuredContent is not None
+    assert invalid_list.structuredContent["error_code"] == "INVALID_ARGUMENT"
+    assert invalid_list.structuredContent["details"]["cwd"] == "."
+
+    invalid_prune = await server.call_tool("ssh_job_prune", {"keep": "two"})
+    assert isinstance(invalid_prune, CallToolResult) and invalid_prune.isError
+    assert invalid_prune.structuredContent is not None
+    assert invalid_prune.structuredContent["error_code"] == "INVALID_ARGUMENT"
+    assert invalid_prune.structuredContent["details"]["cwd"] == "."
+    connect.assert_not_awaited()
+
+    reply = SimpleNamespace(
+        exit_status=0,
+        stdout=json.dumps({"jobs": [], "truncated": False, "total_jobs": 0}),
+    )
+    connection.run = AsyncMock(return_value=reply)
+    listed = await server.call_tool("ssh_job_list", {})
+    assert isinstance(listed, CallToolResult) and not listed.isError
+    text = listed.content[0]
+    assert isinstance(text, TextContent)
+    assert "jobs=0 total_jobs=0 truncated=False" in text.text
+
+    reply.stdout = json.dumps(
+        {
+            "pruned_job_ids": ["a" * 32],
+            "pruned_count": 1,
+            "kept_count": 2,
+            "running_count": 1,
+            "freed_bytes": 512,
+        }
+    )
+    pruned = await server.call_tool("ssh_job_prune", {"keep": 2})
+    assert isinstance(pruned, CallToolResult) and not pruned.isError
+    text = pruned.content[0]
+    assert isinstance(text, TextContent)
+    assert "pruned_count=1 kept_count=2 running_count=1 freed_bytes=512" in text.text

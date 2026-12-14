@@ -136,6 +136,47 @@ def test_text_formatting_for_browse_commands(monkeypatch, capsys):
     assert out[1:3] == ["one", "two"] and "truncated" in out[3]
 
 
+def test_read_line_numbers_and_empty_range_header(monkeypatch, capsys):
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "read": {
+                "path": "/srv/app/a.py",
+                "content": "nine\r\nten\r\n",
+                "total_lines": 12,
+                "sha256": SHA,
+                "content_truncated": False,
+            }
+        },
+    )
+    assert cli.main(["read", "a.py", "-n", "--start-line", "9", "--end-line", "10"]) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines()[0] == f"# path=/srv/app/a.py lines=9-10 total_lines=12 sha256={SHA}"
+    assert " 9 | nine\r\n10 | ten\r\n" in out or " 9 | nine\n10 | ten\n" in out
+
+    # Out-of-range start_line prints lines=empty.
+    fake.results["read"] = {
+        "path": "/srv/app/a.py",
+        "content": "",
+        "total_lines": 5,
+        "sha256": SHA,
+        "content_truncated": False,
+    }
+    assert cli.main(["read", "a.py", "-n", "--start-line", "100", "--end-line", "200"]) == 0
+    assert capsys.readouterr().out == f"# path=/srv/app/a.py lines=empty total_lines=5 sha256={SHA}\n"
+
+    # Empty 0-line file also prints lines=empty.
+    fake.results["read"] = {
+        "path": "/srv/app/empty.txt",
+        "content": "",
+        "total_lines": 0,
+        "sha256": SHA,
+        "content_truncated": False,
+    }
+    assert cli.main(["read", "empty.txt"]) == 0
+    assert capsys.readouterr().out == f"# path=/srv/app/empty.txt lines=empty total_lines=0 sha256={SHA}\n"
+
+
 def test_search_no_matches_and_backend_failure(monkeypatch, capsys):
     fake = FakeRequest(monkeypatch, {"search": {"matches": [], "truncated": False, "exit_code": 1}})
     assert cli.main(["search", "zzz", "--include-hidden"]) == 0
@@ -202,9 +243,17 @@ def test_patch_sources(monkeypatch, capsys, tmp_path):
     assert cli.main(["patch", "a.py", "--sha256", SHA, "--old", "x", "--new", ""]) == 0
     assert fake.calls[-1]["params"]["edits"] == [{"old_text": "x", "new_text": ""}]
 
+    assert cli.main(["patch", "a.py", "--sha256", SHA, "--old", "x", "--delete"]) == 0
+    assert fake.calls[-1]["params"]["edits"] == [{"old_text": "x", "new_text": ""}]
+
     calls = len(fake.calls)
     assert cli.main(["patch", "a.py", "--sha256", SHA, "--old", "x"]) == 1
-    capsys.readouterr()
+    assert "--old requires --new or --delete" in capsys.readouterr().err
+    assert cli.main(["patch", "a.py", "--sha256", SHA, "--old", "x", "--new", "y", "--delete"]) == 2
+    assert cli.main(["patch", "a.py", "--sha256", SHA, "--stdin", "--delete"]) == 1
+    assert "--delete requires --old" in capsys.readouterr().err
+    assert cli.main(["patch", "a.py", "--sha256", SHA, "--stdin", "--new", "y"]) == 1
+    assert "--new requires --old" in capsys.readouterr().err
     edits_file.write_text('{"old_text": "a"}')
     assert cli.main(["patch", "a.py", "--sha256", SHA, "--edits-file", str(edits_file), "--json"]) == 1
     assert json.loads(capsys.readouterr().err)["error_code"] == "INVALID_ARGUMENT"
@@ -238,6 +287,27 @@ def test_exec_command_sources_and_exit_codes(monkeypatch, capsys):
     assert fake.calls[-1]["params"]["command"] == "echo -n x"
     capsys.readouterr()
 
+    assert (
+        cli.main(
+            [
+                "exec",
+                "--argv",
+                "--",
+                "python3",
+                "-c",
+                "import sys; print(sys.argv[1:])",
+                "a b",
+                "c;d",
+            ]
+        )
+        == 0
+    )
+    assert (
+        fake.calls[-1]["params"]["command"]
+        == "python3 -c 'import sys; print(sys.argv[1:])' 'a b' 'c;d'"
+    )
+    capsys.readouterr()
+
     set_stdin(monkeypatch, b"cd build && make 2>&1 | tail -n 5\r\nmake install\r\n")
     assert cli.main(["exec", "--stdin"]) == 0
     assert fake.calls[-1]["params"]["command"] == "cd build && make 2>&1 | tail -n 5\nmake install\n"
@@ -245,7 +315,9 @@ def test_exec_command_sources_and_exit_codes(monkeypatch, capsys):
 
     calls = len(fake.calls)
     assert cli.main(["exec"]) == 1
+    assert cli.main(["exec", "--argv"]) == 1
     assert cli.main(["exec", "--stdin", "ls"]) == 1
+    assert cli.main(["exec", "--stdin", "--argv", "--", "ls"]) == 2
     assert len(fake.calls) == calls
     capsys.readouterr()
 
@@ -305,6 +377,10 @@ def test_sudo_output_and_jobs(monkeypatch, capsys):
     assert fake.calls[-1]["params"] == {"command": "make -j4", "cwd": "src"}
     assert f"job_id={job_id}" in capsys.readouterr().out
 
+    assert cli.main(["job", "start", "--argv", "--", "echo", "a b", "c;d"]) == 0
+    assert fake.calls[-1]["params"] == {"command": "echo 'a b' 'c;d'", "cwd": "."}
+    capsys.readouterr()
+
     assert cli.main(["job", "status", job_id, "--tail-lines", "3"]) == 0
     out = capsys.readouterr().out.splitlines()
     assert out[:3] == ["line 27", "line 28", "line 29"]
@@ -314,6 +390,96 @@ def test_sudo_output_and_jobs(monkeypatch, capsys):
 
     assert cli.main(["job", "kill", job_id]) == 0
     assert capsys.readouterr().out == f"job_id={job_id} state=killed exit_code=None\n"
+
+
+def test_job_list_and_prune_cli(monkeypatch, capsys):
+    job_id = "b" * 32
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "job_list": {
+                "jobs": [
+                    {
+                        "job_id": job_id,
+                        "state": "exited",
+                        "exit_code": 0,
+                        "duration_ms": 120,
+                        "command": "echo   hello\nworld " + "x" * 100,
+                    }
+                ],
+                "truncated": True,
+                "total_jobs": 3,
+            },
+            "job_prune": {
+                "pruned_job_ids": [job_id],
+                "pruned_count": 1,
+                "kept_count": 2,
+                "running_count": 1,
+                "freed_bytes": 1024,
+            },
+        },
+    )
+    assert cli.main(["job", "list", "--state", "finished", "--max-results", "1"]) == 0
+    assert fake.calls[-1]["params"] == {"max_results": 1, "state": "finished"}
+    out = capsys.readouterr().out.splitlines()
+    assert job_id in out[0] and "exited" in out[0] and "120ms" in out[0] and "..." in out[0]
+    assert "truncated" in out[1]
+
+    fake.results["job_list"] = {"jobs": [], "truncated": False, "total_jobs": 0}
+    assert cli.main(["job", "list"]) == 0
+    assert capsys.readouterr().out == "(no jobs)\n"
+
+    assert cli.main(["job", "prune", "--keep", "2", "--older-than-days", "7.5"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "keep": 2,
+        "older_than_days": 7.5,
+        "prune_all": False,
+    }
+    assert capsys.readouterr().out == "pruned=1 kept=2 running=1 freed_bytes=1024\n"
+
+    assert cli.main(["job", "prune", "--all", "--json"]) == 0
+    assert fake.calls[-1]["params"] == {"prune_all": True}
+    assert json.loads(capsys.readouterr().out)["pruned_count"] == 1
+
+    calls = len(fake.calls)
+    assert cli.main(["job", "prune", "--all", "--keep", "1"]) == 1
+    assert "--all cannot be combined" in capsys.readouterr().err
+    assert cli.main(["job", "prune", "--all", "--older-than-days", "1"]) == 1
+    assert "--all cannot be combined" in capsys.readouterr().err
+    assert len(fake.calls) == calls
+
+
+def test_print_json_unescaped_utf8_and_legacy_console_fallback():
+    data = {"msg": "中文😀", "ok": True}
+
+    utf8_buf = io.BytesIO()
+    utf8_stream = io.TextIOWrapper(utf8_buf, encoding="utf-8")
+    cli._print_json(data, stream=utf8_stream)
+    utf8_stream.flush()
+    raw_utf8 = utf8_buf.getvalue().decode("utf-8")
+    assert "中文😀" in raw_utf8
+    assert json.loads(raw_utf8) == data
+
+    # cp936 encodes Chinese directly and escapes only the emoji via JSON UTF-16 surrogate pair.
+    cp936_buf = io.BytesIO()
+    cp936_stream = io.TextIOWrapper(cp936_buf, encoding="cp936")
+    cli._print_json(data, stream=cp936_stream)
+    cp936_stream.flush()
+    raw_cp936 = cp936_buf.getvalue().decode("cp936")
+    assert "中文" in raw_cp936
+    assert r"\ud83d\ude00" in raw_cp936
+    assert r"\U" not in raw_cp936
+    assert json.loads(raw_cp936) == data
+
+    # cp1252 escapes Chinese and emoji cleanly as valid JSON escapes.
+    cp1252_buf = io.BytesIO()
+    cp1252_stream = io.TextIOWrapper(cp1252_buf, encoding="cp1252")
+    cli._print_json(data, stream=cp1252_stream)
+    cp1252_stream.flush()
+    raw_cp1252 = cp1252_buf.getvalue().decode("cp1252")
+    assert r"\u4e2d\u6587" in raw_cp1252
+    assert r"\U" not in raw_cp1252
+    assert json.loads(raw_cp1252) == data
 
 
 def test_daemon_commands_without_running_daemon(monkeypatch, capsys):

@@ -40,6 +40,17 @@ def _summarize_result(name: str, payload: dict[str, Any]) -> str:
             f"exit_code={payload['exit_code']} process_state={payload['process_state']} "
             f"timed_out={payload['timed_out']} duration_ms={payload['duration_ms']}{paging}"
         )
+    if name == "ssh_job_list":
+        return (
+            f"target={payload['target']} jobs={len(payload['jobs'])} "
+            f"total_jobs={payload['total_jobs']} truncated={payload['truncated']}"
+        )
+    if name == "ssh_job_prune":
+        return (
+            f"target={payload['target']} pruned_count={payload['pruned_count']} "
+            f"kept_count={payload['kept_count']} running_count={payload['running_count']} "
+            f"freed_bytes={payload['freed_bytes']}"
+        )
     if name.startswith("ssh_job_"):
         return f"job_id={payload['job_id']} state={payload['state']} exit_code={payload['exit_code']}"
     if name == "ssh_output":
@@ -101,6 +112,8 @@ class GhosthandMCP(FastMCP):
                     "ssh_job_start": ("cwd", "cwd", "."),
                     "ssh_job_status": ("job_id", "job_id", None),
                     "ssh_job_kill": ("job_id", "job_id", None),
+                    "ssh_job_list": ("cwd", "cwd", "."),
+                    "ssh_job_prune": ("cwd", "cwd", "."),
                     "ssh_output": ("output_id", "output_id", None),
                     "ssh_search": ("path", "sub_path", "."),
                     "ssh_ls": ("path", "rel_path", "."),
@@ -162,6 +175,8 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
         target.ssh_job_start,
         target.ssh_job_status,
         target.ssh_job_kill,
+        target.ssh_job_list,
+        target.ssh_job_prune,
         target.ssh_search,
         target.ssh_ls,
         target.ssh_read_file,

@@ -112,33 +112,51 @@ async def test_read_returns_slice_and_hash_of_original_bytes(
     remote, mock_files, remote_root
 ):
     project, _, _, sftp = remote
-    original = b"one\r\n\xfftwo\nthree"
+    original = "one\r\n中文two\nthree".encode()
     events, _ = mock_files(sftp, original)
     result = await project.ssh_read_file("file", 2, 2)
     assert {k: result[k] for k in ("content", "total_lines", "sha256")} == {
-        "content": "\ufffdtwo\n",
+        "content": "中文two\n",
         "total_lines": 3,
         "sha256": sha256(original).hexdigest(),
     }
     events.open.assert_called_once_with(f"{remote_root}/file", "rb")
 
 
-@pytest.mark.parametrize("start,end", [(1, 9), (2, 2), (3, 4), (5, 5)])
+@pytest.mark.parametrize("start,end", [(1, 9), (2, 2), (3, 4), (4, 4)])
 async def test_read_across_utf8_and_newline_boundaries(
     remote, monkeypatch, start, end, mock_files
 ):
     project, _, _, sftp = remote
     monkeypatch.setattr("ghosthand.remote_files._SFTP_READ_SIZE", 1)
-    original = "🙂\r\n二\r\r末\u2028".encode() + b"\xe2\x82"
+    original = "🙂\r\n二\r\r末\u2028€".encode()
     mock_files(sftp, original)
     result = await project.ssh_read_file("file", start, end)
-    lines = original.splitlines(keepends=True)
-    assert result["content"] == b"".join(lines[start - 1 : end]).decode(
-        errors="replace"
-    )
+    lines = ["🙂\r\n", "二\r", "\r", "末\u2028€"]
+    assert result["content"] == "".join(lines[start - 1 : end])
     assert result["content_truncated"] is False
     assert result["total_lines"] == len(lines)
     assert result["sha256"] == sha256(original).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("data", "code"),
+    [
+        (b"hello\x00world", "BINARY_FILE"),
+        (b"\xff\xfe\x00binary", "BINARY_FILE"),
+        (b"one\r\n\xfftwo\n", "NON_UTF8_FILE"),
+        (b"valid\n\xe2\x82", "NON_UTF8_FILE"),
+    ],
+)
+async def test_read_rejects_binary_and_non_utf8_files(
+    remote, monkeypatch, mock_files, data, code
+):
+    project, _, _, sftp = remote
+    monkeypatch.setattr("ghosthand.remote_files._SFTP_READ_SIZE", 4)
+    mock_files(sftp, data)
+    with pytest.raises(GhosthandError) as error:
+        await project.ssh_read_file("file", 1, 10)
+    assert error.value.error_code == code
 
 
 @pytest.mark.parametrize(
@@ -325,15 +343,18 @@ async def test_write_rejects_destination_symlink(remote):
 
 
 @pytest.mark.parametrize(
-    ("original", "old", "code"),
+    ("original", "old", "code", "match_count"),
     [
-        (b"start aaa", "aa", "PATCH_MATCH_FAILED"),
-        (b"start", "missing", "PATCH_MATCH_FAILED"),
-        (b"start\xff", "a", "INVALID_ARGUMENT"),
-        (None, "missing", "SHA256_CONFLICT"),
+        (b"start aaa", "aa", "PATCH_MATCH_FAILED", 2),
+        (b"start", "secret_missing_needle", "PATCH_MATCH_FAILED", 0),
+        (b"start\x00bin", "secret_bin_needle", "BINARY_FILE", None),
+        (b"start\xff", "secret_utf8_needle", "INVALID_ARGUMENT", None),
+        (None, "secret_sha_needle", "SHA256_CONFLICT", None),
     ],
 )
-async def test_failed_patch_never_publishes(remote, mock_files, original, old, code):
+async def test_failed_patch_never_publishes(
+    remote, mock_files, original, old, code, match_count
+):
     project, _, _, sftp = remote
     if original is None:
         sftp.lstat.side_effect = asyncssh.SFTPNoSuchFile("missing")
@@ -348,7 +369,13 @@ async def test_failed_patch_never_publishes(remote, mock_files, original, old, c
             sha256(original or b"").hexdigest(),
         )
     assert error.value.error_code == code
-    assert "private replacement" not in str(error.value.payload())
+    payload = error.value.payload()
+    assert "private replacement" not in str(payload)
+    assert old not in str(payload)
+    if match_count is not None:
+        assert error.value.details["edit_index"] == 2
+        assert error.value.details["match_count"] == match_count
+        assert f"Edit 2 matched {match_count} times (expected 1)" in str(error.value)
     writer.write.assert_not_called()
     sftp.mkdir.assert_not_called()
     sftp.posix_rename.assert_not_called()

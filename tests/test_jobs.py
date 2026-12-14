@@ -136,6 +136,15 @@ async def test_paged_running_job(project_env):
         ("ssh_job_status", {"job_id": "b" * 32, "offset": -1}, "INVALID_ARGUMENT"),
         ("ssh_job_kill", {"job_id": "b" * 31}, "INVALID_ARGUMENT"),
         ("ssh_job_start", {"command": "true", "cwd": ".."}, "PATH_OUTSIDE_ROOT"),
+        ("ssh_job_list", {"max_results": 0}, "INVALID_ARGUMENT"),
+        ("ssh_job_list", {"max_results": 501}, "INVALID_ARGUMENT"),
+        ("ssh_job_list", {"state": "other"}, "INVALID_ARGUMENT"),
+        ("ssh_job_prune", {"keep": -1}, "INVALID_ARGUMENT"),
+        ("ssh_job_prune", {"older_than_days": -0.5}, "INVALID_ARGUMENT"),
+        ("ssh_job_prune", {"older_than_days": float("nan")}, "INVALID_ARGUMENT"),
+        ("ssh_job_prune", {"older_than_days": float("inf")}, "INVALID_ARGUMENT"),
+        ("ssh_job_prune", {"prune_all": True, "keep": 1}, "INVALID_ARGUMENT"),
+        ("ssh_job_prune", {"prune_all": True, "older_than_days": 1}, "INVALID_ARGUMENT"),
     ],
 )
 async def test_invalid_requests(remote, tool, args, code):
@@ -172,4 +181,69 @@ async def test_uncertain_delivery_includes_id_without_retry(remote, tool, args):
     assert reply.structuredContent["error_code"] == "CONNECTION_FAILED"
     assert len(reply.structuredContent["details"]["job_id"]) == 32
     connect.assert_awaited_once()
+    connection.run.assert_awaited_once()
+
+
+async def test_job_list_redacts_commands_and_reconnects_once(remote):
+    project, connect, connection, _ = remote
+    payload = {
+        "jobs": [
+            {
+                "job_id": "a" * 32,
+                "state": "exited",
+                "exit_code": 0,
+                "duration_ms": 12,
+                "log_size": 4,
+                "created_at": 1700000000.0,
+                "finished_at": 1700000001.0,
+                "cwd": "/workspace",
+                "command": "OPENAI_API_KEY=sk-secret-123 make test",
+            }
+        ],
+        "truncated": False,
+        "total_jobs": 1,
+    }
+    ok_reply = type("Reply", (), {"exit_status": 0, "stdout": json.dumps(payload)})()
+    connection.run = AsyncMock(side_effect=[ConnectionResetError("drop"), ok_reply])
+    result = await project.ssh_job_list(max_results=10, state="finished")
+    assert connect.await_count == 2
+    assert connection.run.await_count == 2
+    assert result["total_jobs"] == 1
+    assert "sk-secret-123" not in result["jobs"][0]["command"]
+    assert "OPENAI_API_KEY=[REDACTED]" in result["jobs"][0]["command"]
+
+
+async def test_job_prune_evicts_log_cache_and_never_retries(remote):
+    project, connect, connection, _ = remote
+    pruned_id = "d" * 32
+    kept_id = "e" * 32
+    project._job_logs[f"/home/dev/.ghosthand-jobs/proj/{pruned_id}/log"] = b"cached"
+    project._job_logs[f"/home/dev/.ghosthand-jobs/proj/{kept_id}/log"] = b"keep"
+    ok_reply = type(
+        "Reply",
+        (),
+        {
+            "exit_status": 0,
+            "stdout": json.dumps(
+                {
+                    "pruned_job_ids": [pruned_id],
+                    "pruned_count": 1,
+                    "kept_count": 1,
+                    "running_count": 0,
+                    "freed_bytes": 42,
+                }
+            ),
+        },
+    )()
+    connection.run = AsyncMock(return_value=ok_reply)
+    result = await project.ssh_job_prune(keep=1)
+    assert result["pruned_job_ids"] == [pruned_id]
+    assert f"/home/dev/.ghosthand-jobs/proj/{pruned_id}/log" not in project._job_logs
+    assert f"/home/dev/.ghosthand-jobs/proj/{kept_id}/log" in project._job_logs
+
+    connection.run = AsyncMock(side_effect=ConnectionResetError("drop"))
+    connect.reset_mock()
+    reply = await create_server(project).call_tool("ssh_job_prune", {"prune_all": True})
+    assert isinstance(reply, CallToolResult) and reply.structuredContent
+    assert reply.structuredContent["error_code"] == "CONNECTION_FAILED"
     connection.run.assert_awaited_once()

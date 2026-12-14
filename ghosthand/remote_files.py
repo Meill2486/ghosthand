@@ -80,7 +80,7 @@ async def _read_file_range(
     digest = sha256()
     # Carry incomplete UTF-8 and CRLF across reads, preserving the original line endings.
     decoder = io.IncrementalNewlineDecoder(
-        codecs.getincrementaldecoder("utf-8")("replace"), translate=False
+        codecs.getincrementaldecoder("utf-8")("strict"), translate=False
     )
     content = io.StringIO()
     truncated = False
@@ -88,8 +88,15 @@ async def _read_file_range(
     partial_line = False
     while True:
         chunk = await file.read(_SFTP_READ_SIZE)
+        if b"\x00" in chunk:
+            raise GhosthandError(
+                "BINARY_FILE", "File appears to be binary (contains NUL byte)"
+            )
         digest.update(chunk)
-        text = decoder.decode(chunk, final=not chunk)
+        try:
+            text = decoder.decode(chunk, final=not chunk)
+        except UnicodeDecodeError:
+            raise GhosthandError("NON_UTF8_FILE", "File is not valid UTF-8") from None
         for fragment in io.StringIO(text, newline=""):
             if start_line <= complete_lines + 1 <= end_line and not truncated:
                 remaining = limit - content.tell()
@@ -247,6 +254,10 @@ class TextEdit(TypedDict):
 def _apply_patch(
     original: bytearray, edits: list[TextEdit], path: PurePosixPath, limit: int
 ) -> tuple[bytes, dict[str, Any]]:
+    if b"\x00" in original:
+        raise GhosthandError(
+            "BINARY_FILE", "Destination appears to be binary (contains NUL byte)"
+        )
     # Strip any UTF-8 BOM during matching, then re-emit BOM only if the original file had one.
     try:
         before = original.decode("utf-8-sig")
@@ -260,9 +271,24 @@ def _apply_patch(
         old = edit["old_text"]
         start = after.find(old)
         # Reject missing or ambiguous matches so sequential edits cannot patch the wrong occurrence.
-        if start < 0 or after.find(old, start + 1) >= 0:
+        if start < 0:
             raise GhosthandError(
-                "PATCH_MATCH_FAILED", f"Edit {index} must match exactly once"
+                "PATCH_MATCH_FAILED",
+                f"Edit {index} matched 0 times (expected 1)",
+                edit_index=index,
+                match_count=0,
+            )
+        if after.find(old, start + 1) >= 0:
+            count = 1
+            pos = start + 1
+            while (pos := after.find(old, pos)) >= 0:
+                count += 1
+                pos += 1
+            raise GhosthandError(
+                "PATCH_MATCH_FAILED",
+                f"Edit {index} matched {count} times (expected 1)",
+                edit_index=index,
+                match_count=count,
             )
         after = after[:start] + edit["new_text"] + after[start + len(old) :]
 

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -16,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 LOG_LIMIT = 256 * 1024
+JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def identity(pid: int, *, live: bool = False) -> list[int] | None:
@@ -51,7 +54,9 @@ def inspect(directory: Path) -> dict[str, Any]:
     return record
 
 
-def supervise(directory: Path, command: str, ready: int, job_umask: int) -> None:
+def supervise(
+    directory: Path, command: str, cwd: str, ready: int, job_umask: int
+) -> None:
     # Detach into a fresh session with stdio on /dev/null so the monitor survives SSH/WSL channel teardown.
     os.setsid()
     with open(os.devnull, "r+b") as null:
@@ -76,7 +81,11 @@ def supervise(directory: Path, command: str, ready: int, job_umask: int) -> None
             "state": "running",
             "exit_code": None,
             "started": started,
+            "created_at": time.time(),
+            "finished_at": None,
             "duration_ms": None,
+            "cwd": cwd,
+            "command": command[:2000],
             "monitor": identity(os.getpid()),
             "leader": leader,
             "boot": Path("/proc/sys/kernel/random/boot_id").read_text(),
@@ -155,31 +164,209 @@ def supervise(directory: Path, command: str, ready: int, job_umask: int) -> None
                 record["state"] = "lost"
                 break
         record["duration_ms"] = round((time.monotonic() - started) * 1000)
+        record["finished_at"] = time.time()
         save(directory, record)
+
+
+def _check_store_dir(path: Path) -> None:
+    # Refuse symlinked, non-owned, or group/world-accessible job store directories.
+    info = path.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise PermissionError("Job store must be private")
+
+
+def _created_at(directory: Path, record: dict[str, Any]) -> float:
+    created = record.get("created_at")
+    if isinstance(created, (int, float)) and not isinstance(created, bool):
+        return float(created)
+    return (directory / "state").stat().st_mtime
+
+
+def _valid_job_entry(entry: Path) -> bool:
+    if not JOB_ID_RE.fullmatch(entry.name):
+        return False
+    if not stat.S_ISDIR(entry.lstat().st_mode):
+        return False
+    return stat.S_ISREG((entry / "state").lstat().st_mode)
+
+
+def _regular_file_bytes(directory: Path) -> int:
+    total = 0
+    for root_dir, _dirs, files in os.walk(directory, followlinks=False):
+        root_path = Path(root_dir)
+        for name in files:
+            with suppress(FileNotFoundError, OSError):
+                info = (root_path / name).lstat()
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+    return total
+
+
+def _list_jobs(project: Path, request: dict[str, Any]) -> dict[str, Any]:
+    state_filter = request.get("state", "all")
+    max_results = int(request.get("max_results", 50))
+    items: list[dict[str, Any]] = []
+    for entry in project.iterdir():
+        try:
+            if not _valid_job_entry(entry):
+                continue
+            record = inspect(entry)
+            job_state = record["state"]
+            if state_filter == "running" and job_state != "running":
+                continue
+            if state_filter == "finished" and job_state == "running":
+                continue
+            duration_ms = (
+                round((time.monotonic() - record["started"]) * 1000)
+                if job_state == "running"
+                else record.get("duration_ms")
+            )
+            log_size = 0
+            with suppress(FileNotFoundError, OSError):
+                log_info = (entry / "log").lstat()
+                if stat.S_ISREG(log_info.st_mode):
+                    log_size = log_info.st_size
+            items.append(
+                {
+                    "job_id": entry.name,
+                    "state": job_state,
+                    "exit_code": record.get("exit_code"),
+                    "duration_ms": duration_ms,
+                    "log_size": log_size,
+                    "created_at": _created_at(entry, record),
+                    "finished_at": record.get("finished_at"),
+                    "cwd": record.get("cwd"),
+                    "command": record.get("command"),
+                }
+            )
+        except (FileNotFoundError, OSError, ValueError, KeyError):
+            continue
+    items.sort(
+        key=lambda item: (
+            0 if item["state"] == "running" else 1,
+            -item["created_at"],
+            item["job_id"],
+        )
+    )
+    return {
+        "jobs": items[:max_results],
+        "truncated": len(items) > max_results,
+        "total_jobs": len(items),
+    }
+
+
+def _prune_jobs(project: Path, request: dict[str, Any]) -> dict[str, Any]:
+    keep = request.get("keep")
+    older_than_days = request.get("older_than_days")
+    prune_all = bool(request.get("prune_all", False))
+    running_count = 0
+    finished: list[tuple[float, str, Path]] = []
+    for entry in project.iterdir():
+        try:
+            if not _valid_job_entry(entry):
+                continue
+            record = inspect(entry)
+            if record["state"] == "running":
+                running_count += 1
+                continue
+            finished.append((_created_at(entry, record), entry.name, entry))
+        except (FileNotFoundError, OSError, ValueError, KeyError):
+            continue
+    finished.sort(key=lambda row: (-row[0], row[1]))
+    selected: list[tuple[float, str, Path]] = []
+    kept_count = 0
+    if prune_all:
+        selected = finished
+    else:
+        cutoff = (
+            time.time() - older_than_days * 86400
+            if older_than_days is not None
+            else None
+        )
+        keep_limit = (
+            keep
+            if keep is not None
+            else (None if older_than_days is not None else 20)
+        )
+        for idx, row in enumerate(finished):
+            job_created_at = row[0]
+            if (keep_limit is not None and idx >= keep_limit) or (
+                cutoff is not None and job_created_at < cutoff
+            ):
+                selected.append(row)
+            else:
+                kept_count += 1
+    pruned_ids: list[str] = []
+    freed_bytes = 0
+    for _created, job_name, entry in selected:
+        try:
+            if not _valid_job_entry(entry):
+                continue
+            if inspect(entry)["state"] == "running":
+                running_count += 1
+                continue
+            dir_bytes = _regular_file_bytes(entry)
+            shutil.rmtree(entry)
+            pruned_ids.append(job_name)
+            freed_bytes += dir_bytes
+        except FileNotFoundError:
+            continue
+    return {
+        "pruned_job_ids": pruned_ids,
+        "pruned_count": len(pruned_ids),
+        "kept_count": kept_count,
+        "running_count": running_count,
+        "freed_bytes": freed_bytes,
+    }
 
 
 def main() -> None:
     request = json.load(sys.stdin)
     # Lock down job metadata/logs to 0700/0600, then restore original umask inside the spawned child.
     job_umask = os.umask(0o077)
+    action = request["action"]
     base = Path.home() / ".ghosthand-jobs"
     project = base / hashlib.sha256(os.fsencode(request["root"])).hexdigest()
     for path in (base, project):
-        if request["action"] == "start":
+        if action == "start":
             path.mkdir(mode=0o700, exist_ok=True)
-        elif not path.exists():
-            print(json.dumps({"error": "JOB_NOT_FOUND"}))
-            return
-        # Refuse symlinked, non-owned, or group/world-accessible job store directories.
-        info = path.lstat()
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-        ):
-            raise PermissionError("Job store must be private")
+            _check_store_dir(path)
+        else:
+            try:
+                _check_store_dir(path)
+            except FileNotFoundError:
+                if action == "list":
+                    print(
+                        json.dumps(
+                            {"jobs": [], "truncated": False, "total_jobs": 0}
+                        )
+                    )
+                elif action == "prune":
+                    print(
+                        json.dumps(
+                            {
+                                "pruned_job_ids": [],
+                                "pruned_count": 0,
+                                "kept_count": 0,
+                                "running_count": 0,
+                                "freed_bytes": 0,
+                            }
+                        )
+                    )
+                else:
+                    print(json.dumps({"error": "JOB_NOT_FOUND"}))
+                return
+    if action == "list":
+        print(json.dumps(_list_jobs(project, request)))
+        return
+    if action == "prune":
+        print(json.dumps(_prune_jobs(project, request)))
+        return
     directory = project / request["job_id"]
-    action = request["action"]
     if action == "start":
         os.chdir(request["cwd"])
         # Re-verify cwd after chdir to catch TOCTOU symlink swaps outside REMOTE_PROJECT_ROOT.
@@ -190,7 +377,9 @@ def main() -> None:
         if os.fork() == 0:
             os.close(reader)
             try:
-                supervise(directory, request["command"], writer, job_umask)
+                supervise(
+                    directory, request["command"], request["cwd"], writer, job_umask
+                )
             finally:
                 # Bypass parent stdio flushing and atexit handlers in the forked monitor.
                 os._exit(0)

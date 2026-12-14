@@ -125,20 +125,23 @@ WSL 边界注意事项：
 ```powershell
 ghosthand ls src
 ghosthand search "TODO" src --max-results 20
-ghosthand read src/app.py --start-line 1 --end-line 120      # 首行输出 sha256 与 total_lines
+ghosthand read src/app.py -n --start-line 1 --end-line 120    # 首行输出 sha256 与 total_lines；-n 显示行号
 ghosthand patch src/app.py --sha256 <sha> --old "DEBUG = True" --new "DEBUG = False"
+ghosthand patch src/app.py --sha256 <sha> --old "obsolete" --delete
 ghosthand patch src/app.py --sha256 <sha> --edits-file .\edits.json   # [{"old_text": ..., "new_text": ...}]
 ghosthand write notes.md --create-only --from-file .\notes.md
 'cd build && make 2>&1 | tail -n 50' | ghosthand exec --stdin --timeout 300
 ghosthand exec --cwd src -- ls -la                            # 选项须写在命令之前
+ghosthand exec --argv -- python3 -c "import sys; print(sys.argv[1:])" "a b" "c;d"
 ghosthand output <output_id> --stream stderr --offset 8000
-ghosthand job start -- make test; ghosthand job status <job_id> --tail-lines 50; ghosthand job kill <job_id>
+ghosthand job start -- make test; ghosthand job list; ghosthand job status <job_id> --tail-lines 50; ghosthand job kill <job_id>; ghosthand job prune
 ghosthand sudo --timeout 60 -- /usr/bin/systemctl restart nginx
 ghosthand daemon status | reload | stop
 ```
 
-- 输出约定：默认输出清爽文本（突出 `sha256`、`total_lines`、`output_id`、`job_id`、`exit_code` 与截断提示）；`--json` 输出原始结构化结果。失败时向 stderr 输出 `ERROR [<error_code>]: <message>`（`--json` 下为 JSON 错误对象）并返回非零退出码；`exec`/`sudo` 透传远端退出码。
-- PowerShell：多行、含引号或非 ASCII 的内容请用 `--from-file`、`--edits-file` 或 `--stdin` 传入，不要直接写进参数。Windows PowerShell 5.1 管道默认按 ASCII 编码并追加换行，传非 ASCII 内容前先设置 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`（stdin 开头的 UTF-8 BOM 会被去除）。
+- 输出约定：默认输出清爽文本（突出 `sha256`、`total_lines`、`output_id`、`job_id`、`exit_code` 与截断提示）；`--json` 直接输出未转义的 UTF-8 JSON（在旧式控制台代码页上仅对不可编码字符做合法 JSON 转义）。失败时向 stderr 输出 `ERROR [<error_code>]: <message>`（`--json` 下为 JSON 错误对象）并返回非零退出码；`exec`/`sudo` 透传远端退出码。
+- 文件读取与补丁：`read` 严格要求无 NUL 字节的 UTF-8 文本（含 NUL 报 `BINARY_FILE`，非法 UTF-8 报 `NON_UTF8_FILE`）；`patch` 对二进制目标报 `BINARY_FILE`，`PATCH_MATCH_FAILED` 会报告实际命中次数（`0` 或 `N`）。
+- PowerShell：`exec` / `job start` 传递含空格或特殊字符的单条命令参数可用 `--argv -- ...` 逐词 POSIX 转义；多行、复杂引号或非 ASCII 内容请用 `--from-file`、`--edits-file` 或 `--stdin`。Windows PowerShell 5.1 管道默认按 ASCII 编码并追加换行，传非 ASCII 内容前先设置 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`（stdin 开头的 UTF-8 BOM 会被去除）。
 
 ### 本地 Daemon 与 `config.toml`
 
@@ -207,7 +210,7 @@ args = ["D:/ghosthand-mcp/server.py"]
 
 ## MCP 工具一览
 
-SSH 与 WSL 模式共用全部 `ssh_*` 工具名（与 CLI 命令一一对应：`ls`、`search`、`read`、`write`、`patch`、`exec`、`output`、`job start|status|kill`、`sudo`）。响应默认在 `structuredContent` 返回完整结构，并在 `content` 同步输出完整 JSON（设为 `SSH_MCP_COMPAT_FULL_CONTENT=0` 可切回简短摘要），同时回显 `request_id` 与 `target`。
+SSH 与 WSL 模式共用全部 `ssh_*` 工具名（与 CLI 命令一一对应：`ls`、`search`、`read`、`write`、`patch`、`exec`、`output`、`job start|status|kill|list|prune`、`sudo`）。响应默认在 `structuredContent` 返回完整结构，并在 `content` 同步输出完整 JSON（设为 `SSH_MCP_COMPAT_FULL_CONTENT=0` 可切回简短摘要），同时回显 `request_id` 与 `target`。
 
 | 工具 | 签名 | 用途 |
 | --- | --- | --- |
@@ -215,17 +218,19 @@ SSH 与 WSL 模式共用全部 `ssh_*` 工具名（与 CLI 命令一一对应：
 | `ssh_output` | `(output_id, stream="stdout", offset=0, length=8000)` | 分页读取截断后的 `ssh_exec` 缓存（单流前 200k 字符，保留最近 8 次） |
 | `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False)` | 字面量搜索，优先 `rg`、回退 `git grep`，遵循忽略规则 |
 | `ssh_ls` | `(rel_path=".", max_entries=100)` | 列出目录直接子项（1–500），返回类型、大小与 `skipped_entries` 统计 |
-| `ssh_read_file` | `(rel_path, start_line=1, end_line=200)` | 分块读取指定行区间，同时返回全文件 `sha256` 与 `total_lines` |
+| `ssh_read_file` | `(rel_path, start_line=1, end_line=200)` | 分块读取严格 UTF-8 文本行区间，同时返回全文件 `sha256` 与 `total_lines`（拒绝二进制/非 UTF-8） |
 | `ssh_write_file` | `(rel_path, content, expected_sha256=None, create_only=False)` | 经同目录 `0o600` 临时文件原子写入，支持 SHA-256 防并发与 `create_only` |
 | `ssh_patch_file` | `(rel_path, edits, expected_sha256)` | 原子应用有序唯一文本替换并返回零上下文 Unified Diff 预览 |
 | `ssh_job_start` | `(command, cwd=".")` | 启动持久后台任务（记录存于 `~/.ghosthand-jobs/`，0700/0600，保留前 256 KiB 日志） |
 | `ssh_job_status` | `(job_id, offset=0, length=8000)` | 查询状态（`running`/`exited`/`killed`/`lost`）、退出码与脱敏分页日志 |
 | `ssh_job_kill` | `(job_id)` | 请求监护进程核验身份后向任务组发 `TERM` -> `KILL` |
+| `ssh_job_list` | `(max_results=50, state="all")` | 列出当前项目后台任务（运行中优先、其余按时间倒序）并脱敏命令预览 |
+| `ssh_job_prune` | `(keep=None, older_than_days=None, prune_all=False)` | 清理已结束后台任务记录（默认保留最新 20 条，绝不删除运行中任务） |
 | `ssh_sudo_exec` | `(argv, cwd=".", timeout=30)` | 可选（需 `SSH_MCP_ENABLE_SUDO=1`）：经 Windows 桌面逐次审批后执行一次 root 命令 |
 
 关键契约：
-- 去噪与脱敏：`ssh_exec`、`ssh_sudo_exec` 与 `ssh_job_status` 自动移除 ANSI CSI/OSC 控制序列、折叠 CR 进度重绘（前台工具），并遮盖标准 PEM 私钥块及常见凭据赋值（`PASSWORD`、`SECRET`、`*_API_KEY`、`GITHUB_TOKEN`、`Bearer `）。
-- 结构化错误：错误统一返回 `error_code`、`message` 和 `details`，涵盖配置与连接（`CONFIG_MISSING`、`CONFIG_INVALID`、`CONNECTION_FAILED`、`AUTH_FAILED`、`HOST_KEY_FAILED`）、路径与文件（`INVALID_ARGUMENT`、`PATH_OUTSIDE_ROOT`、`PATH_NOT_FOUND`、`PERMISSION_DENIED`、`SHA256_CONFLICT`、`TARGET_EXISTS`、`PATCH_MATCH_FAILED`、`ATOMIC_UNSUPPORTED`、`IO_ERROR`）、执行与任务（`TIMEOUT`、`EXEC_START_FAILED`、`COMMAND_BLOCKED`、`SEARCH_BACKEND_MISSING`、`OUTPUT_NOT_FOUND`、`JOB_NOT_FOUND`、`JOB_UNAVAILABLE`）及审批（`SUDO_DISABLED`、`SUDO_BUSY`、`SUDO_NOT_STARTED`、`APPROVAL_CANCELLED`、`APPROVAL_TIMEOUT`、`APPROVAL_UNAVAILABLE`）。
+- 去噪与脱敏：`ssh_exec`、`ssh_sudo_exec`、`ssh_job_status` 与 `ssh_job_list` 自动移除 ANSI CSI/OSC 控制序列、折叠 CR 进度重绘（前台工具），并遮盖标准 PEM 私钥块及常见凭据赋值（`PASSWORD`、`SECRET`、`*_API_KEY`、`GITHUB_TOKEN`、`Bearer `）。
+- 结构化错误：错误统一返回 `error_code`、`message` 和 `details`，涵盖配置与连接（`CONFIG_MISSING`、`CONFIG_INVALID`、`CONNECTION_FAILED`、`AUTH_FAILED`、`HOST_KEY_FAILED`）、路径与文件（`INVALID_ARGUMENT`、`PATH_OUTSIDE_ROOT`、`PATH_NOT_FOUND`、`PERMISSION_DENIED`、`BINARY_FILE`、`NON_UTF8_FILE`、`SHA256_CONFLICT`、`TARGET_EXISTS`、`PATCH_MATCH_FAILED`、`ATOMIC_UNSUPPORTED`、`IO_ERROR`）、执行与任务（`TIMEOUT`、`EXEC_START_FAILED`、`COMMAND_BLOCKED`、`SEARCH_BACKEND_MISSING`、`OUTPUT_NOT_FOUND`、`JOB_NOT_FOUND`、`JOB_UNAVAILABLE`）及审批（`SUDO_DISABLED`、`SUDO_BUSY`、`SUDO_NOT_STARTED`、`APPROVAL_CANCELLED`、`APPROVAL_TIMEOUT`、`APPROVAL_UNAVAILABLE`）。
 
 ## 提权与桌面审批（`sudo`）
 

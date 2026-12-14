@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import math
 import os
 import secrets
 import sys
@@ -101,6 +102,18 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
         {"job_id": ((str,), _REQUIRED), "offset": ((int,), 0), "length": ((int,), _PAGE)},
     ),
     "job_kill": ("ssh_job_kill", {"job_id": ((str,), _REQUIRED)}),
+    "job_list": (
+        "ssh_job_list",
+        {"max_results": ((int,), 50), "state": ((str,), "all")},
+    ),
+    "job_prune": (
+        "ssh_job_prune",
+        {
+            "keep": ((int, _NONE), None),
+            "older_than_days": ((int, float, _NONE), None),
+            "prune_all": ((bool,), False),
+        },
+    ),
     "sudo": (
         "ssh_sudo_exec",
         {"argv": ((list,), _REQUIRED), "cwd": ((str,), "."), "timeout": ((int,), 30)},
@@ -186,6 +199,26 @@ def _arguments(action: str, params: object) -> dict[str, Any]:
     if action == "output" and arguments["stream"] not in ("stdout", "stderr"):
         raise GhosthandError(
             "INVALID_ARGUMENT", "stream must be stdout or stderr", fields=["stream"]
+        )
+    if action == "job_list" and arguments["state"] not in (
+        "all",
+        "running",
+        "finished",
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "state must be all, running, or finished",
+            fields=["state"],
+        )
+    if (
+        action == "job_prune"
+        and arguments["older_than_days"] is not None
+        and not math.isfinite(arguments["older_than_days"])
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "older_than_days must be finite",
+            fields=["older_than_days"],
         )
     if action == "sudo" and not all(isinstance(arg, str) for arg in arguments["argv"]):
         raise GhosthandError(

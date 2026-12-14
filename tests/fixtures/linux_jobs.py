@@ -86,6 +86,16 @@ def exercise(home: Path, source: str) -> None:
         raise AssertionError(f"Job did not reach {state}")
 
     assert call("status") == {"error": "JOB_NOT_FOUND"}
+    # Listing / pruning on a non-existent store returns empty without creating ~/.ghosthand-jobs.
+    assert call("list") == {"jobs": [], "truncated": False, "total_jobs": 0}
+    assert call("prune") == {
+        "pruned_job_ids": [],
+        "pruned_count": 0,
+        "kept_count": 0,
+        "running_count": 0,
+        "freed_bytes": 0,
+    }
+    assert not (home / ".ghosthand-jobs").exists()
     first = call(
         "start",
         command="cat; pwd; echo started; for i in $(seq 120); do [ -f done ] && break; sleep .05; done; exit 17",
@@ -160,6 +170,70 @@ def exercise(home: Path, source: str) -> None:
     assert (
         result["log_size"] == Path(result["log_path"]).stat().st_size == 256 * 1024 + 1
     )
+
+    # Verify list metadata, legacy compatibility, symlink/junk skipping, sorting, and prune rules.
+    store_project = Path(result["log_path"]).parent.parent
+    # Add a legacy job directory missing created_at/finished_at/cwd/command.
+    legacy_id = "0" * 32
+    legacy_dir = store_project / legacy_id
+    legacy_dir.mkdir(mode=0o700)
+    (legacy_dir / "state").write_text(
+        json.dumps({"state": "exited", "exit_code": 0, "started": 1.0, "duration_ms": 5})
+    )
+    os.utime(legacy_dir / "state", (1000.0, 1000.0))
+    # Add junk and symlink entries that must be ignored without crashing list/prune.
+    (store_project / "not-a-job").mkdir()
+    (store_project / ("f" * 32)).symlink_to(legacy_dir)
+
+    # Start a live running job to confirm running-first sort and never-pruned guarantee.
+    running_id = uuid4().hex
+    job_id = running_id
+    call("start", command="sleep 30")
+    try:
+        listed = call("list", state="all", max_results=50)
+        assert listed["truncated"] is False
+        assert listed["jobs"][0]["job_id"] == running_id
+        assert listed["jobs"][0]["state"] == "running"
+        assert listed["jobs"][0]["cwd"] == str(project)
+        assert listed["jobs"][0]["command"] == "sleep 30"
+        assert isinstance(listed["jobs"][0]["created_at"], float)
+        assert listed["jobs"][0]["finished_at"] is None
+        legacy_items = [j for j in listed["jobs"] if j["job_id"] == legacy_id]
+        assert len(legacy_items) == 1
+        assert legacy_items[0]["created_at"] == 1000.0
+        assert legacy_items[0]["cwd"] is None and legacy_items[0]["command"] is None
+        assert legacy_items[0]["log_size"] == 0
+
+        running_only = call("list", state="running")
+        assert [j["job_id"] for j in running_only["jobs"]] == [running_id]
+        finished_only = call("list", state="finished", max_results=2)
+        assert finished_only["truncated"] is True
+        assert len(finished_only["jobs"]) == 2
+        assert all(j["state"] != "running" for j in finished_only["jobs"])
+
+        # Prune older_than_days removes the 1970-era legacy job while keeping recent finished & running.
+        pruned_old = call("prune", older_than_days=30)
+        assert pruned_old["pruned_job_ids"] == [legacy_id]
+        assert pruned_old["running_count"] == 1
+        assert pruned_old["freed_bytes"] > 0
+        assert not legacy_dir.exists()
+
+        # Prune --keep 1 keeps only the newest finished job plus the running job.
+        pruned_keep = call("prune", keep=1)
+        assert pruned_keep["kept_count"] == 1
+        assert pruned_keep["running_count"] == 1
+        assert pruned_keep["pruned_count"] >= 1
+        assert (store_project / running_id).is_dir()
+
+        # Prune --all removes remaining finished jobs, still never deleting the running job.
+        pruned_all = call("prune", prune_all=True)
+        assert pruned_all["kept_count"] == 0
+        assert pruned_all["running_count"] == 1
+        assert pruned_all["pruned_count"] == 1
+        assert (store_project / running_id).is_dir()
+    finally:
+        job_id = running_id
+        call("kill")
 
 
 if __name__ == "__main__":

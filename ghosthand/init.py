@@ -13,7 +13,7 @@ from typing import Literal
 
 from . import skill
 from .ipc import ClientError
-from .settings import _WINDOWS_PATH_RE, _WSL_USER_RE, _valid_wsl_distro
+from .validation import _WINDOWS_PATH_RE, _WSL_USER_RE, _valid_wsl_distro
 
 Mode = Literal["ssh", "wsl"]
 

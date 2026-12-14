@@ -424,3 +424,39 @@ def test_skip_existing_with_skill_and_mutual_exclusion(project_env, capsys):
     assert main(["ssh", str(target), "--force", "--skip-existing"]) == 2
     with pytest.raises(ValueError, match="mutually exclusive"):
         init_project("ssh", target, force=True, skip_existing=True)
+
+
+def test_init_cli_has_clean_stderr_and_no_heavy_imports():
+    import json
+    import subprocess
+    import sys
+
+    for module_args in (["-m", "ghosthand.cli", "init", "--help"], ["-m", "ghosthand.init", "--help"]):
+        proc = subprocess.run(
+            [sys.executable, *module_args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stderr == ""
+
+    check_script = (
+        "import json, sys; "
+        "from ghosthand.cli import main; "
+        "code = main(['init', '--help']); "
+        "heavy = sorted(m for m in ('asyncssh', 'dotenv', 'pydantic', 'mcp') if m in sys.modules); "
+        "print(json.dumps({'code': code, 'heavy': heavy}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", check_script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr == ""
+    report = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert report == {"code": 0, "heavy": []}

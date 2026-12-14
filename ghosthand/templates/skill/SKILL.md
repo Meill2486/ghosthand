@@ -14,28 +14,36 @@ description: 通过 ghosthand CLI 操作位于远端 SSH 主机或本机 WSL 中
 ```shell
 ghosthand ls [path]
 ghosthand search "literal text" [sub_path]
-ghosthand read src/app.py --start-line 1 --end-line 200
+ghosthand read src/app.py -n --start-line 1 --end-line 200
 ghosthand patch src/app.py --sha256 <sha256> --old "old text" --new "new text"
+ghosthand patch src/app.py --sha256 <sha256> --old "DEBUG = True" --delete
 ghosthand write docs/new.md --create-only --from-file ./new.md
 ghosthand exec --cwd . --timeout 120 -- pytest -q
+ghosthand exec --argv -- python3 -c "import sys; print(sys.argv[1:])" "a b" "c;d"
 ghosthand job start -- make build
+ghosthand job list --state all
 ghosthand job status <job_id> --tail-lines 50
+ghosthand job prune --keep 20
 ```
-- 修改前先 `read` 取得首行输出的 `sha256`，再 `patch` / `write --sha256`；返回 `SHA256_CONFLICT` 时重新读取后再改。
+- 修改前先 `read` 取得首行输出的 `sha256`（加 `-n` 显示 1-based 行号），再 `patch` / `write --sha256`；返回 `SHA256_CONFLICT` 时重新读取后再改。
+- `read` 仅读取 UTF-8 文本，遇到 NUL 字节报 `BINARY_FILE`，非 UTF-8 文本报 `NON_UTF8_FILE`；删除单段文本可用 `patch --old ... --delete`。
 - `exec` / `job start` / `sudo` 的选项必须写在命令之前，命令前可加 `--`；`exec` 退出码透传远端命令。
+- 需传递含空格、分号或引号的单条命令参数时用 `exec --argv -- ...`（逐词 POSIX 转义）；需管道、重定向或多行 shell 脚本时用 `--stdin`。
 - 输出被截断并给出 `output_id` 时，用 `ghosthand output <output_id> [--stream stderr] --offset <next_offset>` 分页读取。
-- 长耗时构建或测试用 `job start`，通过 `job status` 轮询，必要时 `job kill`。
+- 长耗时构建或测试用 `job start`，用 `job list` 查看项目任务、`job status` 轮询、`job kill` 终止、`job prune` 清理已结束记录（绝不删运行中任务）。
 - 需要结构化结果时加 `--json`；失败时 stderr 输出 `ERROR [error_code]: ...` 且退出码非零。
 
 ## PowerShell 传参范式
-多行文本、引号或非 ASCII 内容不要直接塞进命令行参数，改用本地文件或 stdin：
+多行文本、复杂引号或非 ASCII 内容不要直接拼进普通命令行参数：单条命令含特殊字符优先用 `--argv -- ...`，shell 管道/脚本或多行文本改用本地文件或 `--stdin`：
 ```powershell
 ghosthand write src/config.py --sha256 $sha --from-file .\tmp\config.py
 ghosthand patch src/settings.py --sha256 $sha --edits-file .\tmp\edits.json
+ghosthand patch src/settings.py --sha256 $sha --old "DEBUG = True" --delete
 '[{"old_text": "DEBUG = True", "new_text": "DEBUG = False"}]' | ghosthand patch src/settings.py --sha256 $sha --stdin
+ghosthand exec --argv -- python3 -c "import sys; print(sys.argv[1:])" "a b" "c;d"
 'cd build && make -j4 2>&1 | tail -n 50' | ghosthand exec --stdin --timeout 300
 ```
-- `--edits-file` / `--stdin` 补丁格式为 JSON 数组：`[{"old_text": "...", "new_text": "..."}]`，每个 `old_text` 必须在文件中恰好匹配一次。
+- `--edits-file` / `--stdin` 补丁格式为 JSON 数组：`[{"old_text": "...", "new_text": "..."}]`，每个 `old_text` 必须在文件中恰好匹配一次（失败会报实际命中次数）。
 - Windows PowerShell 5.1 管道默认按 ASCII 编码且会在末尾追加换行：传非 ASCII 内容前先执行 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`；需要逐字节精确的文件内容时使用 `--from-file`。
 - 临时文件放在本地临时目录，用完删除，不要提交。
 

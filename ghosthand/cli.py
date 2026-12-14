@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import shlex
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -39,9 +40,30 @@ def _wants_json(args: argparse.Namespace) -> bool:
     return bool(getattr(args, "json", False))
 
 
+def _json_console_safe(text: str, encoding: str) -> str:
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        pass
+    out: list[str] = []
+    for ch in text:
+        try:
+            ch.encode(encoding)
+        except UnicodeEncodeError:
+            out.append(json.dumps(ch, ensure_ascii=True)[1:-1])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _print_json(value: Any, *, stream: TextIO | None = None) -> None:
-    # ensure_ascii keeps JSON valid under any console/pipe code page.
-    print(json.dumps(value, ensure_ascii=True, indent=2), file=stream or sys.stdout)
+    out = stream or sys.stdout
+    text = json.dumps(value, ensure_ascii=False, indent=2)
+    encoding = getattr(out, "encoding", None)
+    if encoding:
+        text = _json_console_safe(text, encoding)
+    print(text, file=out)
 
 
 def _write_text(text: str, *, stream: TextIO | None = None) -> None:
@@ -84,11 +106,13 @@ def _command_text(args: argparse.Namespace) -> str:
             "INVALID_ARGUMENT",
             "Provide the shell command either as arguments or via --stdin",
         )
-    # Words are joined with spaces like ssh does; quote the command or use --stdin for exact text.
-    if not args.stdin:
-        return " ".join(words)
-    # PowerShell terminates piped lines with CRLF; a trailing CR breaks POSIX shell parsing.
-    return _read_stdin_text().replace("\r\n", "\n")
+    if args.stdin:
+        # PowerShell terminates piped lines with CRLF; a trailing CR breaks POSIX shell parsing.
+        return _read_stdin_text().replace("\r\n", "\n")
+    if getattr(args, "argv", False):
+        return shlex.join(words)
+    # Words are joined with spaces like ssh does; quote the command, use --argv, or use --stdin.
+    return " ".join(words)
 
 
 def _exit_code(result: dict[str, Any]) -> int:
@@ -178,12 +202,24 @@ def _cmd_read(args: argparse.Namespace) -> int:
     if _wants_json(args):
         _print_json(result)
         return 0
-    last = min(args.end_line, result["total_lines"])
+    if args.start_line > result["total_lines"]:
+        lines_label = "empty"
+    else:
+        last = min(args.end_line, result["total_lines"])
+        lines_label = f"{args.start_line}-{last}"
     print(
-        f"# path={result['path']} lines={args.start_line}-{last} "
+        f"# path={result['path']} lines={lines_label} "
         f"total_lines={result['total_lines']} sha256={result['sha256']}"
     )
-    _write_text(result["content"])
+    content = result["content"]
+    if args.line_numbers and content:
+        lines = list(io.StringIO(content, newline=""))
+        width = len(str(args.start_line + len(lines) - 1))
+        content = "".join(
+            f"{line_no:>{width}} | {line}"
+            for line_no, line in enumerate(lines, args.start_line)
+        )
+    _write_text(content)
     if result.get("content_truncated"):
         print("[content truncated at output limit; read a narrower line range]")
     return 0
@@ -220,12 +256,18 @@ def _cmd_write(args: argparse.Namespace) -> int:
 
 def _cmd_patch(args: argparse.Namespace) -> int:
     if args.old is not None:
-        if args.new is None:
-            raise ClientError("INVALID_ARGUMENT", "--old requires --new")
-        edits: Any = [{"old_text": args.old, "new_text": args.new}]
+        if args.delete:
+            new_text = ""
+        elif args.new is not None:
+            new_text = args.new
+        else:
+            raise ClientError("INVALID_ARGUMENT", "--old requires --new or --delete")
+        edits: Any = [{"old_text": args.old, "new_text": new_text}]
     else:
         if args.new is not None:
             raise ClientError("INVALID_ARGUMENT", "--new requires --old")
+        if args.delete:
+            raise ClientError("INVALID_ARGUMENT", "--delete requires --old")
         text = (
             _read_stdin_text()
             if args.stdin
@@ -358,6 +400,62 @@ def _cmd_job_kill(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_job_list(args: argparse.Namespace) -> int:
+    result = _call(
+        args, "job_list", max_results=args.max_results, state=args.state
+    )
+    if _wants_json(args):
+        _print_json(result)
+        return 0
+    jobs = result["jobs"]
+    if not jobs:
+        print("(no jobs)")
+        return 0
+    for item in jobs:
+        exit_text = "-" if item.get("exit_code") is None else str(item["exit_code"])
+        duration = item.get("duration_ms")
+        duration_text = "-" if duration is None else f"{duration}ms"
+        cmd = item.get("command")
+        if isinstance(cmd, str):
+            preview = " ".join(cmd.split())
+            if len(preview) > 80:
+                preview = preview[:77] + "..."
+        else:
+            preview = "-"
+        print(
+            f"{item['job_id']}  {item['state']:<7}  exit={exit_text:<4}  "
+            f"{duration_text:>8}  {preview}"
+        )
+    if result.get("truncated"):
+        print(
+            f"[truncated at {len(jobs)} of {result.get('total_jobs', len(jobs))} jobs; raise --max-results]"
+        )
+    return 0
+
+
+def _cmd_job_prune(args: argparse.Namespace) -> int:
+    if args.prune_all and (args.keep is not None or args.older_than_days is not None):
+        raise ClientError(
+            "INVALID_ARGUMENT",
+            "--all cannot be combined with --keep or --older-than-days",
+        )
+    result = _call(
+        args,
+        "job_prune",
+        keep=args.keep,
+        older_than_days=args.older_than_days,
+        prune_all=args.prune_all,
+    )
+    if _wants_json(args):
+        _print_json(result)
+        return 0
+    print(
+        f"pruned={result['pruned_count']} kept={result['kept_count']} "
+        f"running={result['running_count']} freed_bytes={result['freed_bytes']}"
+    )
+    return 0
+
+
 def _daemon_request(action: str) -> Any:
     try:
         return request(action, start=False)
@@ -473,12 +571,22 @@ def build_parser() -> argparse.ArgumentParser:
         return sub
 
     def add_command_input(sub: argparse.ArgumentParser) -> None:
-        sub.add_argument("--stdin", action="store_true", help="read the shell command from stdin")
-        sub.add_argument("--cwd", default=".", help="remote working directory relative to the project root")
+        mode = sub.add_mutually_exclusive_group()
+        mode.add_argument(
+            "--stdin", action="store_true", help="read the shell command from stdin"
+        )
+        mode.add_argument(
+            "--argv",
+            action="store_true",
+            help="treat trailing words as an argv vector and POSIX-quote each word",
+        )
+        sub.add_argument(
+            "--cwd", default=".", help="remote working directory relative to the project root"
+        )
         sub.add_argument(
             "command",
             nargs=argparse.REMAINDER,
-            help="shell command (put options before it; words are joined with spaces)",
+            help="shell command (put options before it; words are joined with spaces unless --argv is set)",
         )
 
     sub = add(commands, "ls", "List a remote directory", _cmd_ls)
@@ -495,6 +603,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("path")
     sub.add_argument("--start-line", type=int, default=1)
     sub.add_argument("--end-line", type=int, default=200)
+    sub.add_argument(
+        "-n",
+        "--line-numbers",
+        action="store_true",
+        help="prefix each line with its 1-based line number (text output)",
+    )
 
     sub = add(commands, "write", "Atomically write a whole UTF-8 file", _cmd_write)
     sub.add_argument("path")
@@ -512,8 +626,14 @@ def build_parser() -> argparse.ArgumentParser:
     edits = sub.add_mutually_exclusive_group(required=True)
     edits.add_argument("--stdin", action="store_true", help="read a JSON edits array from stdin")
     edits.add_argument("--edits-file", metavar="LOCAL_PATH", help="read a JSON edits array from a local file")
-    edits.add_argument("--old", metavar="TEXT", help="single edit: exact text to replace (with --new)")
-    sub.add_argument("--new", metavar="TEXT", help="single edit: replacement text")
+    edits.add_argument("--old", metavar="TEXT", help="single edit: exact text to replace (with --new or --delete)")
+    replacement = sub.add_mutually_exclusive_group()
+    replacement.add_argument("--new", metavar="TEXT", help="single edit: replacement text")
+    replacement.add_argument(
+        "--delete",
+        action="store_true",
+        help="single edit: delete --old text (equivalent to --new '')",
+    )
 
     sub = add(commands, "exec", "Run a non-interactive shell command", _cmd_exec)
     sub.add_argument("--timeout", type=int, default=30, help="seconds (default: 30)")
@@ -535,6 +655,38 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--tail-lines", type=int, metavar="N", help="show only the last N log lines")
     sub = add(jobs, "kill", "Terminate a job's process group", _cmd_job_kill)
     sub.add_argument("job_id")
+    sub = add(jobs, "list", "List background jobs for the current project", _cmd_job_list)
+    sub.add_argument(
+        "--state",
+        choices=("all", "running", "finished"),
+        default="all",
+        help="filter by job state (default: all)",
+    )
+    sub.add_argument("--max-results", type=int, default=50)
+    sub = add(
+        jobs,
+        "prune",
+        "Remove finished background job records (default: keep newest 20; running jobs are never deleted)",
+        _cmd_job_prune,
+    )
+    sub.add_argument(
+        "--keep",
+        type=int,
+        metavar="N",
+        help="keep at most the newest N finished jobs (default: 20 when --older-than-days is unset)",
+    )
+    sub.add_argument(
+        "--older-than-days",
+        type=float,
+        metavar="DAYS",
+        help="remove finished jobs older than DAYS days",
+    )
+    sub.add_argument(
+        "--all",
+        dest="prune_all",
+        action="store_true",
+        help="remove all finished jobs (mutually exclusive with --keep/--older-than-days; running jobs are never deleted)",
+    )
 
     sub = add(commands, "sudo", "Run one command as root after desktop approval", _cmd_sudo)
     sub.add_argument("--cwd", default=".")

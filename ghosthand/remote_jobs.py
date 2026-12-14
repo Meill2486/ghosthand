@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shlex
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .backend import RemoteConnection, RemoteFileSystem
 from .errors import GhosthandError
@@ -15,6 +16,35 @@ from .exec_output import OUTPUT_PAGE_CHARS, RedactedOutputBuffer
 from .linux_job import LOG_LIMIT
 from .remote_files import relative_path, resolve_path
 from .settings import Settings
+
+if TYPE_CHECKING:
+    from .project import SSHProject
+
+
+async def _run_helper(
+    connection: RemoteConnection, request: dict[str, Any]
+) -> dict[str, Any]:
+    # Run linux_job.py isolated (-I) with JSON on stdin so command strings never touch shell quoting.
+    source = Path(__file__).with_name("linux_job.py").read_text(encoding="utf-8")
+    reply = await connection.run(
+        "python3 -I -c " + shlex.quote(source),
+        input=json.dumps(request),
+        encoding="utf-8",
+        timeout=15,
+    )
+    if reply.exit_status != 0 or not isinstance(reply.stdout, str):
+        raise GhosthandError(
+            "JOB_UNAVAILABLE", "Job helper failed; check status before retrying"
+        )
+    try:
+        result = json.loads(reply.stdout)
+    except ValueError as exc:
+        raise GhosthandError(
+            "JOB_UNAVAILABLE", "Invalid job helper response"
+        ) from exc
+    if not isinstance(result, dict):
+        raise GhosthandError("JOB_UNAVAILABLE", "Invalid job helper response")
+    return result
 
 
 async def perform(
@@ -48,24 +78,7 @@ async def perform(
                 raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")
             details["cwd"] = str(directory)
             request.update(command=command, cwd=str(directory))
-        # Run linux_job.py isolated (-I) with JSON on stdin so command strings never touch shell quoting.
-        source = Path(__file__).with_name("linux_job.py").read_text(encoding="utf-8")
-        reply = await connection.run(
-            "python3 -I -c " + shlex.quote(source),
-            input=json.dumps(request),
-            encoding="utf-8",
-            timeout=15,
-        )
-        if reply.exit_status != 0 or not isinstance(reply.stdout, str):
-            raise GhosthandError(
-                "JOB_UNAVAILABLE", "Job helper failed; check status before retrying"
-            )
-        try:
-            result = json.loads(reply.stdout)
-        except ValueError as exc:
-            raise GhosthandError(
-                "JOB_UNAVAILABLE", "Invalid job helper response"
-            ) from exc
+        result = await _run_helper(connection, request)
         if result.get("error"):
             raise GhosthandError("JOB_NOT_FOUND", "Job ID is unknown or expired")
         if action == "status":
@@ -104,4 +117,92 @@ async def perform(
                 available_chars=len(content),
                 log_truncated=truncated,
             )
+        return {**details, **result}
+
+
+async def list_jobs(
+    project: SSHProject,
+    details: dict[str, Any],
+    *,
+    max_results: int = 50,
+    state: str = "all",
+) -> dict[str, Any]:
+    if (
+        isinstance(max_results, bool)
+        or not 1 <= max_results <= 500
+        or state not in ("all", "running", "finished")
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "Expected 1 <= max_results <= 500 and state in ('all', 'running', 'finished')",
+        )
+
+    async def _op(
+        connection: RemoteConnection,
+        _sftp: RemoteFileSystem,
+        root: PurePosixPath,
+    ) -> dict[str, Any]:
+        details["cwd"] = str(root)
+        result = await _run_helper(
+            connection,
+            {
+                "action": "list",
+                "root": str(root),
+                "max_results": max_results,
+                "state": state,
+            },
+        )
+        for job in result.get("jobs", ()):
+            cmd = job.get("command")
+            if isinstance(cmd, str):
+                redactor = RedactedOutputBuffer(max(len(cmd) * 4, 256))
+                redactor.append(cmd, final=True)
+                job["command"] = redactor.display()
+        return result
+
+    return {**details, **await project._run_idempotent(_op)}
+
+
+async def prune_jobs(
+    project: SSHProject,
+    details: dict[str, Any],
+    *,
+    keep: int | None = None,
+    older_than_days: float | None = None,
+    prune_all: bool = False,
+) -> dict[str, Any]:
+    if prune_all and (keep is not None or older_than_days is not None):
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "prune_all cannot be combined with keep or older_than_days",
+        )
+    if keep is not None and (isinstance(keep, bool) or keep < 0):
+        raise GhosthandError("INVALID_ARGUMENT", "keep must be >= 0")
+    if older_than_days is not None and (
+        isinstance(older_than_days, bool)
+        or not math.isfinite(older_than_days)
+        or older_than_days < 0
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "older_than_days must be a finite number >= 0"
+        )
+
+    async with project._session() as (connection, _sftp, root):
+        details["cwd"] = str(root)
+        result = await _run_helper(
+            connection,
+            {
+                "action": "prune",
+                "root": str(root),
+                "keep": keep,
+                "older_than_days": older_than_days,
+                "prune_all": prune_all,
+            },
+        )
+        pruned_suffixes = tuple(
+            f"/{job_id}/log" for job_id in result.get("pruned_job_ids", ())
+        )
+        if pruned_suffixes:
+            for key in [k for k in project._job_logs if k.endswith(pruned_suffixes)]:
+                project._job_logs.pop(key, None)
         return {**details, **result}

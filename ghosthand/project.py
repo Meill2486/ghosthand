@@ -395,6 +395,37 @@ class SSHProject:
                 )
             )
 
+    async def ssh_job_list(
+        self,
+        max_results: int = 50,
+        state: Literal["all", "running", "finished"] = "all",
+    ) -> dict[str, Any]:
+        """List persistent background jobs for the current project."""
+        async with self._request("cwd", ".") as details:
+            return self._with_target(
+                await remote_jobs.list_jobs(
+                    self, details, max_results=max_results, state=state
+                )
+            )
+
+    async def ssh_job_prune(
+        self,
+        keep: int | None = None,
+        older_than_days: float | None = None,
+        prune_all: bool = False,
+    ) -> dict[str, Any]:
+        """Prune finished background job records for the current project. Running jobs are never deleted."""
+        async with self._request("cwd", ".") as details:
+            return self._with_target(
+                await remote_jobs.prune_jobs(
+                    self,
+                    details,
+                    keep=keep,
+                    older_than_days=older_than_days,
+                    prune_all=prune_all,
+                )
+            )
+
     async def ssh_output(
         self,
         output_id: str,

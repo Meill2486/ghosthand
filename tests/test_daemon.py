@@ -162,6 +162,13 @@ async def test_auth_and_argument_validation(daemon_env, monkeypatch):
             project_request(project, "sudo", argv=["/bin/id", 1]),
             project_request(project, "output", output_id="x", stream="both"),
             project_request(project, "search", pattern="x", include_hidden="yes"),
+            project_request(project, "job_list", state="unknown"),
+            project_request(project, "job_list", max_results=True),
+            project_request(project, "job_prune", keep=True),
+            project_request(project, "job_prune", keep="5"),
+            project_request(project, "job_prune", older_than_days=False),
+            project_request(project, "job_prune", older_than_days="7"),
+            project_request(project, "job_prune", prune_all="yes"),
         ]
         for message in bad_requests:
             reply = await send(state, message)
@@ -194,6 +201,42 @@ async def test_session_pool_reuse_and_rebuild_on_env_edit(daemon_env, monkeypatc
         (project / ".ghosthand.env").write_text("SSH_USER=dev\n", encoding="utf-8")
         reply = await send(state, project_request(project, "ls"))
         assert reply["error"]["error_code"] == "CONFIG_MISSING"
+
+
+async def test_job_list_and_prune_dispatch(daemon_env):
+    project, _ = daemon_env
+    async with running_daemon() as (_, state, _task):
+        listed = await send(
+            state, project_request(project, "job_list", state="running", max_results=10)
+        )
+        assert listed == {
+            "ok": True,
+            "result": {"method": "ssh_job_list", "max_results": 10, "state": "running"},
+        }
+        pruned = await send(
+            state, project_request(project, "job_prune", keep=5, older_than_days=7.5)
+        )
+        assert pruned == {
+            "ok": True,
+            "result": {
+                "method": "ssh_job_prune",
+                "keep": 5,
+                "older_than_days": 7.5,
+                "prune_all": False,
+            },
+        }
+        pruned_all = await send(
+            state, project_request(project, "job_prune", prune_all=True)
+        )
+        assert pruned_all == {
+            "ok": True,
+            "result": {
+                "method": "ssh_job_prune",
+                "keep": None,
+                "older_than_days": None,
+                "prune_all": True,
+            },
+        }
 
 
 async def test_sudo_policy_comes_only_from_user_config(daemon_env, monkeypatch, tmp_path):

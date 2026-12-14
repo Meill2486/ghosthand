@@ -125,20 +125,23 @@ Run from the project folder (or pass `-C <dir>`); `-C` and `--json` work before 
 ```powershell
 ghosthand ls src
 ghosthand search "TODO" src --max-results 20
-ghosthand read src/app.py --start-line 1 --end-line 120      # first line shows sha256 and total_lines
+ghosthand read src/app.py -n --start-line 1 --end-line 120    # first line shows sha256 and total_lines; -n adds line numbers
 ghosthand patch src/app.py --sha256 <sha> --old "DEBUG = True" --new "DEBUG = False"
+ghosthand patch src/app.py --sha256 <sha> --old "obsolete" --delete
 ghosthand patch src/app.py --sha256 <sha> --edits-file .\edits.json   # [{"old_text": ..., "new_text": ...}]
 ghosthand write notes.md --create-only --from-file .\notes.md
 'cd build && make 2>&1 | tail -n 50' | ghosthand exec --stdin --timeout 300
 ghosthand exec --cwd src -- ls -la                            # options go before the command
+ghosthand exec --argv -- python3 -c "import sys; print(sys.argv[1:])" "a b" "c;d"
 ghosthand output <output_id> --stream stderr --offset 8000
-ghosthand job start -- make test; ghosthand job status <job_id> --tail-lines 50; ghosthand job kill <job_id>
+ghosthand job start -- make test; ghosthand job list; ghosthand job status <job_id> --tail-lines 50; ghosthand job kill <job_id>; ghosthand job prune
 ghosthand sudo --timeout 60 -- /usr/bin/systemctl restart nginx
 ghosthand daemon status | reload | stop
 ```
 
-- Output: compact text by default (key fields such as `sha256`, `total_lines`, `output_id`, `job_id`, `exit_code`, truncation notices); `--json` prints the raw structured result. Errors go to stderr as `ERROR [<error_code>]: <message>` (a JSON error object with `--json`) with a non-zero exit code; `exec`/`sudo` exit with the remote exit code.
-- PowerShell: pass multi-line, quoted, or non-ASCII content with `--from-file`, `--edits-file`, or `--stdin` instead of arguments. Windows PowerShell 5.1 pipes text as ASCII by default and appends a newline; set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` for non-ASCII stdin (a leading UTF-8 BOM is stripped).
+- Output: compact text by default (key fields such as `sha256`, `total_lines`, `output_id`, `job_id`, `exit_code`, truncation notices); `--json` prints unescaped UTF-8 structured JSON (safely escaping only characters unrepresentable on legacy console code pages). Errors go to stderr as `ERROR [<error_code>]: <message>` (a JSON error object with `--json`) with a non-zero exit code; `exec`/`sudo` exit with the remote exit code.
+- File reads & patches: `read` strictly requires UTF-8 text without NUL bytes (`BINARY_FILE` on NUL bytes, `NON_UTF8_FILE` on invalid UTF-8). `patch` rejects binary files with `BINARY_FILE` and reports exact match counts (`0` or `N`) on `PATCH_MATCH_FAILED`.
+- PowerShell: use `--argv -- ...` to POSIX-quote individual arguments for `exec` / `job start`, or pass multi-line, quoted, or non-ASCII content with `--from-file`, `--edits-file`, or `--stdin`. Windows PowerShell 5.1 pipes text as ASCII by default and appends a newline; set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` for non-ASCII stdin (a leading UTF-8 BOM is stripped).
 
 ### Local Daemon & `config.toml`
 
@@ -207,7 +210,7 @@ Static client-level `env` can also be added directly if you only target a single
 
 ## MCP Tools
 
-All tool names stay `ssh_*` in both SSH and WSL modes (CLI commands map 1:1: `ls`, `search`, `read`, `write`, `patch`, `exec`, `output`, `job start|status|kill`, `sudo`). Responses return full data in `structuredContent` and echo full JSON in `content` by default (set `SSH_MCP_COMPAT_FULL_CONTENT=0` for a compact summary), echoing `request_id` and `target`.
+All tool names stay `ssh_*` in both SSH and WSL modes (CLI commands map 1:1: `ls`, `search`, `read`, `write`, `patch`, `exec`, `output`, `job start|status|kill|list|prune`, `sudo`). Responses return full data in `structuredContent` and echo full JSON in `content` by default (set `SSH_MCP_COMPAT_FULL_CONTENT=0` for a compact summary), echoing `request_id` and `target`.
 
 | Tool | Signature | Purpose |
 | --- | --- | --- |
@@ -215,17 +218,19 @@ All tool names stay `ssh_*` in both SSH and WSL modes (CLI commands map 1:1: `ls
 | `ssh_output` | `(output_id, stream="stdout", offset=0, length=8000)` | Page through cached truncated `ssh_exec` output (up to 200k chars/stream, last 8 runs) |
 | `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False)` | Literal search via `rg` (fallback `git grep`), honoring ignore rules |
 | `ssh_ls` | `(rel_path=".", max_entries=100)` | List immediate directory entries (1–500) with types, sizes, and `skipped_entries` count |
-| `ssh_read_file` | `(rel_path, start_line=1, end_line=200)` | Stream-read line range with full-file `sha256` and `total_lines` |
+| `ssh_read_file` | `(rel_path, start_line=1, end_line=200)` | Stream-read strict UTF-8 line range with full-file `sha256` and `total_lines` (rejects binary/non-UTF-8) |
 | `ssh_write_file` | `(rel_path, content, expected_sha256=None, create_only=False)` | Atomic UTF-8 write via `0o600` sibling temp file with optional SHA-256 or `create_only` guard |
 | `ssh_patch_file` | `(rel_path, edits, expected_sha256)` | Atomically apply ordered unique text replacements and return unified diff preview |
 | `ssh_job_start` | `(command, cwd=".")` | Start a persistent background job (`~/.ghosthand-jobs/`, `0700`/`0600`, 256 KiB merged log cap) |
 | `ssh_job_status` | `(job_id, offset=0, length=8000)` | Poll job state (`running`/`exited`/`killed`/`lost`), exit code, and paginated redacted log |
 | `ssh_job_kill` | `(job_id)` | Request verified `TERM` -> `KILL` termination of the job process group |
+| `ssh_job_list` | `(max_results=50, state="all")` | List project background jobs (running first, then newest) with redacted command previews |
+| `ssh_job_prune` | `(keep=None, older_than_days=None, prune_all=False)` | Remove finished background job records (default: keep newest 20; never deletes running jobs) |
 | `ssh_sudo_exec` | `(argv, cwd=".", timeout=30)` | Optional (`SSH_MCP_ENABLE_SUDO=1`): run one root command after Windows desktop approval |
 
 Key contracts:
-- Redaction & terminal cleanup: `ssh_exec`, `ssh_sudo_exec`, and `ssh_job_status` strip ANSI CSI/OSC control sequences, collapse CR progress redraws (foreground tools), and redact standard PEM private key blocks plus common credential assignments (`PASSWORD`, `SECRET`, `*_API_KEY`, `GITHUB_TOKEN`, `Bearer `).
-- Error structure: errors return `error_code`, `message`, and `details` covering config/connection (`CONFIG_MISSING`, `CONFIG_INVALID`, `CONNECTION_FAILED`, `AUTH_FAILED`, `HOST_KEY_FAILED`), paths/files (`INVALID_ARGUMENT`, `PATH_OUTSIDE_ROOT`, `PATH_NOT_FOUND`, `PERMISSION_DENIED`, `SHA256_CONFLICT`, `TARGET_EXISTS`, `PATCH_MATCH_FAILED`, `ATOMIC_UNSUPPORTED`, `IO_ERROR`), execution/jobs (`TIMEOUT`, `EXEC_START_FAILED`, `COMMAND_BLOCKED`, `SEARCH_BACKEND_MISSING`, `OUTPUT_NOT_FOUND`, `JOB_NOT_FOUND`, `JOB_UNAVAILABLE`), and sudo (`SUDO_DISABLED`, `SUDO_BUSY`, `SUDO_NOT_STARTED`, `APPROVAL_CANCELLED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`).
+- Redaction & terminal cleanup: `ssh_exec`, `ssh_sudo_exec`, `ssh_job_status`, and `ssh_job_list` strip ANSI CSI/OSC control sequences, collapse CR progress redraws (foreground tools), and redact standard PEM private key blocks plus common credential assignments (`PASSWORD`, `SECRET`, `*_API_KEY`, `GITHUB_TOKEN`, `Bearer `).
+- Error structure: errors return `error_code`, `message`, and `details` covering config/connection (`CONFIG_MISSING`, `CONFIG_INVALID`, `CONNECTION_FAILED`, `AUTH_FAILED`, `HOST_KEY_FAILED`), paths/files (`INVALID_ARGUMENT`, `PATH_OUTSIDE_ROOT`, `PATH_NOT_FOUND`, `PERMISSION_DENIED`, `BINARY_FILE`, `NON_UTF8_FILE`, `SHA256_CONFLICT`, `TARGET_EXISTS`, `PATCH_MATCH_FAILED`, `ATOMIC_UNSUPPORTED`, `IO_ERROR`), execution/jobs (`TIMEOUT`, `EXEC_START_FAILED`, `COMMAND_BLOCKED`, `SEARCH_BACKEND_MISSING`, `OUTPUT_NOT_FOUND`, `JOB_NOT_FOUND`, `JOB_UNAVAILABLE`), and sudo (`SUDO_DISABLED`, `SUDO_BUSY`, `SUDO_NOT_STARTED`, `APPROVAL_CANCELLED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`).
 
 ## Privilege Escalation (`sudo`)
 
