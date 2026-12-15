@@ -125,7 +125,7 @@ Run from the project folder (or pass `-C <dir>`); `-C` and `--json` work before 
 ```powershell
 ghosthand ls src
 ghosthand search "TODO" src --max-results 20
-ghosthand read src/app.py -n --start-line 1 --end-line 120    # first line shows sha256 and total_lines; -n adds line numbers
+ghosthand read src/app.py -n --start-line 1                   # defaults to 200-line window; shows sha256, total_lines, eol
 ghosthand patch src/app.py --sha256 <sha> --old "DEBUG = True" --new "DEBUG = False"
 ghosthand patch src/app.py --sha256 <sha> --old "obsolete" --delete
 ghosthand patch src/app.py --sha256 <sha> --edits-file .\edits.json   # [{"old_text": ..., "new_text": ...}]
@@ -139,13 +139,13 @@ ghosthand sudo --timeout 60 -- /usr/bin/systemctl restart nginx
 ghosthand daemon status | reload | stop
 ```
 
-- Output: compact text by default (key fields such as `sha256`, `total_lines`, `output_id`, `job_id`, `exit_code`, truncation notices); `--json` prints unescaped UTF-8 structured JSON (safely escaping only characters unrepresentable on legacy console code pages). Errors go to stderr as `ERROR [<error_code>]: <message>` (a JSON error object with `--json`) with a non-zero exit code; `exec`/`sudo` exit with the remote exit code.
-- File reads & patches: `read` strictly requires UTF-8 text without NUL bytes (`BINARY_FILE` on NUL bytes, `NON_UTF8_FILE` on invalid UTF-8). `patch` rejects binary files with `BINARY_FILE` and reports exact match counts (`0` or `N`) on `PATCH_MATCH_FAILED`.
+- Output: compact text by default (key fields such as `sha256`, `total_lines`, `output_id`, `job_id`, `exit_code`, truncation/resume notices); `--json` prints unescaped UTF-8 structured JSON (safely escaping only characters unrepresentable on legacy console code pages). Errors go to stderr as `ERROR [<error_code>]: <message>` with safe contextual details (or a JSON error object with `--json`) and a non-zero exit code; `exec`/`sudo` exit with the remote exit code.
+- File reads, search & patches: `read` defaults to a 200-line window (`--end-line` optional), reports `eol=crlf`/`mixed` when non-LF, and strictly requires UTF-8 text up to 32 MiB (`FILE_TOO_LARGE`, `BINARY_FILE`, `NON_UTF8_FILE`, `IS_A_DIRECTORY`). `search` auto-includes hidden targets when `sub_path` is hidden (e.g. `.github/`) and truncates ultra-long lines. `patch` rejects binary/oversized files, reports exact match counts (and EOL mismatches) on `PATCH_MATCH_FAILED`, and `--old`/`--new`/`--content` accept leading `-` values directly.
 - PowerShell: use `--argv -- ...` to POSIX-quote individual arguments for `exec` / `job start`, or pass multi-line, quoted, or non-ASCII content with `--from-file`, `--edits-file`, or `--stdin`. Windows PowerShell 5.1 pipes text as ASCII by default and appends a newline; set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` for non-ASCII stdin (a leading UTF-8 BOM is stripped).
 
 ### Local Daemon & `config.toml`
 
-The first CLI call starts `python -m ghosthand.daemon` in the background (no console window; Windows keeps the interactive desktop for the sudo dialog). It listens on `127.0.0.1` with a random port and per-run token stored in `%LOCALAPPDATA%\ghosthand\daemon.json` (POSIX: `$XDG_RUNTIME_DIR/ghosthand/` or `~/.cache/ghosthand/`; override with `GHOSTHAND_STATE_DIR`), guarded by a single-instance lock. Sessions are pooled per project root and rebuilt automatically when `.ghosthand.env`/`.env` or `config.toml` change. The daemon exits after 20 idle minutes (never during a request). Run `ghosthand daemon stop` after upgrading ghosthand so the next call starts the new code.
+The first CLI call starts `python -m ghosthand.daemon` in the background (no console window; Windows keeps the interactive desktop for the sudo dialog). It listens on `127.0.0.1` with a random port and per-run token stored in `%LOCALAPPDATA%\ghosthand\daemon.json` (POSIX: `$XDG_RUNTIME_DIR/ghosthand/` or `~/.cache/ghosthand/`; override with `GHOSTHAND_STATE_DIR`), guarded by a single-instance lock. Sessions are pooled per project root and rebuilt automatically when `.ghosthand.env`/`.env`, `config.toml`, or `~/.ssh/config` change. `ghosthand daemon status` shows uptime, idle time, per-session connection state, and any `config.toml` parse/validation error; `daemon reload` validates `config.toml` before closing sessions. The daemon exits after 20 idle minutes (never during a request). Run `ghosthand daemon stop` after upgrading ghosthand so the next call starts the new code.
 
 User-level policy lives in `%APPDATA%\ghosthand\config.toml` (POSIX: `$XDG_CONFIG_HOME/ghosthand/config.toml` or `~/.config/ghosthand/config.toml`):
 
@@ -216,13 +216,13 @@ All tool names stay `ssh_*` in both SSH and WSL modes (CLI commands map 1:1: `ls
 | --- | --- | --- |
 | `ssh_exec` | `(command, cwd=".", timeout=30)` | Run non-interactive command in an isolated `setsid` process group with `TERM`/`KILL` cleanup |
 | `ssh_output` | `(output_id, stream="stdout", offset=0, length=8000)` | Page through cached truncated `ssh_exec` output (up to 200k chars/stream, last 8 runs) |
-| `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False)` | Literal search via `rg` (fallback `git grep`), honoring ignore rules |
-| `ssh_ls` | `(rel_path=".", max_entries=100)` | List immediate directory entries (1–500) with types, sizes, and `skipped_entries` count |
-| `ssh_read_file` | `(rel_path, start_line=1, end_line=200)` | Stream-read strict UTF-8 line range with full-file `sha256` and `total_lines` (rejects binary/non-UTF-8) |
+| `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False)` | Literal search via `rg` (fallback `git grep`), honoring ignore rules (auto-includes hidden `sub_path`, truncates ultra-long lines) |
+| `ssh_ls` | `(rel_path=".", max_entries=100)` | List immediate directory entries sorted directories-first (1–500) with types, sizes, and `skipped_entries` count |
+| `ssh_read_file` | `(rel_path, start_line=1, end_line=None)` | Stream-read strict UTF-8 line range (default `start_line + 199`, 32 MiB cap) with `end_line`, `eol`, `total_lines`, and full-file `sha256` |
 | `ssh_write_file` | `(rel_path, content, expected_sha256=None, create_only=False)` | Atomic UTF-8 write via `0o600` sibling temp file with optional SHA-256 or `create_only` guard |
 | `ssh_patch_file` | `(rel_path, edits, expected_sha256)` | Atomically apply ordered unique text replacements and return unified diff preview |
 | `ssh_job_start` | `(command, cwd=".")` | Start a persistent background job (`~/.ghosthand-jobs/`, `0700`/`0600`, 256 KiB merged log cap) |
-| `ssh_job_status` | `(job_id, offset=0, length=8000)` | Poll job state (`running`/`exited`/`killed`/`lost`), exit code, and paginated redacted log |
+| `ssh_job_status` | `(job_id, offset=0, length=8000, tail_lines=None)` | Poll job state (`running`/`exited`/`killed`/`lost`), exit code, and paginated or tail-lines redacted log |
 | `ssh_job_kill` | `(job_id)` | Request verified `TERM` -> `KILL` termination of the job process group |
 | `ssh_job_list` | `(max_results=50, state="all")` | List project background jobs (running first, then newest) with redacted command previews |
 | `ssh_job_prune` | `(keep=None, older_than_days=None, prune_all=False)` | Remove finished background job records (default: keep newest 20; never deletes running jobs) |
@@ -230,7 +230,7 @@ All tool names stay `ssh_*` in both SSH and WSL modes (CLI commands map 1:1: `ls
 
 Key contracts:
 - Redaction & terminal cleanup: `ssh_exec`, `ssh_sudo_exec`, `ssh_job_status`, and `ssh_job_list` strip ANSI CSI/OSC control sequences, collapse CR progress redraws (foreground tools), and redact standard PEM private key blocks plus common credential assignments (`PASSWORD`, `SECRET`, `*_API_KEY`, `GITHUB_TOKEN`, `Bearer `).
-- Error structure: errors return `error_code`, `message`, and `details` covering config/connection (`CONFIG_MISSING`, `CONFIG_INVALID`, `CONNECTION_FAILED`, `AUTH_FAILED`, `HOST_KEY_FAILED`), paths/files (`INVALID_ARGUMENT`, `PATH_OUTSIDE_ROOT`, `PATH_NOT_FOUND`, `PERMISSION_DENIED`, `BINARY_FILE`, `NON_UTF8_FILE`, `SHA256_CONFLICT`, `TARGET_EXISTS`, `PATCH_MATCH_FAILED`, `ATOMIC_UNSUPPORTED`, `IO_ERROR`), execution/jobs (`TIMEOUT`, `EXEC_START_FAILED`, `COMMAND_BLOCKED`, `SEARCH_BACKEND_MISSING`, `OUTPUT_NOT_FOUND`, `JOB_NOT_FOUND`, `JOB_UNAVAILABLE`), and sudo (`SUDO_DISABLED`, `SUDO_BUSY`, `SUDO_NOT_STARTED`, `APPROVAL_CANCELLED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`).
+- Error structure: errors return `error_code`, `message`, and `details` covering config/connection (`CONFIG_MISSING`, `CONFIG_INVALID`, `CONNECTION_FAILED`, `AUTH_FAILED`, `HOST_KEY_FAILED`), paths/files (`INVALID_ARGUMENT`, `PATH_OUTSIDE_ROOT`, `PATH_NOT_FOUND`, `NOT_A_DIRECTORY`, `IS_A_DIRECTORY`, `FILE_TOO_LARGE`, `PERMISSION_DENIED`, `BINARY_FILE`, `NON_UTF8_FILE`, `SHA256_CONFLICT`, `TARGET_EXISTS`, `PATCH_MATCH_FAILED`, `ATOMIC_UNSUPPORTED`, `IO_ERROR`), execution/jobs (`TIMEOUT`, `EXEC_START_FAILED`, `COMMAND_BLOCKED`, `SEARCH_BACKEND_MISSING`, `OUTPUT_NOT_FOUND`, `JOB_NOT_FOUND`, `JOB_UNAVAILABLE`), and sudo (`SUDO_DISABLED`, `SUDO_BUSY`, `SUDO_NOT_STARTED`, `APPROVAL_CANCELLED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`).
 
 ## Privilege Escalation (`sudo`)
 

@@ -125,7 +125,7 @@ WSL 边界注意事项：
 ```powershell
 ghosthand ls src
 ghosthand search "TODO" src --max-results 20
-ghosthand read src/app.py -n --start-line 1 --end-line 120    # 首行输出 sha256 与 total_lines；-n 显示行号
+ghosthand read src/app.py -n --start-line 1                   # 默认 200 行窗口；首行输出 sha256、total_lines 与 eol
 ghosthand patch src/app.py --sha256 <sha> --old "DEBUG = True" --new "DEBUG = False"
 ghosthand patch src/app.py --sha256 <sha> --old "obsolete" --delete
 ghosthand patch src/app.py --sha256 <sha> --edits-file .\edits.json   # [{"old_text": ..., "new_text": ...}]
@@ -139,13 +139,13 @@ ghosthand sudo --timeout 60 -- /usr/bin/systemctl restart nginx
 ghosthand daemon status | reload | stop
 ```
 
-- 输出约定：默认输出清爽文本（突出 `sha256`、`total_lines`、`output_id`、`job_id`、`exit_code` 与截断提示）；`--json` 直接输出未转义的 UTF-8 JSON（在旧式控制台代码页上仅对不可编码字符做合法 JSON 转义）。失败时向 stderr 输出 `ERROR [<error_code>]: <message>`（`--json` 下为 JSON 错误对象）并返回非零退出码；`exec`/`sudo` 透传远端退出码。
-- 文件读取与补丁：`read` 严格要求无 NUL 字节的 UTF-8 文本（含 NUL 报 `BINARY_FILE`，非法 UTF-8 报 `NON_UTF8_FILE`）；`patch` 对二进制目标报 `BINARY_FILE`，`PATCH_MATCH_FAILED` 会报告实际命中次数（`0` 或 `N`）。
+- 输出约定：默认输出清爽文本（突出 `sha256`、`total_lines`、`output_id`、`job_id`、`exit_code` 与截断/续读提示）；`--json` 直接输出未转义的 UTF-8 JSON（在旧式控制台代码页上仅对不可编码字符做合法 JSON 转义）。失败时向 stderr 输出 `ERROR [<error_code>]: <message>` 及安全上下文详情（`--json` 下为 JSON 错误对象）并返回非零退出码；`exec`/`sudo` 透传远端退出码。
+- 文件读取、搜索与补丁：`read` 默认读取 200 行窗口（`--end-line` 可选），非 LF 文件标注 `eol=crlf`/`mixed`，严格要求 32 MiB 以内无 NUL 的 UTF-8 文本（`FILE_TOO_LARGE`、`BINARY_FILE`、`NON_UTF8_FILE`、`IS_A_DIRECTORY`）。`search` 在 `sub_path` 为隐藏路径（如 `.github/`）时自动包含隐藏项并截断超长行。`patch` 拒绝二进制/超大文件，`PATCH_MATCH_FAILED` 报告实际命中次数及行尾不匹配，`--old`/`--new`/`--content` 可直接传递以 `-` 开头的值。
 - PowerShell：`exec` / `job start` 传递含空格或特殊字符的单条命令参数可用 `--argv -- ...` 逐词 POSIX 转义；多行、复杂引号或非 ASCII 内容请用 `--from-file`、`--edits-file` 或 `--stdin`。Windows PowerShell 5.1 管道默认按 ASCII 编码并追加换行，传非 ASCII 内容前先设置 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`（stdin 开头的 UTF-8 BOM 会被去除）。
 
 ### 本地 Daemon 与 `config.toml`
 
-首次调用 CLI 时会在后台拉起 `python -m ghosthand.daemon`（不弹控制台窗口；Windows 下保留交互式桌面以显示 sudo 审批弹窗）。Daemon 监听 `127.0.0.1` 随机端口，端口与每次启动随机生成的 token 写入 `%LOCALAPPDATA%\ghosthand\daemon.json`（POSIX：`$XDG_RUNTIME_DIR/ghosthand/` 或 `~/.cache/ghosthand/`；可用 `GHOSTHAND_STATE_DIR` 覆盖），并以单实例锁防止重复启动。会话按项目根目录缓存，`.ghosthand.env`/`.env` 或 `config.toml` 变化时自动重建；空闲 20 分钟后自动退出（请求进行中绝不退出）。升级 ghosthand 后执行 `ghosthand daemon stop`，下次调用即加载新代码。
+首次调用 CLI 时会在后台拉起 `python -m ghosthand.daemon`（不弹控制台窗口；Windows 下保留交互式桌面以显示 sudo 审批弹窗）。Daemon 监听 `127.0.0.1` 随机端口，端口与每次启动随机生成的 token 写入 `%LOCALAPPDATA%\ghosthand\daemon.json`（POSIX：`$XDG_RUNTIME_DIR/ghosthand/` 或 `~/.cache/ghosthand/`；可用 `GHOSTHAND_STATE_DIR` 覆盖），并以单实例锁防止重复启动。会话按项目根目录缓存，`.ghosthand.env`/`.env`、`config.toml` 或 `~/.ssh/config` 变化时自动重建。`ghosthand daemon status` 显示运行时长、空闲时长、各会话连接状态以及 `config.toml` 解析/校验报错；`daemon reload` 会先校验 `config.toml` 再关闭会话。Daemon 空闲 20 分钟后自动退出（请求进行中绝不退出）。升级 ghosthand 后执行 `ghosthand daemon stop`，下次调用即加载新代码。
 
 用户级策略位于 `%APPDATA%\ghosthand\config.toml`（POSIX：`$XDG_CONFIG_HOME/ghosthand/config.toml` 或 `~/.config/ghosthand/config.toml`）：
 
@@ -216,13 +216,13 @@ SSH 与 WSL 模式共用全部 `ssh_*` 工具名（与 CLI 命令一一对应：
 | --- | --- | --- |
 | `ssh_exec` | `(command, cwd=".", timeout=30)` | 在独立 `setsid` 进程组执行非交互命令，超时/取消发 `TERM`/`KILL` 清理 |
 | `ssh_output` | `(output_id, stream="stdout", offset=0, length=8000)` | 分页读取截断后的 `ssh_exec` 缓存（单流前 200k 字符，保留最近 8 次） |
-| `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False)` | 字面量搜索，优先 `rg`、回退 `git grep`，遵循忽略规则 |
-| `ssh_ls` | `(rel_path=".", max_entries=100)` | 列出目录直接子项（1–500），返回类型、大小与 `skipped_entries` 统计 |
-| `ssh_read_file` | `(rel_path, start_line=1, end_line=200)` | 分块读取严格 UTF-8 文本行区间，同时返回全文件 `sha256` 与 `total_lines`（拒绝二进制/非 UTF-8） |
+| `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False)` | 字面量搜索，优先 `rg`、回退 `git grep`，遵循忽略规则（隐藏 `sub_path` 自动包含隐藏项，截断超长行） |
+| `ssh_ls` | `(rel_path=".", max_entries=100)` | 列出目录直接子项（目录优先排序，1–500），返回类型、大小与 `skipped_entries` 统计 |
+| `ssh_read_file` | `(rel_path, start_line=1, end_line=None)` | 分块读取严格 UTF-8 文本行区间（默认 `start_line + 199`，32 MiB 上限），返回 `end_line`、`eol`、`total_lines` 与全文件 `sha256` |
 | `ssh_write_file` | `(rel_path, content, expected_sha256=None, create_only=False)` | 经同目录 `0o600` 临时文件原子写入，支持 SHA-256 防并发与 `create_only` |
 | `ssh_patch_file` | `(rel_path, edits, expected_sha256)` | 原子应用有序唯一文本替换并返回零上下文 Unified Diff 预览 |
 | `ssh_job_start` | `(command, cwd=".")` | 启动持久后台任务（记录存于 `~/.ghosthand-jobs/`，0700/0600，保留前 256 KiB 日志） |
-| `ssh_job_status` | `(job_id, offset=0, length=8000)` | 查询状态（`running`/`exited`/`killed`/`lost`）、退出码与脱敏分页日志 |
+| `ssh_job_status` | `(job_id, offset=0, length=8000, tail_lines=None)` | 查询状态（`running`/`exited`/`killed`/`lost`）、退出码与脱敏分页或尾部行日志 |
 | `ssh_job_kill` | `(job_id)` | 请求监护进程核验身份后向任务组发 `TERM` -> `KILL` |
 | `ssh_job_list` | `(max_results=50, state="all")` | 列出当前项目后台任务（运行中优先、其余按时间倒序）并脱敏命令预览 |
 | `ssh_job_prune` | `(keep=None, older_than_days=None, prune_all=False)` | 清理已结束后台任务记录（默认保留最新 20 条，绝不删除运行中任务） |
@@ -230,7 +230,7 @@ SSH 与 WSL 模式共用全部 `ssh_*` 工具名（与 CLI 命令一一对应：
 
 关键契约：
 - 去噪与脱敏：`ssh_exec`、`ssh_sudo_exec`、`ssh_job_status` 与 `ssh_job_list` 自动移除 ANSI CSI/OSC 控制序列、折叠 CR 进度重绘（前台工具），并遮盖标准 PEM 私钥块及常见凭据赋值（`PASSWORD`、`SECRET`、`*_API_KEY`、`GITHUB_TOKEN`、`Bearer `）。
-- 结构化错误：错误统一返回 `error_code`、`message` 和 `details`，涵盖配置与连接（`CONFIG_MISSING`、`CONFIG_INVALID`、`CONNECTION_FAILED`、`AUTH_FAILED`、`HOST_KEY_FAILED`）、路径与文件（`INVALID_ARGUMENT`、`PATH_OUTSIDE_ROOT`、`PATH_NOT_FOUND`、`PERMISSION_DENIED`、`BINARY_FILE`、`NON_UTF8_FILE`、`SHA256_CONFLICT`、`TARGET_EXISTS`、`PATCH_MATCH_FAILED`、`ATOMIC_UNSUPPORTED`、`IO_ERROR`）、执行与任务（`TIMEOUT`、`EXEC_START_FAILED`、`COMMAND_BLOCKED`、`SEARCH_BACKEND_MISSING`、`OUTPUT_NOT_FOUND`、`JOB_NOT_FOUND`、`JOB_UNAVAILABLE`）及审批（`SUDO_DISABLED`、`SUDO_BUSY`、`SUDO_NOT_STARTED`、`APPROVAL_CANCELLED`、`APPROVAL_TIMEOUT`、`APPROVAL_UNAVAILABLE`）。
+- 结构化错误：错误统一返回 `error_code`、`message` 和 `details`，涵盖配置与连接（`CONFIG_MISSING`、`CONFIG_INVALID`、`CONNECTION_FAILED`、`AUTH_FAILED`、`HOST_KEY_FAILED`）、路径与文件（`INVALID_ARGUMENT`、`PATH_OUTSIDE_ROOT`、`PATH_NOT_FOUND`、`NOT_A_DIRECTORY`、`IS_A_DIRECTORY`、`FILE_TOO_LARGE`、`PERMISSION_DENIED`、`BINARY_FILE`、`NON_UTF8_FILE`、`SHA256_CONFLICT`、`TARGET_EXISTS`、`PATCH_MATCH_FAILED`、`ATOMIC_UNSUPPORTED`、`IO_ERROR`）、执行与任务（`TIMEOUT`、`EXEC_START_FAILED`、`COMMAND_BLOCKED`、`SEARCH_BACKEND_MISSING`、`OUTPUT_NOT_FOUND`、`JOB_NOT_FOUND`、`JOB_UNAVAILABLE`）及审批（`SUDO_DISABLED`、`SUDO_BUSY`、`SUDO_NOT_STARTED`、`APPROVAL_CANCELLED`、`APPROVAL_TIMEOUT`、`APPROVAL_UNAVAILABLE`）。
 
 ## 提权与桌面审批（`sudo`）
 

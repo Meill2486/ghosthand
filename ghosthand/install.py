@@ -110,37 +110,53 @@ def install() -> dict[str, Any]:
     source = _source_launcher()
     directory = bin_dir()
     target = directory / _LAUNCHER
-    directory.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     path_updated = False
-    if os.name == "nt":
-        if target.is_file() and filecmp.cmp(source, target, shallow=False):
-            lines.append(f"Launcher up to date: {target}")
-        else:
-            try:
-                shutil.copy2(source, target)
-            except OSError as exc:
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            if target.is_symlink():
                 raise ClientError(
                     "INSTALL_FAILED",
-                    f"Cannot write {target} ({exc.strerror}); if it is running, rerun `{source} install`",
-                ) from exc
-            lines.append(f"Installed launcher: {target} (copied from {source})")
-        path_updated = _add_to_user_path(directory)
-        if path_updated:
-            lines.append(f"Added {directory} to the user PATH; open a new terminal to use `ghosthand`.")
-        elif not _on_process_path(directory):
-            lines.append(f"{directory} is already on the user PATH; open a new terminal to use `ghosthand`.")
-    else:
-        if target.is_symlink() and Path(os.readlink(target)) == source:
-            lines.append(f"Launcher up to date: {target} -> {source}")
+                    f"Refusing to overwrite symlinked launcher: {target}",
+                )
+            if target.is_file() and filecmp.cmp(source, target, shallow=False):
+                lines.append(f"Launcher up to date: {target}")
+            else:
+                try:
+                    shutil.copy2(source, target)
+                except OSError as exc:
+                    raise ClientError(
+                        "INSTALL_FAILED",
+                        f"Cannot write {target} ({exc.strerror}); if it is running, rerun `{source} install`",
+                    ) from exc
+                lines.append(f"Installed launcher: {target} (copied from {source})")
+            path_updated = _add_to_user_path(directory)
+            if path_updated:
+                lines.append(
+                    f"Added {directory} to the user PATH; open a new terminal to use `ghosthand`."
+                )
+            elif not _on_process_path(directory):
+                lines.append(
+                    f"{directory} is already on the user PATH; open a new terminal to use `ghosthand`."
+                )
         else:
-            if target.is_symlink() or target.exists():
-                target.unlink()
-            target.symlink_to(source)
-            lines.append(f"Linked launcher: {target} -> {source}")
-        if not _on_process_path(directory):
-            lines.append(f'Note: {directory} is not on PATH; add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile.')
-    config_path, config_created = _ensure_default_config()
+            if target.is_symlink() and Path(os.readlink(target)) == source:
+                lines.append(f"Launcher up to date: {target} -> {source}")
+            else:
+                if target.is_symlink() or target.exists():
+                    target.unlink()
+                target.symlink_to(source)
+                lines.append(f"Linked launcher: {target} -> {source}")
+            if not _on_process_path(directory):
+                lines.append(
+                    f'Note: {directory} is not on PATH; add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile.'
+                )
+        config_path, config_created = _ensure_default_config()
+    except ClientError:
+        raise
+    except OSError as exc:
+        raise ClientError("INSTALL_FAILED", f"Install failed: {exc}") from exc
     if config_created:
         lines.append(f"Created default config (sudo disabled): {config_path}")
     return {
@@ -160,19 +176,24 @@ def uninstall() -> dict[str, Any]:
         request("daemon.stop", start=False)
         lines.append("Stopped the ghosthand daemon.")
     target = bin_dir() / _LAUNCHER
-    removed = target.is_symlink() or target.exists()
-    if removed:
-        try:
-            target.unlink()
-        except OSError as exc:
-            raise ClientError(
-                "UNINSTALL_FAILED",
-                f"Cannot remove {target} ({exc.strerror}); if it is running, rerun "
-                f"`{Path(sys.executable).with_name(_LAUNCHER)} uninstall`",
-            ) from exc
-        lines.append(f"Removed launcher: {target}")
-    else:
-        lines.append(f"Launcher not installed: {target}")
+    try:
+        removed = target.is_symlink() or target.exists()
+        if removed:
+            try:
+                target.unlink()
+            except OSError as exc:
+                raise ClientError(
+                    "INSTALL_FAILED",
+                    f"Cannot remove {target} ({exc.strerror}); if it is running, rerun "
+                    f"`{Path(sys.executable).with_name(_LAUNCHER)} uninstall`",
+                ) from exc
+            lines.append(f"Removed launcher: {target}")
+        else:
+            lines.append(f"Launcher not installed: {target}")
+    except ClientError:
+        raise
+    except OSError as exc:
+        raise ClientError("INSTALL_FAILED", f"Uninstall failed: {exc}") from exc
     lines.append(
         "PATH, config.toml, and installed Skills were left unchanged (see `ghosthand skill uninstall`)."
     )

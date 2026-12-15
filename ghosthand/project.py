@@ -110,16 +110,26 @@ class SSHProject:
                 details["target"] = target
             return details
 
+        def transport_label() -> str:
+            cfg = self.__dict__.get("settings")
+            return "WSL" if cfg is not None and cfg.is_wsl else "SSH"
+
         try:
             details["target"] = self._effective_target(self.settings)
             yield details
         except GhosthandError as exc:
             exc.details = {**current_details(), **exc.details}
             raise
-        except MISSING_PATH + NOT_A_DIRECTORY as exc:
+        except MISSING_PATH as exc:
             raise GhosthandError(
                 "PATH_NOT_FOUND",
                 "File or directory does not exist",
+                **current_details(),
+            ) from exc
+        except NOT_A_DIRECTORY as exc:
+            raise GhosthandError(
+                "NOT_A_DIRECTORY",
+                "Path is not a directory",
                 **current_details(),
             ) from exc
         except asyncssh.HostKeyNotVerifiable as exc:
@@ -146,12 +156,14 @@ class SSHProject:
             ) from exc
         except asyncio.TimeoutError as exc:
             raise GhosthandError(
-                "TIMEOUT", "SSH operation timed out", **current_details()
+                "TIMEOUT",
+                f"{transport_label()} operation timed out",
+                **current_details(),
             ) from exc
         except RECONNECT_ERRORS + (asyncssh.ChannelOpenError,) as exc:
             raise GhosthandError(
                 "CONNECTION_FAILED",
-                "SSH connection or channel failed",
+                f"{transport_label()} connection or channel failed",
                 **current_details(),
             ) from exc
         except FS_ERRORS as exc:
@@ -358,8 +370,7 @@ class SSHProject:
         async with self._request("cwd", cwd) as details:
             return self._with_target(
                 await remote_jobs.perform(
-                    self._session(),
-                    self.settings,
+                    self,
                     details,
                     "start",
                     uuid4().hex,
@@ -369,20 +380,23 @@ class SSHProject:
             )
 
     async def ssh_job_status(
-        self, job_id: str, offset: int = 0, length: int = OUTPUT_PAGE_CHARS
+        self,
+        job_id: str,
+        offset: int = 0,
+        length: int = OUTPUT_PAGE_CHARS,
+        tail_lines: int | None = None,
     ) -> dict[str, Any]:
-        """Read job state and merged redacted log by character offset. Poll using next_offset."""
+        """Read job state and merged redacted log by character offset or trailing lines. Poll using next_offset."""
         async with self._request("job_id", job_id) as details:
             return self._with_target(
                 await remote_jobs.perform(
-                    self._session(),
-                    self.settings,
+                    self,
                     details,
                     "status",
                     job_id,
-                    log_prefixes=self._job_logs,
                     offset=offset,
                     length=length,
+                    tail_lines=tail_lines,
                 )
             )
 
@@ -390,9 +404,7 @@ class SSHProject:
         """Request verified group termination. Check status after uncertain delivery."""
         async with self._request("job_id", job_id) as details:
             return self._with_target(
-                await remote_jobs.perform(
-                    self._session(), self.settings, details, "kill", job_id
-                )
+                await remote_jobs.perform(self, details, "kill", job_id)
             )
 
     async def ssh_job_list(
@@ -473,7 +485,7 @@ class SSHProject:
             )
 
     async def ssh_read_file(
-        self, rel_path: str, start_line: int = 1, end_line: int = 200
+        self, rel_path: str, start_line: int = 1, end_line: int | None = None
     ) -> dict[str, Any]:
         """Read a 1-based inclusive range with capped content and full-file SHA-256 and line count."""
         async with self._request("path", rel_path) as details:

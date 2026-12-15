@@ -94,10 +94,9 @@ class _PosixMountedFileClient:
     async def mkdir(self, path: str) -> None:
         await self._client.mkdir(self._to_local(path))
 
-    async def scandir(self, path: bytes):
+    def scandir(self, path: bytes, max_entries: int | None = None):
         local = self._to_local(path.decode("utf-8")).encode("utf-8")
-        async for entry in self._client.scandir(local):
-            yield entry
+        return self._client.scandir(local, max_entries=max_entries)
 
     def open(self, path: str, mode: str = "rb", *, attrs=None, encoding=None):
         return self._client.open(
@@ -716,3 +715,117 @@ async def test_wsl_create_process_early_exit_before_sentinel_classifies_error(
         await conn.create_process("echo hi")
     assert err.value.error_code == "CONFIG_INVALID"
     fake_proc.wait.assert_awaited()
+
+
+async def test_wsl_fs_realpath_parity_bounded_scandir_and_not_a_dir(
+    tmp_path, monkeypatch
+):
+    proc, client = await _spawn_local_wsl_fs()
+    try:
+        await client.hello(str(tmp_path))
+        # realpath raises FileNotFoundError for missing paths (matching OpenSSH SFTP).
+        with pytest.raises(FileNotFoundError):
+            await client.realpath(str(tmp_path / "does_not_exist"))
+
+        # Bounded scandir caps returned entries to max_entries + 1.
+        for i in range(6):
+            (tmp_path / f"f{i}.txt").write_text("x", encoding="utf-8")
+        scan = client.scandir(str(tmp_path).encode("utf-8"), max_entries=3)
+        items = [entry async for entry in scan]
+        assert len(items) == 4
+        assert scan.skipped_entries == 0
+
+        # ls on a regular file through SSHProject surfaces NOT_A_DIRECTORY (not PATH_NOT_FOUND).
+        mounted = _PosixMountedFileClient(client, tmp_path)
+        conn = SimpleNamespace(
+            is_closed=mounted.is_closed,
+            close=mounted.exit,
+            wait_closed=mounted.wait_closed,
+            resolved_distro="Ubuntu-22.04",
+            resolved_user="alice",
+            resolved_uid=1000,
+            clean_path="/usr/bin:/bin",
+            drvfs_mounts=("/mnt/c",),
+        )
+        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(
+            "ghosthand.project.open_wsl_session",
+            AsyncMock(return_value=(conn, mounted, PurePosixPath("/root"))),
+        )
+        project = SSHProject(
+            Settings("", "", PurePosixPath("/root"), "", wsl_distro="Ubuntu-22.04")
+        )
+        with pytest.raises(GhosthandError) as not_dir_err:
+            await project.ssh_ls("f0.txt")
+        assert not_dir_err.value.error_code == "NOT_A_DIRECTORY"
+
+        with pytest.raises(GhosthandError) as missing_err:
+            await project.ssh_read_file("missing.txt")
+        assert missing_err.value.error_code == "PATH_NOT_FOUND"
+    finally:
+        await client.wait_closed()
+        assert proc.returncode is not None
+
+
+async def test_wsl_create_process_oversized_pre_sentinel_line_and_error_prefix(
+    monkeypatch,
+):
+    stderr = SimpleNamespace(readline=AsyncMock(side_effect=ValueError("Separator not found")))
+    fake_proc = SimpleNamespace(
+        stdin=SimpleNamespace(
+            write=Mock(),
+            can_write_eof=Mock(return_value=True),
+            is_closing=Mock(return_value=False),
+            write_eof=Mock(),
+            close=Mock(),
+        ),
+        stdout=asyncio.StreamReader(),
+        stderr=stderr,
+        returncode=None,
+        wait=AsyncMock(return_value=1),
+        kill=Mock(),
+    )
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", AsyncMock(return_value=fake_proc)
+    )
+    fake_client = cast(
+        WSLFileClient, SimpleNamespace(is_closed=Mock(return_value=False))
+    )
+    conn = WSLConnection(
+        "wsl.exe",
+        "Ubuntu-22.04",
+        None,
+        fake_client,
+        resolved_distro="Ubuntu-22.04",
+        resolved_user="dev",
+        resolved_uid=1000,
+        clean_path="/usr/bin:/bin",
+        drvfs_mounts=("/mnt/c",),
+    )
+    with pytest.raises(GhosthandError) as err:
+        await conn.create_process("echo hi")
+    assert err.value.error_code == "CONNECTION_FAILED"
+    fake_proc.kill.assert_called_once()
+
+    # Verify WSL error prefix in SSHProject._request for TimeoutError and ConnectionResetError.
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(
+        "ghosthand.project.open_wsl_session",
+        AsyncMock(side_effect=asyncio.TimeoutError()),
+    )
+    wsl_project = SSHProject(
+        Settings("", "", PurePosixPath("/root"), "", wsl_distro="Ubuntu-22.04")
+    )
+    with pytest.raises(GhosthandError) as timeout_err:
+        await wsl_project.ssh_ls()
+    assert timeout_err.value.error_code == "TIMEOUT"
+    assert str(timeout_err.value).startswith("WSL ")
+
+    monkeypatch.setattr(
+        "ghosthand.project.open_wsl_session",
+        AsyncMock(side_effect=ConnectionResetError("lost")),
+    )
+    with pytest.raises(GhosthandError) as conn_err:
+        await wsl_project.ssh_ls()
+    assert conn_err.value.error_code == "CONNECTION_FAILED"
+    assert str(conn_err.value).startswith("WSL ")

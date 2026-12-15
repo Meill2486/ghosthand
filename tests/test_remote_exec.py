@@ -10,7 +10,7 @@ from typing import cast
 import anyio
 import asyncssh
 import pytest
-from asyncssh.constants import FILEXFER_TYPE_REGULAR
+from asyncssh.constants import FILEXFER_TYPE_DIRECTORY, FILEXFER_TYPE_REGULAR
 from mcp.types import CallToolResult
 
 from ghosthand.mcp_server import create_server
@@ -34,8 +34,12 @@ async def test_exec_captures_independent_streams_and_quotes_cwd(
     assert not result["stderr_truncated"]
     assert not result["timed_out"]
     assert result["stdout_truncated"]
+    assert result["stdout_total_chars"] == OUTPUT_LIMIT + 10
+    assert result["stdout_cached_chars"] == OUTPUT_LIMIT + 10
+    assert "stderr_total_chars" not in result
     assert len(result["stdout"]) == OUTPUT_LIMIT
     before, marker, after = result["stdout"].split("\n")
+    assert result["stdout_omitted_offset"] == len(before)
     assert before.startswith("start:") and after.endswith(":end")
     assert f"{OUTPUT_LIMIT + 10 - len(before + after)} characters omitted" in marker
     assert result["cwd"] == f"{remote_root}/{cwd}"
@@ -303,6 +307,31 @@ async def test_search_shell_backends(remote, linux_shell, tmp_path, backend):
         "path"
     ] == "visible"
 
+    # Explicit hidden sub_path searches inside dotfiles/dotdirs even when include_hidden=False.
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    (tmp_path / ".github" / "workflows" / "ci.yml").write_text(
+        "run: workflow_needle\n", encoding="utf-8"
+    )
+    sftp.stat.return_value.type = FILEXFER_TYPE_DIRECTORY
+    gh = await project.ssh_search("workflow_needle", ".github/workflows")
+    assert gh["matches"] == [
+        {"path": ".github/workflows/ci.yml", "line": 1, "text": "run: workflow_needle"}
+    ]
+
+    # Long minified line does not starve subsequent matches in the 20KB OutputBuffer.
+    (tmp_path / "min").mkdir()
+    (tmp_path / "min" / "01_bundle.min.js").write_text(
+        "var a='" + ("x" * 25_000) + "long_needle" + ("y" * 25_000) + "';\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "min" / "02_app.js").write_text(
+        "const x = 'long_needle';\n", encoding="utf-8"
+    )
+    long_res = await project.ssh_search("long_needle", "min")
+    paths = {m["path"] for m in long_res["matches"]}
+    assert paths == {"min/01_bundle.min.js", "min/02_app.js"}
+    assert all(len(m["text"]) <= 520 for m in long_res["matches"])
+
 
 async def test_search_builds_literal_commands_and_limits_structured_matches(
     remote, process, mock_files, remote_root
@@ -338,3 +367,26 @@ async def test_search_no_match_is_distinct_from_failure(remote, process):
     result = await project.ssh_search("needle")
     assert result["exit_code"] == 2
     assert result["stderr"] == "error"
+
+
+async def test_search_parses_partial_eof_when_truncated_and_caps_match_text(
+    remote, process
+):
+    project, _, connection, _ = remote
+    long_line = "a.js\x001:" + ("x" * 700) + "\n"
+    partial_tail = "b.js\x0042:" + ("z" * OUTPUT_LIMIT)
+    connection.create_process.side_effect = None
+    connection.create_process.return_value = process(long_line + partial_tail)
+    result = await project.ssh_search("x")
+    assert result["output_truncated"] is True
+    assert result["truncated"] is True
+    assert len(result["matches"]) == 2
+    assert result["matches"][0] == {
+        "path": "a.js",
+        "line": 1,
+        "text": ("x" * 500) + " ...[truncated]",
+    }
+    assert result["matches"][1]["path"] == "b.js"
+    assert result["matches"][1]["line"] == 42
+    assert result["matches"][1]["text"].endswith(" ...[truncated]")
+    assert len(result["matches"][1]["text"]) == 500 + len(" ...[truncated]")

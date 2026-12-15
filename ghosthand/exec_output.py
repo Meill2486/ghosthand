@@ -39,9 +39,7 @@ class OutputBuffer:
         self.head += chunk[:remaining]
         self.tail = (self.tail + chunk)[-self.limit :]
 
-    def display(self) -> str:
-        if self.total <= self.limit:
-            return self.head
+    def _split(self) -> tuple[int, int, str, int]:
         omitted = self.total - self.limit
         # Iterate to a fixed point because formatting the omitted digit count changes marker length.
         while True:
@@ -52,6 +50,18 @@ class OutputBuffer:
             omitted = self.total - kept
         head_size = kept * 2 // 5
         tail_size = kept - head_size
+        return head_size, omitted, marker, tail_size
+
+    def omitted_range(self) -> tuple[int, int] | None:
+        if self.total <= self.limit:
+            return None
+        head_size, omitted, _, _ = self._split()
+        return head_size, head_size + omitted
+
+    def display(self) -> str:
+        if self.total <= self.limit:
+            return self.head
+        head_size, _, marker, tail_size = self._split()
         return self.head[:head_size] + marker + self.tail[-tail_size:]
 
 

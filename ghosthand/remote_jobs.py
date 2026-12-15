@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import re
 import shlex
-from contextlib import AbstractAsyncContextManager
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -15,20 +15,30 @@ from .errors import GhosthandError
 from .exec_output import OUTPUT_PAGE_CHARS, RedactedOutputBuffer
 from .linux_job import LOG_LIMIT
 from .remote_files import relative_path, resolve_path
-from .settings import Settings
 
 if TYPE_CHECKING:
     from .project import SSHProject
 
 
+_JOB_BOOTSTRAP_CMD = "python3 -I -c " + shlex.quote(
+    "import sys; s=sys.stdin.read(int(sys.stdin.readline())); "
+    "exec(compile(s,'linux_job.py','exec'),{'__name__':'__main__'})"
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _linux_job_source() -> str:
+    return Path(__file__).with_name("linux_job.py").read_text(encoding="utf-8")
+
+
 async def _run_helper(
     connection: RemoteConnection, request: dict[str, Any]
 ) -> dict[str, Any]:
-    # Run linux_job.py isolated (-I) with JSON on stdin so command strings never touch shell quoting.
-    source = Path(__file__).with_name("linux_job.py").read_text(encoding="utf-8")
+    # Pipe length-prefixed linux_job.py followed by JSON on stdin so argv stays tiny and shell-safe.
+    source = _linux_job_source()
     reply = await connection.run(
-        "python3 -I -c " + shlex.quote(source),
-        input=json.dumps(request),
+        _JOB_BOOTSTRAP_CMD,
+        input=f"{len(source)}\n{source}{json.dumps(request)}",
         encoding="utf-8",
         timeout=15,
     )
@@ -48,29 +58,49 @@ async def _run_helper(
 
 
 async def perform(
-    session: AbstractAsyncContextManager[
-        tuple[RemoteConnection, RemoteFileSystem, PurePosixPath]
-    ],
-    settings: Settings,
+    project: SSHProject,
     details: dict[str, Any],
     action: str,
     job_id: str,
     *,
-    log_prefixes: dict[str, bytes] | None = None,
     command: str = "",
     cwd: str = ".",
     offset: int = 0,
     length: int = OUTPUT_PAGE_CHARS,
+    tail_lines: int | None = None,
 ) -> dict[str, Any]:
-    if not re.fullmatch("[0-9a-f]{32}", job_id) or offset < 0 or length < 1:
-        raise GhosthandError("INVALID_ARGUMENT", "Invalid job ID or log range")
+    if not re.fullmatch("[0-9a-f]{32}", job_id):
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "Invalid job_id (expected 32 lowercase hex characters)",
+        )
+    if (
+        isinstance(offset, bool)
+        or isinstance(length, bool)
+        or offset < 0
+        or length < 1
+    ):
+        raise GhosthandError("INVALID_ARGUMENT", "Invalid log range")
+    if tail_lines is not None:
+        if isinstance(tail_lines, bool) or tail_lines < 0:
+            raise GhosthandError("INVALID_ARGUMENT", "Invalid log range")
+        if offset != 0:
+            raise GhosthandError(
+                "INVALID_ARGUMENT", "tail_lines cannot be combined with offset"
+            )
     if action == "start" and (not command.strip() or "\0" in command):
         raise GhosthandError("INVALID_ARGUMENT", "Provide a nonempty shell command")
     path = relative_path(cwd)
+    settings = project.settings
     if action == "start":
         settings.check_command(command)
     details["job_id"] = job_id
-    async with session as (connection, sftp, root):
+
+    async def _op(
+        connection: RemoteConnection,
+        sftp: RemoteFileSystem,
+        root: PurePosixPath,
+    ) -> dict[str, Any]:
         request = {"action": action, "job_id": job_id, "root": str(root)}
         if action == "start":
             directory = await resolve_path(sftp, root, path)
@@ -82,7 +112,7 @@ async def perform(
         if result.get("error"):
             raise GhosthandError("JOB_NOT_FOUND", "Job ID is unknown or expired")
         if action == "status":
-            assert log_prefixes is not None
+            log_prefixes = project._job_logs
             log_path = str(result.pop("log_path"))
             # Read up to LOG_LIMIT+1 bytes so the extra byte signals raw log overflow.
             size = min(result.pop("log_size"), LOG_LIMIT + 1)
@@ -105,19 +135,45 @@ async def perform(
             output = RedactedOutputBuffer(LOG_LIMIT * 4)
             output.append(text, final=True)
             content = output.display()
-            if offset > len(content):
-                raise GhosthandError("INVALID_ARGUMENT", "Offset exceeds available log")
-            page = content[
-                offset : offset + min(length, OUTPUT_PAGE_CHARS, settings.output_limit)
-            ]
-            result.update(
-                content=page,
-                offset=offset,
-                next_offset=offset + len(page),
-                available_chars=len(content),
-                log_truncated=truncated,
-            )
+            if tail_lines is not None:
+                if tail_lines == 0:
+                    tail = ""
+                    tail_truncated = False
+                else:
+                    lines = content.splitlines(keepends=True)
+                    raw_tail = "".join(lines[-tail_lines:])
+                    cap = min(settings.output_limit, OUTPUT_PAGE_CHARS * 2)
+                    tail_truncated = len(raw_tail) > cap
+                    tail = raw_tail[-cap:] if tail_truncated else raw_tail
+                result.update(
+                    content=tail,
+                    offset=len(content) - len(tail),
+                    next_offset=len(content),
+                    available_chars=len(content),
+                    log_truncated=truncated or tail_truncated,
+                )
+            else:
+                if offset > len(content):
+                    raise GhosthandError(
+                        "INVALID_ARGUMENT", "Offset exceeds available log"
+                    )
+                page = content[
+                    offset : offset
+                    + min(length, OUTPUT_PAGE_CHARS, settings.output_limit)
+                ]
+                result.update(
+                    content=page,
+                    offset=offset,
+                    next_offset=offset + len(page),
+                    available_chars=len(content),
+                    log_truncated=truncated,
+                )
         return {**details, **result}
+
+    if action == "status":
+        return await project._run_idempotent(_op)
+    async with project._session() as (connection, sftp, root):
+        return await _op(connection, sftp, root)
 
 
 async def list_jobs(

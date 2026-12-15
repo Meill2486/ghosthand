@@ -86,7 +86,7 @@ def binary_reader():
 
 
 @pytest.fixture
-def mock_files(binary_reader):
+def mock_files(binary_reader, remote_root):
     def build(sftp, original=b""):
         events = Mock()
         writer = SimpleNamespace(write=AsyncMock(side_effect=len))
@@ -101,6 +101,11 @@ def mock_files(binary_reader):
             events.close(path)
 
         sftp.open.side_effect = open_file
+        sftp.stat.side_effect = lambda path: (
+            asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+            if path == remote_root
+            else asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=len(original))
+        )
         sftp.chmod.side_effect = events.chmod
         sftp.posix_rename.side_effect = events.posix_rename
         sftp.rename.side_effect = events.rename

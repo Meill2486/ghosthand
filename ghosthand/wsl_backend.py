@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+import functools
 import json
 import logging
 import os
@@ -38,6 +39,11 @@ _BOOTSTRAP = (
     'exec(compile(sys.stdin.buffer.read(n), "wsl_fs.py", "exec"), {"__name__": "__main__"})'
     "'"
 )
+
+
+@functools.lru_cache(maxsize=1)
+def _wsl_fs_source() -> bytes:
+    return Path(__file__).with_name("wsl_fs.py").read_bytes()
 
 
 def find_wsl_exe() -> str:
@@ -320,6 +326,51 @@ class _WSLRemoteFile:
         return int(meta["written"])
 
 
+class _WSLScandir:
+    """Async iterator over bounded or full WSL scandir results exposing agent-side skipped count."""
+
+    def __init__(
+        self, client: WSLFileClient, path: bytes, max_entries: int | None = None
+    ):
+        self._client = client
+        self._path = path
+        self._max_entries = max_entries
+        self._items: list[WSLDirEntry] | None = None
+        self._index = 0
+        self.skipped_entries = 0
+
+    def __aiter__(self) -> _WSLScandir:
+        return self
+
+    async def __anext__(self) -> WSLDirEntry:
+        if self._items is None:
+            req: dict[str, Any] = {"op": "scandir"}
+            if self._max_entries is not None:
+                req["max_entries"] = self._max_entries
+            reply, _ = await self._client._rpc(req, self._path)
+            self.skipped_entries = int(reply.get("skipped_entries", 0))
+            self._items = [
+                WSLDirEntry(
+                    filename=base64.b64decode(item["name_b64"]),
+                    attrs=WSLFileAttrs(
+                        type=int(item["type"]),
+                        size=item.get("size"),
+                        permissions=item.get("permissions"),
+                    ),
+                )
+                for item in reply["entries"]
+            ]
+        if self._index >= len(self._items):
+            raise StopAsyncIteration
+        item = self._items[self._index]
+        self._index += 1
+        return item
+
+    async def aclose(self) -> None:
+        self._items = []
+        self._index = 0
+
+
 class WSLFileClient:
     """Async RPC client talking to the persistent wsl_fs.py agent over stdio pipes."""
 
@@ -441,17 +492,10 @@ class WSLFileClient:
     async def mkdir(self, path: str) -> None:
         await self._rpc({"op": "mkdir", "path": path})
 
-    async def scandir(self, path: bytes) -> AsyncIterator[WSLDirEntry]:
-        reply, _ = await self._rpc({"op": "scandir"}, path)
-        for item in reply["entries"]:
-            yield WSLDirEntry(
-                filename=base64.b64decode(item["name_b64"]),
-                attrs=WSLFileAttrs(
-                    type=int(item["type"]),
-                    size=item.get("size"),
-                    permissions=item.get("permissions"),
-                ),
-            )
+    def scandir(
+        self, path: bytes, max_entries: int | None = None
+    ) -> _WSLScandir:
+        return _WSLScandir(self, path, max_entries=max_entries)
 
     def open(
         self,
@@ -591,7 +635,13 @@ class WSLConnection:
         pre_stderr = bytearray()
         try:
             while True:
-                line = await proc.stderr.readline()
+                try:
+                    line = await proc.stderr.readline()
+                except ValueError as exc:
+                    raise GhosthandError(
+                        "CONNECTION_FAILED",
+                        "WSL process emitted an oversized pre-startup diagnostic line",
+                    ) from exc
                 if not line:
                     rest_out = await proc.stdout.read()
                     await proc.wait()
@@ -673,7 +723,7 @@ async def open_wsl_session(
 ) -> tuple[WSLConnection, WSLFileClient, PurePosixPath]:
     assert settings.wsl_distro is not None
     wsl_exe = find_wsl_exe()
-    source = Path(__file__).with_name("wsl_fs.py").read_bytes()
+    source = _wsl_fs_source()
     args = _wsl_args(
         wsl_exe,
         settings.wsl_distro,

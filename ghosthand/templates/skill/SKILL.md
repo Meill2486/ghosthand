@@ -14,7 +14,7 @@ description: 通过 ghosthand CLI 操作位于远端 SSH 主机或本机 WSL 中
 ```shell
 ghosthand ls [path]
 ghosthand search "literal text" [sub_path]
-ghosthand read src/app.py -n --start-line 1 --end-line 200
+ghosthand read src/app.py -n --start-line 1
 ghosthand patch src/app.py --sha256 <sha256> --old "old text" --new "new text"
 ghosthand patch src/app.py --sha256 <sha256> --old "DEBUG = True" --delete
 ghosthand write docs/new.md --create-only --from-file ./new.md
@@ -26,7 +26,8 @@ ghosthand job status <job_id> --tail-lines 50
 ghosthand job prune --keep 20
 ```
 - 修改前先 `read` 取得首行输出的 `sha256`（加 `-n` 显示 1-based 行号），再 `patch` / `write --sha256`；返回 `SHA256_CONFLICT` 时重新读取后再改。
-- `read` 仅读取 UTF-8 文本，遇到 NUL 字节报 `BINARY_FILE`，非 UTF-8 文本报 `NON_UTF8_FILE`；删除单段文本可用 `patch --old ... --delete`。
+- `read --start-line N` 默认读取 200 行窗口（`--end-line` 可选），仅读取 32 MiB 以内的 UTF-8 文本（超出报 `FILE_TOO_LARGE`，含 NUL 报 `BINARY_FILE`，非 UTF-8 报 `NON_UTF8_FILE`）；CRLF/混合行尾文件会在首行标注 `eol=crlf` 或 `eol=mixed`。
+- `search` 当 `sub_path` 指向隐藏目录/文件（如 `.github/`）时自动包含隐藏项，并对超长行截断；`--old` / `--new` / `--content` 可直接接收以 `-` 开头的值，删除单段文本可用 `patch --old ... --delete`。
 - `exec` / `job start` / `sudo` 的选项必须写在命令之前，命令前可加 `--`；`exec` 退出码透传远端命令。
 - 需传递含空格、分号或引号的单条命令参数时用 `exec --argv -- ...`（逐词 POSIX 转义）；需管道、重定向或多行 shell 脚本时用 `--stdin`。
 - 输出被截断并给出 `output_id` 时，用 `ghosthand output <output_id> [--stream stderr] --offset <next_offset>` 分页读取。
@@ -49,6 +50,6 @@ ghosthand exec --argv -- python3 -c "import sys; print(sys.argv[1:])" "a b" "c;d
 
 ## 安全边界
 - 禁止读取、回显、记录或提交 `.ghosthand.env`、`.env`、私钥与口令。
-- `ghosthand sudo -- /abs/path args...` 仅在用户级 `config.toml` 已允许且确需 root 时使用；每次都会弹出 Windows 审批窗口，由用户本人核对并输入密码，绝不在命令、参数或对话中传递密码。
+- `ghosthand sudo -- /abs/path args...` 仅在用户级 `config.toml` 已允许且确需 root 时使用（未启用时 `SUDO_DISABLED` 会给出确切 `config.toml` 路径）；每次都会弹出 Windows 审批窗口，由用户本人核对并输入密码，绝不在命令、参数或对话中传递密码。
 - 出现 `process_state=unknown`、超时或连接中断时，先用只读命令核查远端实际状态再决定是否重试；`job start`、写入与提权操作不要自动重试。
-- 完整参数见 `ghosthand <command> --help`；修改 `.ghosthand.env` 后 Daemon 会自动重建会话，也可执行 `ghosthand daemon reload`。
+- 完整参数见 `ghosthand <command> --help`；修改 `.ghosthand.env` 或 `~/.ssh/config` 后 Daemon 会自动重建会话，也可执行 `ghosthand daemon reload`，用 `ghosthand daemon status` 查看会话状态与 `config.toml` 报错。

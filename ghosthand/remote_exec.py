@@ -23,6 +23,11 @@ if TYPE_CHECKING:
 
 
 _SEARCH_BACKEND_UNAVAILABLE = 69  # EX_UNAVAILABLE
+_MAX_MATCH_TEXT = 500
+_TRUNCATED_SUFFIX = " ...[truncated]"
+_GIT_GREP_AWK_CAP = shlex.quote(
+    r'{ if (length($0) > 650) printf "%s ...[truncated]\n", substr($0, 1, 650); else print }'
+)
 # Exit codes: 0 = group gone, 1 = still live after SIGTERM+SIGKILL, 2 = ps/probe failed.
 _CANCEL_GROUP = """
 group=$1
@@ -176,6 +181,13 @@ async def run_command(
     }
     if streams is not None and (stdout.total > limit or stderr.total > limit):
         result["output_id"] = project.outputs.store(streams)
+        for name, stream_buf in streams.items():
+            if stream_buf.total > limit:
+                result[f"{name}_total_chars"] = stream_buf.total
+                result[f"{name}_cached_chars"] = stream_buf.capture.tell()
+                omitted = stream_buf.omitted_range()
+                if omitted is not None:
+                    result[f"{name}_omitted_offset"] = omitted[0]
     return result
 
 
@@ -243,9 +255,15 @@ async def search(
                 "sub_path must be a regular file or directory",
             )
         rel = resolved.relative_to(root)
-        hidden = " --hidden" if include_hidden else ""
+        effective_hidden = include_hidden or any(
+            part.startswith(".") and part not in (".", "..") for part in rel.parts
+        )
+        hidden = " --hidden" if effective_hidden else ""
         rg_opts = f"--no-require-git{hidden}"
-        rg = "rg --no-config --color=never --null -n -H -F"
+        rg = (
+            "rg --no-config --color=never --null -n -H -F "
+            "--max-columns 500 --max-columns-preview"
+        )
         if rel == PurePosixPath("."):
             rg_command = f"{rg} {rg_opts} -- {needle} ."
         else:
@@ -264,14 +282,19 @@ async def search(
             )
         exclusions = (
             ""
-            if include_hidden
+            if effective_hidden
             else " ':(glob,exclude)**/.*' ':(glob,exclude)**/.*/**'"
         )
         # :(literal) prevents git pathspec metacharacters in sub_path from acting as globs.
         literal_target = shlex.quote(":(literal)" + str(rel))
-        git = (
+        git_grep = (
             "git grep --no-index --exclude-standard --no-color --no-column "
             f"--null -n -F -I -e {needle} -- {literal_target}{exclusions}"
+        )
+        # Cap minified lines via awk while preserving git grep's POSIX exit status (0/1/2) without bash pipefail.
+        git = (
+            f'exec 3>&1; rc=$( ({{ {git_grep}; echo $? >&4; }} | '
+            f'awk {_GIT_GREP_AWK_CAP} >&3) 4>&1 ); exit "$rc"'
         )
         # Prefer Linux rg/git on WSL rather than Windows binaries on DrvFs PATH.
         clean_path = getattr(connection, "clean_path", None)
@@ -299,20 +322,39 @@ async def search(
     while output and len(matches) <= max_results:
         filename, separator, record = output.partition("\0")
         row, newline, output = record.partition("\n")
-        if not separator or not newline:
+        if not separator:
             break
-        line, _, text = row.replace("\0", ":", 1).partition(":")
+        partial_eof = not newline
+        if partial_eof and not truncated:
+            break
+        line, sep, text = row.replace("\0", ":", 1).partition(":")
         # Skip malformed or non-UTF-8 (replacement-char) filenames from remote output.
-        if line.isdecimal() and "\\" not in filename and "\ufffd" not in filename:
+        if (
+            sep
+            and line.isdecimal()
+            and "\\" not in filename
+            and "\ufffd" not in filename
+        ):
+            text = text.removesuffix("\r")
+            already_truncated = text.endswith(_TRUNCATED_SUFFIX)
+            if already_truncated:
+                text = text[: -len(_TRUNCATED_SUFFIX)]
+            if len(text) > _MAX_MATCH_TEXT:
+                text = text[:_MAX_MATCH_TEXT] + _TRUNCATED_SUFFIX
+            elif already_truncated or partial_eof:
+                text += _TRUNCATED_SUFFIX
             matches.append(
                 {
                     "path": str(PurePosixPath(filename)),
                     "line": int(line),
-                    "text": text.removesuffix("\r"),
+                    "text": text,
                 }
             )
+        if partial_eof:
+            break
     if not matches and not truncated and result["exit_code"] == 0:
         result["exit_code"] = 1
     result["matches"] = matches[:max_results]
+    result["output_truncated"] = truncated
     result["truncated"] = truncated or len(matches) > max_results
     return with_exec_details(result, details)

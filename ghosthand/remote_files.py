@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import difflib
+import inspect
 import io
 import re
 from collections.abc import AsyncGenerator
@@ -41,7 +42,16 @@ _DIRECTORY_ENTRY_TYPES = {
     FILEXFER_TYPE_REGULAR: "file",
     FILEXFER_TYPE_SYMLINK: "symlink",
 }
-_SFTP_READ_SIZE = 64 * 1024
+MAX_FILE_BYTES = 32 * 1024 * 1024
+_SFTP_READ_SIZE = 256 * 1024
+_LS_SCAN_MIN = 2000
+
+
+def _accepts_max_entries(fn: Any) -> bool:
+    try:
+        return "max_entries" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def relative_path(value: str) -> PurePosixPath:
@@ -86,8 +96,19 @@ async def _read_file_range(
     truncated = False
     complete_lines = 0
     partial_line = False
+    bytes_read = 0
+    has_crlf = False
+    has_lf = False
+    has_cr = False
+    shown_end_line: int | None = None
     while True:
         chunk = await file.read(_SFTP_READ_SIZE)
+        bytes_read += len(chunk)
+        if bytes_read > MAX_FILE_BYTES:
+            raise GhosthandError(
+                "FILE_TOO_LARGE",
+                f"File size ({bytes_read} bytes) exceeds the 32 MiB read limit; use exec with head/tail/sed",
+            )
         if b"\x00" in chunk:
             raise GhosthandError(
                 "BINARY_FILE", "File appears to be binary (contains NUL byte)"
@@ -98,19 +119,44 @@ async def _read_file_range(
         except UnicodeDecodeError:
             raise GhosthandError("NON_UTF8_FILE", "File is not valid UTF-8") from None
         for fragment in io.StringIO(text, newline=""):
-            if start_line <= complete_lines + 1 <= end_line and not truncated:
+            current_line = complete_lines + 1
+            if start_line <= current_line <= end_line and not truncated:
                 remaining = limit - content.tell()
-                content.write(fragment[:remaining])
+                piece = fragment[:remaining]
+                if piece:
+                    content.write(piece)
+                    shown_end_line = current_line
                 truncated = len(fragment) > remaining
-            partial_line = not fragment.endswith(("\r", "\n"))
+            if fragment.endswith("\r\n"):
+                has_crlf = True
+                partial_line = False
+            elif fragment.endswith("\n"):
+                has_lf = True
+                partial_line = False
+            elif fragment.endswith("\r"):
+                has_cr = True
+                partial_line = False
+            else:
+                partial_line = True
             if not partial_line:
                 complete_lines += 1
         if not chunk:
             break
+    if has_crlf and not has_lf and not has_cr:
+        eol = "crlf"
+    elif has_lf and not has_crlf and not has_cr:
+        eol = "lf"
+    elif not (has_crlf or has_lf or has_cr):
+        eol = "none"
+    else:
+        eol = "mixed"
     return {
         "content": content.getvalue(),
         "content_truncated": truncated,
+        "start_line": start_line,
+        "end_line": shown_end_line,
         "total_lines": complete_lines + int(partial_line),
+        "eol": eol,
         "sha256": digest.hexdigest(),
     }
 
@@ -173,42 +219,70 @@ async def list_directory(
         resolved = await resolve_path(sftp, root, path)
         details["path"] = str(resolved)
         parent = resolved.relative_to(root)
-        entries = []
+        scan_cap = max(max_entries, _LS_SCAN_MIN)
+        entries: list[dict[str, Any]] = []
         skipped_entries = 0
-        truncated = False
+        scan_truncated = False
+        target_bytes = str(resolved).encode("utf-8")
         # AsyncSSH declares an iterator but implements scandir as an async generator.
-        scan = cast(
-            AsyncGenerator[DirEntry, None],
-            sftp.scandir(str(resolved).encode("utf-8")),
-        )
+        if _accepts_max_entries(sftp.scandir):
+            scan = cast(
+                AsyncGenerator[DirEntry, None],
+                cast(Any, sftp.scandir)(target_bytes, max_entries=scan_cap),
+            )
+        else:
+            scan = cast(
+                AsyncGenerator[DirEntry, None],
+                sftp.scandir(target_bytes),
+            )
         # Decode each filename separately so one invalid name doesn't abort the listing.
-        async with aclosing(scan) as listing:
-            async for entry in listing:
-                raw_name = cast(
-                    bytes, entry.filename
-                )  # A bytes path yields bytes names.
-                if raw_name in (b".", b".."):
-                    continue
-                if not raw_name or any(c in raw_name for c in b"/\\\0"):
-                    skipped_entries += 1
-                    continue
-                try:
-                    name = raw_name.decode("utf-8")
-                except UnicodeDecodeError:
-                    skipped_entries += 1
-                    continue
-                if len(entries) == max_entries:
-                    truncated = True
-                    break
-                entries.append(
-                    {
-                        "path": str(parent / name),
-                        "type": _DIRECTORY_ENTRY_TYPES.get(entry.attrs.type, "other"),
-                        "size": entry.attrs.size,
-                    }
-                )
+        try:
+            async with aclosing(scan) as listing:
+                async for entry in listing:
+                    raw_name = cast(
+                        bytes, entry.filename
+                    )  # A bytes path yields bytes names.
+                    if raw_name in (b".", b".."):
+                        continue
+                    if not raw_name or any(c in raw_name for c in b"/\\\0"):
+                        skipped_entries += 1
+                        continue
+                    try:
+                        name = raw_name.decode("utf-8")
+                    except UnicodeDecodeError:
+                        skipped_entries += 1
+                        continue
+                    if len(entries) == scan_cap:
+                        scan_truncated = True
+                        break
+                    entries.append(
+                        {
+                            "path": str(parent / name),
+                            "type": _DIRECTORY_ENTRY_TYPES.get(
+                                entry.attrs.type, "other"
+                            ),
+                            "size": entry.attrs.size,
+                        }
+                    )
+                skipped_entries += getattr(listing, "skipped_entries", 0)
+        except asyncssh.SFTPFailure:
+            # SFTP v3 servers often return generic FX_FAILURE when opendir targets a regular file.
+            with suppress(*FS_ERRORS):
+                if (await sftp.stat(str(resolved))).type != FILEXFER_TYPE_DIRECTORY:
+                    raise GhosthandError(
+                        "NOT_A_DIRECTORY", "Path is not a directory"
+                    ) from None
+            raise
+        entries.sort(
+            key=lambda e: (
+                0 if e["type"] == "directory" else 1,
+                e["path"].casefold(),
+                e["path"],
+            )
+        )
+        truncated = scan_truncated or len(entries) > max_entries
         return {
-            "entries": entries,
+            "entries": entries[:max_entries],
             "truncated": truncated,
             "skipped_entries": skipped_entries,
         }
@@ -221,10 +295,11 @@ async def read_file(
     details: dict[str, Any],
     rel_path: str,
     start_line: int,
-    end_line: int,
+    end_line: int | None = None,
 ) -> dict[str, Any]:
     path = relative_path(rel_path)
-    if start_line < 1 or end_line < start_line:
+    resolved_end_line = start_line + 199 if end_line is None else end_line
+    if start_line < 1 or resolved_end_line < start_line:
         raise GhosthandError("INVALID_ARGUMENT", "Expected 1 <= start_line <= end_line")
 
     async def _op(
@@ -235,11 +310,21 @@ async def read_file(
         details["path"] = str(root / path)
         resolved = str(await resolve_path(sftp, root, path))
         details["path"] = resolved
-        if not await sftp.isfile(resolved):
-            raise GhosthandError("PATH_NOT_FOUND", "rel_path must be a regular file")
+        attrs = await sftp.stat(resolved)
+        if attrs.type == FILEXFER_TYPE_DIRECTORY:
+            raise GhosthandError(
+                "IS_A_DIRECTORY", "Path is a directory, not a regular file (use ls)"
+            )
+        if attrs.type != FILEXFER_TYPE_REGULAR:
+            raise GhosthandError("PATH_NOT_FOUND", "Path must be a regular file")
+        if attrs.size is not None and attrs.size > MAX_FILE_BYTES:
+            raise GhosthandError(
+                "FILE_TOO_LARGE",
+                f"File size ({attrs.size} bytes) exceeds the 32 MiB read limit; use exec with head/tail/sed",
+            )
         async with sftp.open(resolved, "rb") as file:
             return await _read_file_range(
-                file, start_line, end_line, project.settings.output_limit
+                file, start_line, resolved_end_line, project.settings.output_limit
             )
 
     return {**await project._run_idempotent(_op), **details}
@@ -263,7 +348,7 @@ def _apply_patch(
         before = original.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise GhosthandError(
-            "INVALID_ARGUMENT", "Destination must contain valid UTF-8"
+            "NON_UTF8_FILE", "Destination is not valid UTF-8"
         ) from None
 
     after = before
@@ -272,6 +357,14 @@ def _apply_patch(
         start = after.find(old)
         # Reject missing or ambiguous matches so sequential edits cannot patch the wrong occurrence.
         if start < 0:
+            if after.replace("\r\n", "\n").find(old.replace("\r\n", "\n")) >= 0:
+                raise GhosthandError(
+                    "PATCH_MATCH_FAILED",
+                    f"Edit {index} matched 0 times (expected 1; line-ending mismatch between file and old_text)",
+                    edit_index=index,
+                    match_count=0,
+                    eol_mismatch=True,
+                )
             raise GhosthandError(
                 "PATCH_MATCH_FAILED",
                 f"Edit {index} matched 0 times (expected 1)",
@@ -376,11 +469,25 @@ async def update_file(
         if expected_sha256 is not None:
             current_sha256 = None
             if existing is not None:
+                if (
+                    isinstance(content, list)
+                    and existing.size is not None
+                    and existing.size > MAX_FILE_BYTES
+                ):
+                    raise GhosthandError(
+                        "FILE_TOO_LARGE",
+                        f"File size ({existing.size} bytes) exceeds the 32 MiB patch limit",
+                    )
                 digest = sha256()
                 async with sftp.open(destination, "rb") as file:
                     while chunk := await file.read(_SFTP_READ_SIZE):
                         digest.update(chunk)
                         if isinstance(content, list):
+                            if len(original) + len(chunk) > MAX_FILE_BYTES:
+                                raise GhosthandError(
+                                    "FILE_TOO_LARGE",
+                                    f"File size ({len(original) + len(chunk)} bytes) exceeds the 32 MiB patch limit",
+                                )
                             original.extend(chunk)
                 current_sha256 = digest.hexdigest()
             if current_sha256 != expected_sha256.lower():

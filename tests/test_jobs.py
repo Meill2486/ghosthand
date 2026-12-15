@@ -51,6 +51,12 @@ async def test_paged_running_job(project_env):
             return super().read(file_obj, offset, size)
 
     async def status(process):
+        length = int(await process.stdin.readline())
+        remaining = length
+        while remaining > 0:
+            chunk = await process.stdin.read(remaining)
+            assert chunk
+            remaining -= len(chunk)
         request = json.loads(await process.stdin.read())
         assert request["action"] == "status"
         process.stdout.write(
@@ -134,6 +140,12 @@ async def test_paged_running_job(project_env):
     [
         ("ssh_job_status", {"job_id": "../etc"}, "INVALID_ARGUMENT"),
         ("ssh_job_status", {"job_id": "b" * 32, "offset": -1}, "INVALID_ARGUMENT"),
+        ("ssh_job_status", {"job_id": "b" * 32, "tail_lines": -1}, "INVALID_ARGUMENT"),
+        (
+            "ssh_job_status",
+            {"job_id": "b" * 32, "offset": 1, "tail_lines": 5},
+            "INVALID_ARGUMENT",
+        ),
         ("ssh_job_kill", {"job_id": "b" * 31}, "INVALID_ARGUMENT"),
         ("ssh_job_start", {"command": "true", "cwd": ".."}, "PATH_OUTSIDE_ROOT"),
         ("ssh_job_list", {"max_results": 0}, "INVALID_ARGUMENT"),
@@ -247,3 +259,73 @@ async def test_job_prune_evicts_log_cache_and_never_retries(remote):
     assert isinstance(reply, CallToolResult) and reply.structuredContent
     assert reply.structuredContent["error_code"] == "CONNECTION_FAILED"
     connection.run.assert_awaited_once()
+
+
+async def test_job_status_tail_lines_validation_and_reconnect(remote, mock_files):
+    from dataclasses import replace
+
+    from ghosthand.errors import GhosthandError
+
+    project, connect, connection, sftp = remote
+    job_id = "f" * 32
+
+    with pytest.raises(GhosthandError, match="32 lowercase hex"):
+        await project.ssh_job_status("bad-id")
+    with pytest.raises(GhosthandError, match="Invalid log range"):
+        await project.ssh_job_status(job_id, offset=-1)
+    with pytest.raises(GhosthandError, match="tail_lines cannot be combined"):
+        await project.ssh_job_status(job_id, offset=5, tail_lines=2)
+    connect.assert_not_awaited()
+
+    log_data = b"line 1\nline 2\nline 3\nline 4\n"
+
+    async def read_offset(size=-1, offset=None):
+        start = 0 if offset is None else offset
+        return log_data[start:] if size < 0 else log_data[start : start + size]
+
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    @asynccontextmanager
+    async def open_log(_path, _mode, **_kwargs):
+        yield SimpleNamespace(read=read_offset)
+
+    sftp.open.side_effect = open_log
+    ok_reply = SimpleNamespace(
+        exit_status=0,
+        stdout=json.dumps(
+            {
+                "state": "exited",
+                "exit_code": 0,
+                "duration_ms": 5,
+                "log_path": f"/logs/{job_id}/log",
+                "log_size": len(log_data),
+            }
+        ),
+    )
+    # First attempt drops transport; ssh_job_status reconnects once transparently.
+    connection.run = AsyncMock(side_effect=[ConnectionResetError("drop"), ok_reply])
+    tailed = await project.ssh_job_status(job_id, tail_lines=2)
+    assert connect.await_count == 2
+    assert connection.run.await_count == 2
+    assert tailed["content"] == "line 3\nline 4\n"
+    assert tailed["offset"] == len("line 1\nline 2\n")
+    assert tailed["next_offset"] == len(log_data)
+    assert tailed["available_chars"] == len(log_data)
+    assert tailed["log_truncated"] is False
+
+    # tail_lines=0 returns empty content with accurate available_chars and next_offset.
+    connection.run = AsyncMock(return_value=ok_reply)
+    zero = await project.ssh_job_status(job_id, tail_lines=0)
+    assert zero["content"] == ""
+    assert zero["offset"] == len(log_data)
+    assert zero["next_offset"] == len(log_data)
+    assert zero["available_chars"] == len(log_data)
+
+    # Cap oversized tail to min(output_limit, OUTPUT_PAGE_CHARS * 2) from the end.
+    project.settings = replace(project.settings, output_limit=10)
+    capped = await project.ssh_job_status(job_id, tail_lines=4)
+    assert capped["content"] == log_data.decode()[-10:]
+    assert capped["offset"] == len(log_data) - 10
+    assert capped["next_offset"] == len(log_data)
+    assert capped["log_truncated"] is True

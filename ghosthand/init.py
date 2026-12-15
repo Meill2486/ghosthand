@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
 from collections.abc import Sequence
@@ -350,6 +351,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> int:
     """CLI entry point for `ghosthand init`, python -m ghosthand.init, and ghosthand-init."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
     parser = _build_parser(prog)
     try:
         args = parser.parse_args(argv)

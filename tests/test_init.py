@@ -460,3 +460,22 @@ def test_init_cli_has_clean_stderr_and_no_heavy_imports():
     assert proc.stderr == ""
     report = json.loads(proc.stdout.strip().splitlines()[-1])
     assert report == {"code": 0, "heavy": []}
+
+
+def test_init_main_reconfigures_legacy_console_encoding(project_env, monkeypatch):
+    import io
+    import sys
+
+    out_buf = io.BytesIO()
+    err_buf = io.BytesIO()
+    out_stream = io.TextIOWrapper(out_buf, encoding="cp1252", errors="strict")
+    err_stream = io.TextIOWrapper(err_buf, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    target = project_env / "项目"
+    assert main(["wsl", str(target)]) == 0
+    out_stream.flush()
+    assert out_stream.errors == "backslashreplace"
+    assert err_stream.errors == "backslashreplace"
+    assert "Initialized ghosthand (wsl)" in out_buf.getvalue().decode("cp1252")

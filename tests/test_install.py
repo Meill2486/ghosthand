@@ -229,3 +229,50 @@ def test_install_refuses_symlinked_config_directory(fake_home, monkeypatch, broa
     assert exc_info.value.error_code == "INSTALL_FAILED"
     assert not ipc.user_config_path().exists()
 
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows symlinked launcher check")
+def test_windows_install_refuses_symlinked_launcher(fake_home, monkeypatch, broadcasts):
+    home, _ = fake_home
+    monkeypatch.setitem(sys.modules, "winreg", FakeWinreg(""))
+    target = home / ".local" / "bin" / LAUNCHER
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"old")
+    original = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == target or original(self))
+    with pytest.raises(ClientError) as exc_info:
+        installer.install()
+    assert exc_info.value.error_code == "INSTALL_FAILED"
+    assert "symlink" in str(exc_info.value)
+
+
+def test_install_and_uninstall_wrap_unexpected_oserror(fake_home, monkeypatch):
+    home, _ = fake_home
+    bin_dir = home / ".local" / "bin"
+    original_mkdir = Path.mkdir
+
+    def fail_mkdir(self, *args, **kwargs):
+        if self == bin_dir:
+            raise PermissionError("access denied")
+        return original_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+    with pytest.raises(ClientError) as exc_info:
+        installer.install()
+    assert exc_info.value.error_code == "INSTALL_FAILED"
+
+    monkeypatch.setattr(Path, "mkdir", original_mkdir)
+    target = bin_dir / LAUNCHER
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"launcher")
+    original_unlink = Path.unlink
+
+    def fail_unlink(self, *args, **kwargs):
+        if self == target:
+            raise PermissionError("busy")
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with pytest.raises(ClientError) as exc_info:
+        installer.uninstall()
+    assert exc_info.value.error_code == "INSTALL_FAILED"
+

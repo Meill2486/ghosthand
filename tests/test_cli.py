@@ -55,7 +55,7 @@ def serve():
 threading.Thread(target=serve, daemon=True).start()
 from ghosthand.cli import main
 code = main(["ls", "-C", str(state)])
-heavy = sorted(m for m in ("asyncssh", "pydantic", "mcp", "dotenv", "anyio", "ghosthand.daemon", "ghosthand.project", "ghosthand.settings", "ghosthand.errors") if m in sys.modules)
+heavy = sorted(m for m in ("asyncssh", "pydantic", "mcp", "dotenv", "anyio", "ghosthand.daemon", "ghosthand.project", "ghosthand.settings", "ghosthand.errors", "ghosthand.install", "ghosthand.skill") if m in sys.modules)
 print(json.dumps({"code": code, "heavy": heavy, "request": seen[0]}))
 """
     state = tmp_path / "state"
@@ -132,8 +132,8 @@ def test_text_formatting_for_browse_commands(monkeypatch, capsys):
 
     assert cli.main(["read", "a.py", "--end-line", "50"]) == 0
     out = capsys.readouterr().out.splitlines()
-    assert out[0] == f"# path=/srv/app/a.py lines=1-2 total_lines=2 sha256={SHA}"
-    assert out[1:3] == ["one", "two"] and "truncated" in out[3]
+    assert out[0] == f"# path=/srv/app/a.py lines=1-2 (truncated) total_lines=2 sha256={SHA}"
+    assert out[1:3] == ["one", "two"] and "continue with --start-line 2" in out[3]
 
 
 def test_read_line_numbers_and_empty_range_header(monkeypatch, capsys):
@@ -184,7 +184,19 @@ def test_search_no_matches_and_backend_failure(monkeypatch, capsys):
     assert fake.calls[0]["params"]["include_hidden"] is True
     fake.results["search"] = {"matches": [], "truncated": False, "exit_code": 2, "stderr": "rg: bad"}
     assert cli.main(["search", "zzz"]) == 1
-    assert "rg: bad" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "rg: bad" in captured.err
+
+    # Output-limit truncation does not print "(no matches)" and guides narrowing sub_path/pattern.
+    fake.results["search"] = {
+        "matches": [],
+        "truncated": True,
+        "output_truncated": True,
+        "exit_code": 0,
+    }
+    assert cli.main(["search", "zzz"]) == 0
+    assert capsys.readouterr().out == "[truncated at output limit; narrow sub_path or pattern]\n"
 
 
 def test_write_sources_and_powershell_stdin(monkeypatch, capsys, tmp_path):
@@ -263,11 +275,14 @@ def test_patch_sources(monkeypatch, capsys, tmp_path):
 
 def test_errors_text_and_json(monkeypatch, capsys):
     failure = ClientError("SHA256_CONFLICT", "SHA-256 conflict", {"current_sha256": SHA})
-    FakeRequest(monkeypatch, {"read": failure})
+    fake = FakeRequest(monkeypatch, {"read": failure})
     assert cli.main(["read", "a.py"]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "ERROR [SHA256_CONFLICT]: SHA-256 conflict\n"
+    assert captured.err == (
+        "ERROR [SHA256_CONFLICT]: SHA-256 conflict\n"
+        f"[current_sha256={SHA}]\n"
+    )
     assert cli.main(["read", "a.py", "--json"]) == 1
     payload = json.loads(capsys.readouterr().err)
     assert payload == {
@@ -275,6 +290,34 @@ def test_errors_text_and_json(monkeypatch, capsys):
         "message": "SHA-256 conflict",
         "details": {"current_sha256": SHA},
     }
+
+    fake.results["read"] = ClientError(
+        "SHA256_CONFLICT",
+        "File disappeared",
+        {"current_sha256": None, "path": "/srv/app/a.py", "target": "dev@h:22"},
+    )
+    assert cli.main(["read", "a.py"]) == 1
+    err = capsys.readouterr().err
+    assert "[current_sha256=missing path=/srv/app/a.py]" in err
+    assert "target=" not in err
+
+    fake.results["sudo"] = ClientError(
+        "CONNECTION_FAILED",
+        "SSH connection lost",
+        {
+            "target": "dev@h:22",
+            "cwd": "/srv/app",
+            "process_state": "unknown",
+            "fields": ["argv"],
+            "stdout": "half done\n",
+            "stderr": "err line\n",
+        },
+    )
+    assert cli.main(["sudo", "--", "/usr/bin/id"]) == 1
+    err = capsys.readouterr().err
+    assert "fields=argv cwd=/srv/app target=dev@h:22 process_state=unknown" in err
+    assert "--- partial stdout ---\nhalf done\n" in err
+    assert "--- partial stderr ---\nerr line\n" in err
 
 
 def test_exec_command_sources_and_exit_codes(monkeypatch, capsys):
@@ -341,7 +384,20 @@ def test_sudo_output_and_jobs(monkeypatch, capsys):
     log = "".join(f"line {i}\n" for i in range(30))
 
     def job_status(params):
-        offset, length = params["offset"], min(params["length"], 100)
+        if "tail_lines" in params:
+            lines = log.splitlines(keepends=True)
+            tail = "".join(lines[-params["tail_lines"] :]) if params["tail_lines"] else ""
+            return {
+                "job_id": job_id,
+                "state": "running",
+                "exit_code": None,
+                "content": tail,
+                "offset": len(log) - len(tail),
+                "next_offset": len(log),
+                "available_chars": len(log),
+                "log_truncated": False,
+            }
+        offset, length = params["offset"], min(params.get("length", 100), 100)
         page = log[offset : offset + length]
         return {
             "job_id": job_id,
@@ -371,7 +427,20 @@ def test_sudo_output_and_jobs(monkeypatch, capsys):
 
     assert cli.main(["output", "f" * 32, "--stream", "stderr", "--offset", "10"]) == 0
     assert fake.calls[-1]["params"] == {"output_id": "f" * 32, "stream": "stderr", "offset": 10}
-    assert capsys.readouterr().out.startswith("page\n[stream=stderr offset=10 next_offset=None")
+    assert capsys.readouterr().out == (
+        "page\n[stream=stderr offset=10 next_offset=eof cached_chars=14 total_chars=14]\n"
+    )
+
+    fake.results["output"] = {
+        "stream": "stdout",
+        "offset": 0,
+        "content": "chunk",
+        "next_offset": 5,
+        "cached_chars": 200,
+        "total_chars": 500,
+    }
+    assert cli.main(["output", "f" * 32]) == 0
+    assert "next_offset=5 cached_chars=200 total_chars=500 capture_truncated=true" in capsys.readouterr().out
 
     assert cli.main(["job", "start", "--cwd", "src", "--", "make", "-j4"]) == 0
     assert fake.calls[-1]["params"] == {"command": "make -j4", "cwd": "src"}
@@ -381,15 +450,30 @@ def test_sudo_output_and_jobs(monkeypatch, capsys):
     assert fake.calls[-1]["params"] == {"command": "echo 'a b' 'c;d'", "cwd": "."}
     capsys.readouterr()
 
+    calls_before = len(fake.calls)
     assert cli.main(["job", "status", job_id, "--tail-lines", "3"]) == 0
+    # Single RPC for --tail-lines!
+    assert len(fake.calls) == calls_before + 1
+    assert fake.calls[-1]["params"] == {"job_id": job_id, "tail_lines": 3}
     out = capsys.readouterr().out.splitlines()
     assert out[:3] == ["line 27", "line 28", "line 29"]
-    assert out[3].startswith(f"[job_id={job_id} state=running")
+    assert out[3].startswith(f"[job_id={job_id} state=running exit_code=- ")
+
+    calls_before = len(fake.calls)
+    for bad in (
+        ["job", "status", job_id, "--tail-lines", "3", "--offset", "0"],
+        ["job", "status", job_id, "--tail-lines", "3", "--offset", "10"],
+        ["job", "status", job_id, "--tail-lines", "3", "--length", "100"],
+    ):
+        assert cli.main(bad) == 1
+        assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+    assert len(fake.calls) == calls_before
+
     assert cli.main(["job", "status", job_id, "--offset", "7", "--length", "6", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["content"] == "line 1"
 
     assert cli.main(["job", "kill", job_id]) == 0
-    assert capsys.readouterr().out == f"job_id={job_id} state=killed exit_code=None\n"
+    assert capsys.readouterr().out == f"job_id={job_id} state=killed exit_code=-\n"
 
 
 def test_job_list_and_prune_cli(monkeypatch, capsys):
@@ -492,6 +576,236 @@ def test_daemon_commands_without_running_daemon(monkeypatch, capsys):
     fake.results["daemon.reload"] = {"closed_sessions": 2, "idle_timeout_seconds": 1200}
     assert cli.main(["daemon", "reload"]) == 0
     assert capsys.readouterr().out == "daemon reloaded: closed 2 session(s)\n"
+
+
+def test_read_default_window_eol_and_resume_footer(monkeypatch, capsys):
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "read": {
+                "path": "/srv/app/win.py",
+                "content": "line1\r\nline2\r\n",
+                "end_line": 2,
+                "total_lines": 500,
+                "eol": "crlf",
+                "sha256": SHA,
+                "content_truncated": True,
+            }
+        },
+    )
+    assert cli.main(["read", "win.py", "--start-line", "1"]) == 0
+    assert fake.calls[-1]["params"] == {"rel_path": "win.py", "start_line": 1}
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        out[0]
+        == f"# path=/srv/app/win.py lines=1-2 (truncated) total_lines=500 sha256={SHA} eol=crlf"
+    )
+    assert (
+        out[-1]
+        == "[content truncated at output limit; continue with --start-line 3 or read a narrower range]"
+    )
+
+    fake.results["read"] = {
+        "path": "/srv/app/lf.py",
+        "content": "partial-line",
+        "end_line": 10,
+        "total_lines": 100,
+        "eol": "lf",
+        "sha256": SHA,
+        "content_truncated": True,
+    }
+    assert cli.main(["read", "lf.py", "--start-line", "10"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "eol=" not in out[0]
+    assert "continue with --start-line 10" in out[-1]
+
+
+def test_leading_dash_values_for_patch_and_write(monkeypatch, capsys):
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "patch": {
+                "path": "/srv/app/list.md",
+                "bytes_written": 10,
+                "sha256": SHA,
+                "atomic_method": "rename",
+                "diff": "",
+            },
+            "write": {
+                "path": "/srv/app/note.txt",
+                "bytes_written": 6,
+                "sha256": SHA,
+                "atomic_method": "rename",
+            },
+        },
+    )
+    assert (
+        cli.main(
+            [
+                "patch",
+                "list.md",
+                "--sha256",
+                SHA,
+                "--old",
+                "- item",
+                "--new",
+                "- item2",
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"]["edits"] == [
+        {"old_text": "- item", "new_text": "- item2"}
+    ]
+
+    assert cli.main(["write", "note.txt", "--content", "-hello"]) == 0
+    assert fake.calls[-1]["params"]["content"] == "-hello"
+
+    # Known option after --old is not swallowed as its value.
+    calls = len(fake.calls)
+    assert cli.main(["patch", "list.md", "--sha256", SHA, "--old", "--new"]) == 2
+    assert len(fake.calls) == calls
+    capsys.readouterr()
+
+
+def test_exec_omitted_offset_footer_and_stderr_hint(monkeypatch, capsys):
+    oid = "e" * 32
+    FakeRequest(
+        monkeypatch,
+        {
+            "exec": {
+                "stdout": "head...[truncated]...tail\n",
+                "stderr": "err...[truncated]...end\n",
+                "exit_code": 0,
+                "process_state": "exited",
+                "duration_ms": 42,
+                "timed_out": False,
+                "stdout_truncated": True,
+                "stderr_truncated": True,
+                "output_id": oid,
+                "stdout_omitted_offset": 4000,
+                "stdout_cached_chars": 50000,
+                "stdout_total_chars": 60000,
+                "stderr_omitted_offset": 2000,
+                "stderr_cached_chars": 15000,
+                "stderr_total_chars": 15000,
+            }
+        },
+    )
+    assert cli.main(["exec", "big"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        f"output_id={oid} (cached=50000/60000; read omitted: ghosthand output {oid} --offset 4000; "
+        f"stderr cached=15000/15000; read omitted: ghosthand output {oid} --stream stderr --offset 2000)"
+    ) in out
+
+
+def test_job_list_humanized_age_duration_and_size(monkeypatch, capsys):
+    now = 1_700_000_000.0
+    monkeypatch.setattr(cli.time, "time", lambda: now)
+    FakeRequest(
+        monkeypatch,
+        {
+            "job_list": {
+                "jobs": [
+                    {
+                        "job_id": "1" * 32,
+                        "state": "running",
+                        "exit_code": None,
+                        "duration_ms": 6800,
+                        "log_size": 0,
+                        "created_at": now - 12,
+                        "command": "make",
+                    },
+                    {
+                        "job_id": "2" * 32,
+                        "state": "exited",
+                        "exit_code": 0,
+                        "duration_ms": 135_000,
+                        "log_size": 27 * 1024,
+                        "created_at": now - 300,
+                        "command": "pytest",
+                    },
+                    {
+                        "job_id": "3" * 32,
+                        "state": "exited",
+                        "exit_code": 1,
+                        "duration_ms": 3_660_000,
+                        "log_size": 2 * 1024 * 1024,
+                        "created_at": now - 3 * 86400,
+                        "command": "train",
+                    },
+                ],
+                "truncated": False,
+                "total_jobs": 3,
+            }
+        },
+    )
+    assert cli.main(["job", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "6.8s" in lines[0] and "0B" in lines[0] and "12s ago" in lines[0]
+    assert "2m15s" in lines[1] and "27KB" in lines[1] and "5m ago" in lines[1]
+    assert "1h01m" in lines[2] and "2.0MB" in lines[2] and "3d ago" in lines[2]
+
+
+def test_daemon_status_cli_shows_idle_connection_and_config_error(monkeypatch, capsys):
+    FakeRequest(
+        monkeypatch,
+        {
+            "daemon.status": {
+                "pid": 42,
+                "port": 5555,
+                "uptime_seconds": 90,
+                "idle_seconds": 15,
+                "idle_timeout_seconds": 1200,
+                "config_path": "C:/cfg/config.toml",
+                "config_error": "Unknown key(s) in user config: bad",
+                "sessions": [
+                    {
+                        "project_dir": "D:/proj-a",
+                        "target": "dev@a:22",
+                        "sudo_enabled": True,
+                        "connected": True,
+                    },
+                    {
+                        "project_dir": "D:/proj-b",
+                        "target": "dev@b:22",
+                        "sudo_enabled": False,
+                        "connected": False,
+                    },
+                ],
+            }
+        },
+    )
+    assert cli.main(["daemon", "status"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "uptime=90s idle=15s idle_timeout=1200s" in lines[0]
+    assert lines[1] == "WARNING: config_error=Unknown key(s) in user config: bad"
+    assert "sudo=on" in lines[2] and lines[2].endswith("connected")
+    assert "sudo=off" in lines[3] and lines[3].endswith("idle")
+
+
+def test_non_project_subcommands_reject_project_dir_and_skill_subparsers(tmp_path, capsys):
+    # After subcommand: argparse rejects -C on non-project subcommands.
+    for argv in (
+        ["daemon", "status", "-C", str(tmp_path)],
+        ["install", "-C", str(tmp_path)],
+        ["uninstall", "-C", str(tmp_path)],
+        ["skill", "status", "-C", str(tmp_path)],
+        ["skill", "--project", "status"],
+    ):
+        assert cli.main(argv) == 2
+        capsys.readouterr()
+
+    # Before subcommand: main rejects -C cleanly with INVALID_ARGUMENT.
+    for argv in (
+        ["-C", str(tmp_path), "daemon", "status"],
+        ["-C", str(tmp_path), "install"],
+        ["-C", str(tmp_path), "uninstall"],
+        ["-C", str(tmp_path), "skill", "status"],
+    ):
+        assert cli.main(argv) == 1
+        assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
 
 
 def test_init_dispatch_passes_through(tmp_path, capsys):

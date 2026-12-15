@@ -217,8 +217,23 @@ def _rename_noreplace(src: str, dst: str, renameat2: Any, mounts: list[str]) -> 
     raise OSError(err, os.strerror(err))
 
 
-def _scandir_entries(raw_path: bytes) -> list[dict[str, Any]]:
+def _is_valid_entry_name(raw_name: bytes) -> bool:
+    if not raw_name or any(c in raw_name for c in b"/\\\0"):
+        return False
+    try:
+        raw_name.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _scandir_entries(
+    raw_path: bytes, max_entries: int | None = None
+) -> tuple[list[dict[str, Any]], int]:
     entries: list[dict[str, Any]] = []
+    skipped = 0
+    # Collect up to max_entries + 1 valid UTF-8 non-dot entries so the caller can detect truncation without exceeding frame limits.
+    limit = None if max_entries is None else max_entries + 1
     # Keep raw bytes on POSIX so non-UTF-8 filenames survive as base64 without UnicodeError.
     if os.name == "nt":
         target: str | bytes = raw_path.decode("utf-8")
@@ -226,19 +241,29 @@ def _scandir_entries(raw_path: bytes) -> list[dict[str, Any]]:
         target = raw_path
     with os.scandir(target) as it:
         for entry in it:
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
             raw_name = (
                 entry.name
                 if isinstance(entry.name, bytes)
                 else entry.name.encode("utf-8")
             )
+            if raw_name in (b".", b".."):
+                continue
+            if limit is not None:
+                if not _is_valid_entry_name(raw_name):
+                    skipped += 1
+                    continue
+                if len(entries) >= limit:
+                    break
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
             info = _stat_info(st)
             info["name_b64"] = base64.b64encode(raw_name).decode("ascii")
             entries.append(info)
-    return entries
+            if limit is not None and len(entries) >= limit:
+                break
+    return entries, skipped
 
 
 def main() -> None:
@@ -277,8 +302,11 @@ def main() -> None:
                         },
                     )
                 elif op == "realpath":
+                    path = req["path"]
+                    # Match OpenSSH SFTP realpath semantics: missing paths fail with ENOENT before canonicalization.
+                    os.lstat(path)
                     _write_frame(
-                        stdout, {"ok": True, "path": os.path.realpath(req["path"])}
+                        stdout, {"ok": True, "path": os.path.realpath(path)}
                     )
                 elif op == "isdir":
                     _write_frame(
@@ -300,8 +328,22 @@ def main() -> None:
                     os.mkdir(req["path"])
                     _write_frame(stdout, {"ok": True})
                 elif op == "scandir":
+                    raw_max = req.get("max_entries")
+                    max_entries: int | None = None
+                    if raw_max is not None:
+                        if isinstance(raw_max, bool):
+                            raise ValueError("max_entries must be an integer >= 0")
+                        max_entries = int(raw_max)
+                        if max_entries < 0:
+                            raise ValueError("max_entries must be >= 0")
+                    entries, skipped = _scandir_entries(payload, max_entries)
                     _write_frame(
-                        stdout, {"ok": True, "entries": _scandir_entries(payload)}
+                        stdout,
+                        {
+                            "ok": True,
+                            "entries": entries,
+                            "skipped_entries": skipped,
+                        },
                     )
                 elif op == "open":
                     mode = req["mode"]

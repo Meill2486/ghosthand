@@ -90,18 +90,18 @@ async def test_ls_returns_project_relative_entries_and_caps_results(
     result = await project.ssh_ls("sub", max_entries=2)
     assert result["path"] == f"{remote_root}/sub"
     assert result["entries"] == [
+        {"path": "sub/子目录", "type": "directory", "size": None},
         {"path": "sub/.hidden", "type": "file", "size": 5},
-        {"path": "sub/link", "type": "symlink", "size": 3},
     ]
     assert result["truncated"]
     assert result["skipped_entries"] == 3
     finished.assert_called_once()
     result = await project.ssh_ls("sub", max_entries=3)
-    assert result["entries"][-1] == {
-        "path": "sub/子目录",
-        "type": "directory",
-        "size": None,
-    }
+    assert result["entries"] == [
+        {"path": "sub/子目录", "type": "directory", "size": None},
+        {"path": "sub/.hidden", "type": "file", "size": 5},
+        {"path": "sub/link", "type": "symlink", "size": 3},
+    ]
     assert not result["truncated"]
     assert result["skipped_entries"] == 3
     sftp.scandir.assert_called_with(f"{remote_root}/sub".encode())
@@ -348,7 +348,7 @@ async def test_write_rejects_destination_symlink(remote):
         (b"start aaa", "aa", "PATCH_MATCH_FAILED", 2),
         (b"start", "secret_missing_needle", "PATCH_MATCH_FAILED", 0),
         (b"start\x00bin", "secret_bin_needle", "BINARY_FILE", None),
-        (b"start\xff", "secret_utf8_needle", "INVALID_ARGUMENT", None),
+        (b"start\xff", "secret_utf8_needle", "NON_UTF8_FILE", None),
         (None, "secret_sha_needle", "SHA256_CONFLICT", None),
     ],
 )
@@ -431,7 +431,7 @@ async def test_create_only_falls_back_to_rename_when_hardlink_unsupported(
 
 async def test_missing_path_and_missing_sha256_are_distinct(remote, remote_root):
     project, _, _, sftp = remote
-    sftp.isfile.return_value = False
+    sftp.stat.side_effect = asyncssh.SFTPNoSuchFile("missing")
     sftp.lstat.side_effect = asyncssh.SFTPNoSuchFile("missing")
     with pytest.raises(GhosthandError) as error:
         await project.ssh_read_file("missing.txt")
@@ -441,3 +441,147 @@ async def test_missing_path_and_missing_sha256_are_distinct(remote, remote_root)
         await project.ssh_write_file("missing.txt", "", sha256(b"").hexdigest())
     assert error.value.error_code == "SHA256_CONFLICT"
     assert error.value.details["current_sha256"] is None
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [asyncssh.SFTPNotADirectory("not a dir"), asyncssh.SFTPFailure("generic failure")],
+)
+async def test_ls_on_regular_file_reports_not_a_directory(remote, exc):
+    project, _, _, sftp = remote
+
+    async def failing_scandir(_path):
+        raise exc
+        yield  # pragma: no cover
+
+    sftp.scandir.side_effect = failing_scandir
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+    with pytest.raises(GhosthandError) as error:
+        await project.ssh_ls("file.txt")
+    assert error.value.error_code == "NOT_A_DIRECTORY"
+
+
+async def test_ls_deterministic_sort_and_scan_cap(remote, monkeypatch):
+    project, _, _, sftp = remote
+    monkeypatch.setattr("ghosthand.remote_files._LS_SCAN_MIN", 4)
+    seen = 0
+
+    async def huge_listing(_path):
+        nonlocal seen
+        for name, kind in (
+            (b"b.txt", FILEXFER_TYPE_REGULAR),
+            (b"A.txt", FILEXFER_TYPE_REGULAR),
+            (b"a.txt", FILEXFER_TYPE_REGULAR),
+            (b"zdir", FILEXFER_TYPE_DIRECTORY),
+            (b"000_beyond_cap", FILEXFER_TYPE_REGULAR),
+            (b"001_never_seen", FILEXFER_TYPE_REGULAR),
+        ):
+            seen += 1
+            yield asyncssh.SFTPName(name, attrs=asyncssh.SFTPAttrs(type=kind, size=1))
+
+    sftp.scandir.side_effect = huge_listing
+    result = await project.ssh_ls(".", max_entries=4)
+    assert [e["path"] for e in result["entries"]] == ["zdir", "A.txt", "a.txt", "b.txt"]
+    assert result["truncated"] is True
+    assert seen == 5  # Stopped right after hitting scan_cap + 1.
+
+
+async def test_read_default_end_line_eol_and_shown_end_line(remote, mock_files):
+    project, _, _, sftp = remote
+    body = "".join(f"line {i}\r\n" for i in range(1, 451)).encode()
+    mock_files(sftp, body)
+
+    # Default end_line follows start_line (+199) instead of failing when start_line > 200.
+    page = await project.ssh_read_file("big.txt", start_line=201)
+    assert page["start_line"] == 201
+    assert page["end_line"] == 400
+    assert page["total_lines"] == 450
+    assert page["eol"] == "crlf"
+    assert page["content"].startswith("line 201\r\n")
+    assert page["content"].endswith("line 400\r\n")
+
+    # Out-of-range start_line returns end_line=None.
+    empty_slice = await project.ssh_read_file("big.txt", start_line=500)
+    assert empty_slice["content"] == ""
+    assert empty_slice["start_line"] == 500
+    assert empty_slice["end_line"] is None
+
+    # EOL detection variants: lf, none, mixed.
+    for data, expected_eol in (
+        (b"a\nb\n", "lf"),
+        (b"single line", "none"),
+        (b"a\r\nb\n", "mixed"),
+    ):
+        mock_files(sftp, data)
+        res = await project.ssh_read_file("file.txt")
+        assert res["eol"] == expected_eol
+
+    # Truncated read reports the exact last line that contributed characters.
+    from dataclasses import replace
+
+    project.settings = replace(project.settings, output_limit=12)
+    mock_files(sftp, b"12345\n67890\nabcde\n")
+    trunc = await project.ssh_read_file("file.txt", 1, 10)
+    assert trunc["content"] == "12345\n67890\n"
+    assert trunc["content_truncated"] is True
+    assert trunc["end_line"] == 2
+
+
+async def test_read_directory_and_size_guards(remote, mock_files, monkeypatch):
+    project, _, _, sftp = remote
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+    with pytest.raises(GhosthandError) as dir_err:
+        await project.ssh_read_file("subdir")
+    assert dir_err.value.error_code == "IS_A_DIRECTORY"
+    assert "use ls" in str(dir_err.value)
+
+    monkeypatch.setattr("ghosthand.remote_files.MAX_FILE_BYTES", 10)
+    mock_files(sftp, b"0123456789a")
+    with pytest.raises(GhosthandError) as size_err:
+        await project.ssh_read_file("huge.txt")
+    assert size_err.value.error_code == "FILE_TOO_LARGE"
+    sftp.open.assert_not_called()
+
+    # Streaming fallback when stat omits size.
+    sftp.stat.side_effect = None
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=None)
+    with pytest.raises(GhosthandError) as stream_err:
+        await project.ssh_read_file("huge.txt")
+    assert stream_err.value.error_code == "FILE_TOO_LARGE"
+
+
+async def test_patch_size_guard_and_crlf_mismatch_hint(remote, mock_files, monkeypatch):
+    project, _, _, sftp = remote
+    original = b"alpha\r\nbeta\r\n"
+    _, writer = mock_files(sftp, original)
+    with pytest.raises(GhosthandError) as err:
+        await project.ssh_patch_file(
+            "file.txt",
+            [{"old_text": "alpha\nbeta\n", "new_text": "secret_new"}],
+            sha256(original).hexdigest(),
+        )
+    assert err.value.error_code == "PATCH_MATCH_FAILED"
+    assert err.value.details["eol_mismatch"] is True
+    assert "line-ending mismatch" in str(err.value)
+    assert "alpha" not in str(err.value.payload())
+    assert "secret_new" not in str(err.value.payload())
+    writer.write.assert_not_called()
+
+    monkeypatch.setattr("ghosthand.remote_files.MAX_FILE_BYTES", 8)
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=100)
+    with pytest.raises(GhosthandError) as stat_size_err:
+        await project.ssh_patch_file(
+            "file.txt",
+            [{"old_text": "alpha", "new_text": "x"}],
+            sha256(original).hexdigest(),
+        )
+    assert stat_size_err.value.error_code == "FILE_TOO_LARGE"
+
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=None)
+    with pytest.raises(GhosthandError) as read_size_err:
+        await project.ssh_patch_file(
+            "file.txt",
+            [{"old_text": "alpha", "new_text": "x"}],
+            sha256(original).hexdigest(),
+        )
+    assert read_size_err.value.error_code == "FILE_TOO_LARGE"

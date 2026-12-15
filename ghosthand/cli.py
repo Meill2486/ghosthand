@@ -1,7 +1,7 @@
 """Thin stdlib-only `ghosthand` CLI: forwards project commands to the local daemon and formats results.
 
-Only the standard library and stdlib-only ghosthand modules (ipc, install, skill) may be imported on
-the client hot path; heavy modules (daemon, init) are imported lazily by their own subcommands.
+Only the standard library and `ghosthand.ipc` are imported on the client hot path;
+other modules (`daemon`, `init`, `install`, `skill`) are imported lazily by their own subcommands.
 """
 
 from __future__ import annotations
@@ -11,16 +11,53 @@ import io
 import json
 import shlex
 import sys
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import install as installer
-from . import skill
 from .ipc import ClientError, request
 
-# Window scanned for `job status --tail-lines`; the daemon pages logs in <= 8000-char chunks.
-_TAIL_WINDOW = 16_000
+_TARGET_ERROR_CODES = frozenset(
+    {"CONNECTION_FAILED", "AUTH_FAILED", "HOST_KEY_FAILED", "TIMEOUT"}
+)
+_VALUE_OPTIONS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "write": (
+        frozenset({"--content"}),
+        frozenset(
+            {
+                "-h",
+                "--help",
+                "-C",
+                "--project-dir",
+                "--json",
+                "--stdin",
+                "--from-file",
+                "--content",
+                "--sha256",
+                "--create-only",
+            }
+        ),
+    ),
+    "patch": (
+        frozenset({"--old", "--new"}),
+        frozenset(
+            {
+                "-h",
+                "--help",
+                "-C",
+                "--project-dir",
+                "--json",
+                "--sha256",
+                "--stdin",
+                "--edits-file",
+                "--old",
+                "--new",
+                "--delete",
+            }
+        ),
+    ),
+}
 
 
 def _project_dir(args: argparse.Namespace) -> Path:
@@ -137,9 +174,32 @@ def _print_exec(result: dict[str, Any]) -> None:
         if result.get(f"{stream}_truncated"):
             notes.append(f"{stream}_truncated=true")
     if "output_id" in result:
-        notes.append(
-            f"output_id={result['output_id']} (read all: ghosthand output {result['output_id']} [--stream stderr])"
-        )
+        oid = result["output_id"]
+        hints: list[str] = []
+        for stream in ("stdout", "stderr"):
+            if not result.get(f"{stream}_truncated"):
+                continue
+            omitted = result.get(f"{stream}_omitted_offset")
+            cached = result.get(f"{stream}_cached_chars")
+            total = result.get(f"{stream}_total_chars")
+            stream_flag = " --stream stderr" if stream == "stderr" else ""
+            if omitted is not None:
+                parts: list[str] = []
+                if cached is not None and total is not None:
+                    prefix = "stderr " if stream == "stderr" else ""
+                    parts.append(f"{prefix}cached={cached}/{total}")
+                parts.append(
+                    f"read omitted: ghosthand output {oid}{stream_flag} --offset {omitted}"
+                )
+                hints.append("; ".join(parts))
+            else:
+                hints.append(f"read all: ghosthand output {oid}{stream_flag}")
+        if hints:
+            notes.append(f"output_id={oid} ({'; '.join(hints)})")
+        else:
+            notes.append(
+                f"output_id={oid} (read all: ghosthand output {oid} [--stream stderr])"
+            )
     if notes or result.get("exit_code") != 0:
         if stdout and not stdout.endswith("\n"):
             sys.stdout.write("\n")
@@ -180,10 +240,22 @@ def _cmd_search(args: argparse.Namespace) -> int:
     else:
         for match in result["matches"]:
             print(f"{match['path']}:{match['line']}:{match['text']}")
-        if not result["matches"]:
+        if (
+            not result["matches"]
+            and not result.get("truncated")
+            and result.get("exit_code") in (0, 1)
+        ):
             print("(no matches)")
         if result.get("truncated"):
-            print(f"[truncated at {args.max_results} matches; raise --max-results]")
+            if (
+                result.get("output_truncated")
+                and len(result["matches"]) < args.max_results
+            ):
+                print("[truncated at output limit; narrow sub_path or pattern]")
+            else:
+                print(
+                    f"[truncated at {args.max_results} matches; raise --max-results]"
+                )
     # rg/grep convention: 0 = matches, 1 = none; anything else is a search failure.
     if result.get("exit_code") not in (0, 1):
         _write_text(result.get("stderr") or "", stream=sys.stderr)
@@ -203,15 +275,30 @@ def _cmd_read(args: argparse.Namespace) -> int:
         _print_json(result)
         return 0
     if args.start_line > result["total_lines"]:
+        shown_end: int | None = None
         lines_label = "empty"
     else:
-        last = min(args.end_line, result["total_lines"])
-        lines_label = f"{args.start_line}-{last}"
+        if "end_line" in result:
+            shown_end = result["end_line"]
+        else:
+            default_end = (
+                args.start_line + 199 if args.end_line is None else args.end_line
+            )
+            shown_end = min(default_end, result["total_lines"])
+        if shown_end is None:
+            lines_label = "empty"
+        elif result.get("content_truncated"):
+            lines_label = f"{args.start_line}-{shown_end} (truncated)"
+        else:
+            lines_label = f"{args.start_line}-{shown_end}"
+    eol = result.get("eol")
+    eol_suffix = f" eol={eol}" if eol in ("crlf", "mixed") else ""
     print(
         f"# path={result['path']} lines={lines_label} "
-        f"total_lines={result['total_lines']} sha256={result['sha256']}"
+        f"total_lines={result['total_lines']} sha256={result['sha256']}{eol_suffix}"
     )
-    content = result["content"]
+    raw_content = result["content"]
+    content = raw_content
     if args.line_numbers and content:
         lines = list(io.StringIO(content, newline=""))
         width = len(str(args.start_line + len(lines) - 1))
@@ -221,7 +308,15 @@ def _cmd_read(args: argparse.Namespace) -> int:
         )
     _write_text(content)
     if result.get("content_truncated"):
-        print("[content truncated at output limit; read a narrower line range]")
+        if shown_end is not None:
+            resume = (
+                shown_end + 1 if raw_content.endswith(("\n", "\r")) else shown_end
+            )
+            print(
+                f"[content truncated at output limit; continue with --start-line {resume} or read a narrower range]"
+            )
+        else:
+            print("[content truncated at output limit; read a narrower line range]")
     return 0
 
 
@@ -335,9 +430,15 @@ def _cmd_output(args: argparse.Namespace) -> int:
         _print_json(result)
         return 0
     _write_text(result["content"])
+    next_offset = "eof" if result["next_offset"] is None else result["next_offset"]
+    capture_truncated = (
+        " capture_truncated=true"
+        if result["cached_chars"] < result["total_chars"]
+        else ""
+    )
     print(
-        f"[stream={result['stream']} offset={result['offset']} next_offset={result['next_offset']} "
-        f"cached_chars={result['cached_chars']} total_chars={result['total_chars']}]"
+        f"[stream={result['stream']} offset={result['offset']} next_offset={next_offset} "
+        f"cached_chars={result['cached_chars']} total_chars={result['total_chars']}{capture_truncated}]"
     )
     return 0
 
@@ -352,38 +453,34 @@ def _cmd_job_start(args: argparse.Namespace) -> int:
     return 0
 
 
-def _job_tail(args: argparse.Namespace) -> dict[str, Any]:
-    result = _call(args, "job_status", job_id=args.job_id, offset=0, length=1)
-    available = result["available_chars"]
-    offset = max(0, available - _TAIL_WINDOW)
-    chunks: list[str] = []
-    while offset < available:
-        result = _call(args, "job_status", job_id=args.job_id, offset=offset, length=_TAIL_WINDOW)
-        if not result["content"]:
-            break
-        chunks.append(result["content"])
-        offset = result["next_offset"]
-    lines = "".join(chunks).splitlines(keepends=True)
-    result["content"] = "".join(lines[-args.tail_lines :]) if args.tail_lines else ""
-    return result
-
-
 def _cmd_job_status(args: argparse.Namespace) -> int:
     if args.tail_lines is not None:
+        if args.offset is not None or args.length is not None:
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                "--tail-lines cannot be combined with --offset or --length",
+            )
         if args.tail_lines < 0:
             raise ClientError("INVALID_ARGUMENT", "--tail-lines must be >= 0")
-        result = _job_tail(args)
+        result = _call(
+            args, "job_status", job_id=args.job_id, tail_lines=args.tail_lines
+        )
     else:
         result = _call(
-            args, "job_status", job_id=args.job_id, offset=args.offset, length=args.length
+            args,
+            "job_status",
+            job_id=args.job_id,
+            offset=0 if args.offset is None else args.offset,
+            length=args.length,
         )
     if _wants_json(args):
         _print_json(result)
         return 0
     _write_text(result.get("content") or "")
+    exit_code = "-" if result.get("exit_code") is None else result["exit_code"]
     truncated = " log_truncated=true" if result.get("log_truncated") else ""
     print(
-        f"[job_id={result['job_id']} state={result.get('state')} exit_code={result.get('exit_code')} "
+        f"[job_id={result['job_id']} state={result.get('state')} exit_code={exit_code} "
         f"next_offset={result.get('next_offset')} available_chars={result.get('available_chars')}{truncated}]"
     )
     return 0
@@ -394,10 +491,51 @@ def _cmd_job_kill(args: argparse.Namespace) -> int:
     if _wants_json(args):
         _print_json(result)
     else:
+        exit_code = "-" if result.get("exit_code") is None else result["exit_code"]
         print(
-            f"job_id={result['job_id']} state={result.get('state')} exit_code={result.get('exit_code')}"
+            f"job_id={result['job_id']} state={result.get('state')} exit_code={exit_code}"
         )
     return 0
+
+
+def _format_age(created_at: object, now: float) -> str:
+    if not isinstance(created_at, (int, float)) or isinstance(created_at, bool):
+        return "-"
+    seconds = max(0, int(now - created_at))
+    if seconds < 60:
+        return f"{seconds}s ago"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86400}d ago"
+
+
+def _format_duration(duration_ms: object) -> str:
+    if not isinstance(duration_ms, (int, float)) or isinstance(duration_ms, bool):
+        return "-"
+    ms = max(0, int(duration_ms))
+    if ms < 1000:
+        return f"{ms}ms"
+    seconds = ms / 1000
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    total_seconds = int(seconds)
+    minutes, rem_s = divmod(total_seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m{rem_s:02d}s"
+    hours, rem_m = divmod(minutes, 60)
+    return f"{hours}h{rem_m:02d}m"
+
+
+def _format_bytes(size: object) -> str:
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        return "-"
+    if size < 1024:
+        return f"{size}B"
+    if size < 1024 * 1024:
+        return f"{round(size / 1024)}KB"
+    return f"{size / (1024 * 1024):.1f}MB"
 
 
 def _cmd_job_list(args: argparse.Namespace) -> int:
@@ -411,10 +549,12 @@ def _cmd_job_list(args: argparse.Namespace) -> int:
     if not jobs:
         print("(no jobs)")
         return 0
+    now = time.time()
     for item in jobs:
         exit_text = "-" if item.get("exit_code") is None else str(item["exit_code"])
-        duration = item.get("duration_ms")
-        duration_text = "-" if duration is None else f"{duration}ms"
+        duration_text = _format_duration(item.get("duration_ms"))
+        size_text = _format_bytes(item.get("log_size"))
+        age_text = _format_age(item.get("created_at"), now)
         cmd = item.get("command")
         if isinstance(cmd, str):
             preview = " ".join(cmd.split())
@@ -424,7 +564,7 @@ def _cmd_job_list(args: argparse.Namespace) -> int:
             preview = "-"
         print(
             f"{item['job_id']}  {item['state']:<7}  exit={exit_text:<4}  "
-            f"{duration_text:>8}  {preview}"
+            f"{duration_text:>8}  {size_text:>6}  {age_text:>8}  {preview}"
         )
     if result.get("truncated"):
         print(
@@ -477,13 +617,27 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     if result is None:
         print("daemon not running")
     elif args.daemon_command == "status":
-        print(
-            f"running pid={result['pid']} port={result['port']} uptime={result['uptime_seconds']}s "
-            f"idle_timeout={result['idle_timeout_seconds']}s config={result['config_path']}"
+        idle_part = (
+            f" idle={result['idle_seconds']}s"
+            if "idle_seconds" in result
+            else ""
         )
+        print(
+            f"running pid={result['pid']} port={result['port']} uptime={result['uptime_seconds']}s"
+            f"{idle_part} idle_timeout={result['idle_timeout_seconds']}s config={result['config_path']}"
+        )
+        if result.get("config_error"):
+            print(f"WARNING: config_error={result['config_error']}")
         for session in result["sessions"]:
             sudo = "on" if session["sudo_enabled"] else "off"
-            print(f"  {session['project_dir']}  target={session['target']}  sudo={sudo}")
+            conn_part = (
+                f"  {'connected' if session['connected'] else 'idle'}"
+                if "connected" in session
+                else ""
+            )
+            print(
+                f"  {session['project_dir']}  target={session['target']}  sudo={sudo}{conn_part}"
+            )
     elif args.daemon_command == "stop":
         print("daemon stopped")
     else:
@@ -500,6 +654,9 @@ def _emit_report(args: argparse.Namespace, reports: list[dict[str, Any]]) -> Non
 
 
 def _cmd_install(args: argparse.Namespace) -> int:
+    from . import install as installer
+    from . import skill
+
     global_skills = skill.global_skills_dir()
     if args.with_skill:
         # Fail on Skill conflicts before touching ~/.local/bin or the user PATH.
@@ -512,11 +669,15 @@ def _cmd_install(args: argparse.Namespace) -> int:
 
 
 def _cmd_uninstall(args: argparse.Namespace) -> int:
+    from . import install as installer
+
     _emit_report(args, [installer.uninstall()])
     return 0
 
 
 def _cmd_skill(args: argparse.Namespace) -> int:
+    from . import skill
+
     if args.dir is not None:
         skills_dir = Path(args.dir).absolute()
     elif args.project is not None:
@@ -536,19 +697,20 @@ def _cmd_skill(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     # Shared options with SUPPRESS defaults so they work before or after the subcommand
     # without a subparser resetting a value given earlier.
-    common = argparse.ArgumentParser(add_help=False)
+    json_only = argparse.ArgumentParser(add_help=False)
+    json_only.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="print the raw structured JSON result",
+    )
+    common = argparse.ArgumentParser(add_help=False, parents=[json_only])
     common.add_argument(
         "-C",
         "--project-dir",
         metavar="DIR",
         default=argparse.SUPPRESS,
         help="local project directory; .ghosthand.env is searched upward from it (default: .)",
-    )
-    common.add_argument(
-        "--json",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="print the raw structured JSON result",
     )
     parser = argparse.ArgumentParser(
         prog="ghosthand",
@@ -557,15 +719,23 @@ def build_parser() -> argparse.ArgumentParser:
         "through a background session daemon.",
         epilog="Run `ghosthand <command> --help` for command options.",
     )
-    commands = parser.add_subparsers(dest="command", required=True, metavar="<command>")
+    commands = parser.add_subparsers(dest="subcommand", required=True, metavar="<command>")
 
     def add(
         group: Any,
         name: str,
         summary: str,
         handler: Callable[[argparse.Namespace], int] | None = None,
+        *,
+        project: bool = True,
     ) -> argparse.ArgumentParser:
-        sub = group.add_parser(name, parents=[common], help=summary, description=summary)
+        sub = group.add_parser(
+            name,
+            parents=[common if project else json_only],
+            help=summary,
+            description=summary,
+        )
+        sub.set_defaults(_project_command=project)
         if handler is not None:
             sub.set_defaults(handler=handler)
         return sub
@@ -589,20 +759,67 @@ def build_parser() -> argparse.ArgumentParser:
             help="shell command (put options before it; words are joined with spaces unless --argv is set)",
         )
 
+    def add_skill_scope(sub: argparse.ArgumentParser) -> None:
+        scope = sub.add_mutually_exclusive_group()
+        scope.add_argument(
+            "-g",
+            "--global",
+            dest="global_scope",
+            action="store_true",
+            help="~/.agents/skills (default)",
+        )
+        scope.add_argument(
+            "--project",
+            nargs="?",
+            const=".",
+            metavar="DIR",
+            help="<DIR>/.agents/skills (default DIR: .)",
+        )
+        scope.add_argument(
+            "--dir",
+            metavar="PATH",
+            help="custom skills directory: <PATH>/ghosthand/SKILL.md",
+        )
+
     sub = add(commands, "ls", "List a remote directory", _cmd_ls)
-    sub.add_argument("path", nargs="?", default=".")
-    sub.add_argument("--max-entries", type=int, default=100)
+    sub.add_argument(
+        "path", nargs="?", default=".", help="remote directory relative to project root (default: .)"
+    )
+    sub.add_argument(
+        "--max-entries",
+        type=int,
+        default=100,
+        help="maximum entries to return, 1-500 (default: 100)",
+    )
 
     sub = add(commands, "search", "Search literal text with rg / git grep", _cmd_search)
-    sub.add_argument("pattern")
-    sub.add_argument("sub_path", nargs="?", default=".")
-    sub.add_argument("--max-results", type=int, default=50)
-    sub.add_argument("--include-hidden", action="store_true")
+    sub.add_argument("pattern", help="literal text to search for")
+    sub.add_argument(
+        "sub_path",
+        nargs="?",
+        default=".",
+        help="remote file or directory to search within (default: .)",
+    )
+    sub.add_argument(
+        "--max-results", type=int, default=50, help="maximum matches to return (default: 50)"
+    )
+    sub.add_argument(
+        "--include-hidden",
+        action="store_true",
+        help="include hidden files and directories (auto-enabled when sub_path is hidden)",
+    )
 
     sub = add(commands, "read", "Read a line range with full-file sha256", _cmd_read)
-    sub.add_argument("path")
-    sub.add_argument("--start-line", type=int, default=1)
-    sub.add_argument("--end-line", type=int, default=200)
+    sub.add_argument("path", help="remote file path relative to project root")
+    sub.add_argument(
+        "--start-line", type=int, default=1, help="1-based start line inclusive (default: 1)"
+    )
+    sub.add_argument(
+        "--end-line",
+        type=int,
+        default=None,
+        help="end line inclusive (default: start_line + 199)",
+    )
     sub.add_argument(
         "-n",
         "--line-numbers",
@@ -611,7 +828,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub = add(commands, "write", "Atomically write a whole UTF-8 file", _cmd_write)
-    sub.add_argument("path")
+    sub.add_argument("path", help="remote file path relative to project root")
     source = sub.add_mutually_exclusive_group(required=True)
     source.add_argument("--stdin", action="store_true", help="read content from stdin")
     source.add_argument("--from-file", metavar="LOCAL_PATH", help="read content from a local file")
@@ -621,7 +838,7 @@ def build_parser() -> argparse.ArgumentParser:
     guard.add_argument("--create-only", action="store_true", help="fail if the file exists")
 
     sub = add(commands, "patch", "Apply exact unique text replacements", _cmd_patch)
-    sub.add_argument("path")
+    sub.add_argument("path", help="remote file path relative to project root")
     sub.add_argument("--sha256", required=True, help="current sha256 from `ghosthand read`")
     edits = sub.add_mutually_exclusive_group(required=True)
     edits.add_argument("--stdin", action="store_true", help="read a JSON edits array from stdin")
@@ -640,21 +857,47 @@ def build_parser() -> argparse.ArgumentParser:
     add_command_input(sub)
 
     sub = add(commands, "output", "Page through truncated exec output", _cmd_output)
-    sub.add_argument("output_id")
-    sub.add_argument("--stream", choices=("stdout", "stderr"), default="stdout")
-    sub.add_argument("--offset", type=int, default=0)
-    sub.add_argument("--length", type=int)
+    sub.add_argument("output_id", help="output_id returned by a truncated exec call")
+    sub.add_argument(
+        "--stream",
+        choices=("stdout", "stderr"),
+        default="stdout",
+        help="stream to read: stdout or stderr (default: stdout)",
+    )
+    sub.add_argument(
+        "--offset", type=int, default=0, help="character offset into cached output (default: 0)"
+    )
+    sub.add_argument(
+        "--length",
+        type=int,
+        help="maximum characters to return per page (default: 8000)",
+    )
 
     job = add(commands, "job", "Manage persistent background jobs")
     jobs = job.add_subparsers(dest="job_command", required=True, metavar="<action>")
     add_command_input(add(jobs, "start", "Start a background job (never retried)", _cmd_job_start))
     sub = add(jobs, "status", "Show job state and log page", _cmd_job_status)
-    sub.add_argument("job_id")
-    sub.add_argument("--offset", type=int, default=0)
-    sub.add_argument("--length", type=int)
-    sub.add_argument("--tail-lines", type=int, metavar="N", help="show only the last N log lines")
+    sub.add_argument("job_id", help="32-hex job ID returned by job start/list")
+    sub.add_argument(
+        "--offset",
+        type=int,
+        default=None,
+        help="character offset into the redacted log (default: 0; mutually exclusive with --tail-lines)",
+    )
+    sub.add_argument(
+        "--length",
+        type=int,
+        default=None,
+        help="maximum characters to return per page (default: 8000; mutually exclusive with --tail-lines)",
+    )
+    sub.add_argument(
+        "--tail-lines",
+        type=int,
+        metavar="N",
+        help="show only the last N log lines (mutually exclusive with --offset/--length)",
+    )
     sub = add(jobs, "kill", "Terminate a job's process group", _cmd_job_kill)
-    sub.add_argument("job_id")
+    sub.add_argument("job_id", help="32-hex job ID to terminate")
     sub = add(jobs, "list", "List background jobs for the current project", _cmd_job_list)
     sub.add_argument(
         "--state",
@@ -662,7 +905,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
         help="filter by job state (default: all)",
     )
-    sub.add_argument("--max-results", type=int, default=50)
+    sub.add_argument(
+        "--max-results",
+        type=int,
+        default=50,
+        help="maximum jobs to return, 1-500 (default: 50)",
+    )
     sub = add(
         jobs,
         "prune",
@@ -689,8 +937,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub = add(commands, "sudo", "Run one command as root after desktop approval", _cmd_sudo)
-    sub.add_argument("--cwd", default=".")
-    sub.add_argument("--timeout", type=int, default=30)
+    sub.add_argument(
+        "--cwd", default=".", help="remote working directory relative to project root (default: .)"
+    )
+    sub.add_argument("--timeout", type=int, default=30, help="seconds (default: 30)")
     sub.add_argument("argv", nargs=argparse.REMAINDER, help="-- /abs/path [args...]")
 
     # Dispatched before argparse in main(); registered here so it appears in --help.
@@ -700,27 +950,73 @@ def build_parser() -> argparse.ArgumentParser:
         help="Create .ghosthand.env, AGENTS.md, .gitignore (see `ghosthand init --help`)",
     )
 
-    daemon = add(commands, "daemon", "Inspect or control the background daemon", _cmd_daemon)
-    daemon.add_argument("daemon_command", choices=("status", "stop", "reload", "run"))
+    daemon = add(
+        commands,
+        "daemon",
+        "Inspect or control the background daemon",
+        _cmd_daemon,
+        project=False,
+    )
+    daemon.add_argument(
+        "daemon_command",
+        choices=("status", "stop", "reload", "run"),
+        help="status: show daemon and sessions; stop: shut down daemon; "
+        "reload: reload config.toml and close sessions; run: run daemon in foreground",
+    )
 
-    sub = add(commands, "install", "Put the ghosthand launcher on the user PATH", _cmd_install)
+    sub = add(
+        commands,
+        "install",
+        "Put the ghosthand launcher on the user PATH",
+        _cmd_install,
+        project=False,
+    )
     sub.add_argument("--with-skill", action="store_true", help="also install the global Skill")
     sub.add_argument("--force", action="store_true", help="overwrite a modified global Skill")
-    add(commands, "uninstall", "Stop the daemon and remove the global launcher", _cmd_uninstall)
+    add(
+        commands,
+        "uninstall",
+        "Stop the daemon and remove the global launcher",
+        _cmd_uninstall,
+        project=False,
+    )
 
-    sub = add(commands, "skill", "Manage the ghosthand Agent Skill", _cmd_skill)
-    sub.add_argument("skill_command", choices=("install", "status", "uninstall"))
-    scope = sub.add_mutually_exclusive_group()
-    scope.add_argument(
-        "-g", "--global", dest="global_scope", action="store_true",
-        help="~/.agents/skills (default)",
+    skill_parser = add(
+        commands,
+        "skill",
+        "Manage the ghosthand Agent Skill",
+        project=False,
     )
-    scope.add_argument(
-        "--project", nargs="?", const=".", metavar="DIR",
-        help="<DIR>/.agents/skills (default DIR: .)",
+    skill_commands = skill_parser.add_subparsers(
+        dest="skill_command", required=True, metavar="<action>"
     )
-    scope.add_argument("--dir", metavar="PATH", help="custom skills directory: <PATH>/ghosthand/SKILL.md")
-    sub.add_argument("--force", action="store_true", help="overwrite a modified Skill on install")
+    skill_install = add(
+        skill_commands,
+        "install",
+        "Install or update the ghosthand Skill",
+        _cmd_skill,
+        project=False,
+    )
+    add_skill_scope(skill_install)
+    skill_install.add_argument(
+        "--force", action="store_true", help="overwrite a modified Skill on install"
+    )
+    skill_status = add(
+        skill_commands,
+        "status",
+        "Check whether the ghosthand Skill is installed and up to date",
+        _cmd_skill,
+        project=False,
+    )
+    add_skill_scope(skill_status)
+    skill_uninstall = add(
+        skill_commands,
+        "uninstall",
+        "Remove the installed ghosthand Skill",
+        _cmd_skill,
+        project=False,
+    )
+    add_skill_scope(skill_uninstall)
     return parser
 
 
@@ -739,11 +1035,78 @@ def _skip_global_options(argv: list[str]) -> list[str]:
     return argv[index:]
 
 
+def _normalize_dash_values(arguments: list[str]) -> list[str]:
+    """Allow leading-dash values after --old/--new/--content without requiring `=`."""
+    rest = _skip_global_options(arguments)
+    if not rest or rest[0] not in _VALUE_OPTIONS_BY_CMD:
+        return arguments
+    value_opts, known_opts = _VALUE_OPTIONS_BY_CMD[rest[0]]
+    start = len(arguments) - len(rest) + 1
+    out = list(arguments[:start])
+    index = start
+    while index < len(arguments):
+        token = arguments[index]
+        if token == "--":
+            out.extend(arguments[index:])
+            break
+        if token in value_opts and index + 1 < len(arguments):
+            nxt = arguments[index + 1]
+            opt_name = nxt.split("=", 1)[0]
+            if (
+                nxt.startswith("-")
+                and nxt != "--"
+                and opt_name not in known_opts
+                and not (nxt.startswith("-C") and len(nxt) > 2)
+            ):
+                out.append(f"{token}={nxt}")
+                index += 2
+                continue
+        out.append(token)
+        index += 1
+    return out
+
+
+def _format_error_details(exc: ClientError) -> list[str]:
+    details = exc.details
+    if not details:
+        return []
+    message = str(exc)
+    meta: list[str] = []
+    if "current_sha256" in details:
+        current = details["current_sha256"]
+        meta.append(f"current_sha256={'missing' if current is None else current}")
+    fields = details.get("fields")
+    if isinstance(fields, list) and fields:
+        meta.append(f"fields={','.join(str(field) for field in fields)}")
+    for key in ("path", "cwd"):
+        value = details.get(key)
+        if isinstance(value, str) and value and value not in message:
+            meta.append(f"{key}={value}")
+    if exc.error_code in _TARGET_ERROR_CODES:
+        target = details.get("target")
+        if isinstance(target, str) and target and target not in message:
+            meta.append(f"target={target}")
+    process_state = details.get("process_state")
+    if isinstance(process_state, str) and process_state:
+        meta.append(f"process_state={process_state}")
+    lines: list[str] = []
+    if meta:
+        lines.append(f"[{' '.join(meta)}]")
+    for stream_name in ("stdout", "stderr"):
+        text = details.get(stream_name)
+        if isinstance(text, str) and text:
+            lines.append(f"--- partial {stream_name} ---")
+            lines.append(text.rstrip("\r\n"))
+    return lines
+
+
 def _fail(args: argparse.Namespace | None, exc: ClientError) -> int:
     if args is not None and _wants_json(args):
         _print_json(exc.payload(), stream=sys.stderr)
     else:
         print(f"ERROR [{exc.error_code}]: {exc}", file=sys.stderr)
+        for line in _format_error_details(exc):
+            print(line, file=sys.stderr)
     return 1
 
 
@@ -770,9 +1133,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return init_main(rest[1:], prog="ghosthand init")
     try:
-        args = build_parser().parse_args(arguments)
+        args = build_parser().parse_args(_normalize_dash_values(arguments))
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 1
+    if not getattr(args, "_project_command", True) and hasattr(args, "project_dir"):
+        return _fail(
+            args,
+            ClientError(
+                "INVALID_ARGUMENT",
+                f"-C/--project-dir is not supported with `{args.subcommand}`",
+            ),
+        )
     try:
         return args.handler(args)
     except ClientError as exc:

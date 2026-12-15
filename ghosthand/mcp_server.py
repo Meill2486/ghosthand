@@ -34,11 +34,20 @@ TOOL_DESCRIPTIONS = {
 def _summarize_result(name: str, payload: dict[str, Any]) -> str:
     # Compact single-line text summary used when SSH_MCP_COMPAT_FULL_CONTENT is disabled.
     if name in ("ssh_exec", "ssh_sudo_exec"):
-        paging = f" output_id={payload['output_id']}" if "output_id" in payload else ""
+        extras: list[str] = []
+        if "error_code" in payload:
+            extras.append(f"error_code={payload['error_code']}")
+        if payload.get("stdout_truncated"):
+            extras.append("stdout_truncated=true")
+        if payload.get("stderr_truncated"):
+            extras.append("stderr_truncated=true")
+        if "output_id" in payload:
+            extras.append(f"output_id={payload['output_id']}")
+        suffix = "".join(f" {item}" for item in extras)
         return (
             f"target={payload['target']} cwd={payload['cwd']} "
             f"exit_code={payload['exit_code']} process_state={payload['process_state']} "
-            f"timed_out={payload['timed_out']} duration_ms={payload['duration_ms']}{paging}"
+            f"timed_out={payload['timed_out']} duration_ms={payload['duration_ms']}{suffix}"
         )
     if name == "ssh_job_list":
         return (
@@ -51,8 +60,18 @@ def _summarize_result(name: str, payload: dict[str, Any]) -> str:
             f"kept_count={payload['kept_count']} running_count={payload['running_count']} "
             f"freed_bytes={payload['freed_bytes']}"
         )
+    if name == "ssh_job_status":
+        return (
+            f"target={payload['target']} job_id={payload['job_id']} "
+            f"state={payload['state']} exit_code={payload['exit_code']} "
+            f"next_offset={payload['next_offset']} available_chars={payload['available_chars']} "
+            f"log_truncated={payload['log_truncated']}"
+        )
     if name.startswith("ssh_job_"):
-        return f"job_id={payload['job_id']} state={payload['state']} exit_code={payload['exit_code']}"
+        return (
+            f"target={payload['target']} job_id={payload['job_id']} "
+            f"state={payload['state']} exit_code={payload['exit_code']}"
+        )
     if name == "ssh_output":
         return (
             f"target={payload['target']} output_id={payload['output_id']} "
@@ -166,7 +185,7 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
         try:
             yield
         finally:
-            await target._close()
+            await target.close()
 
     tools = []
     functions: list[Callable[..., Any]] = [

@@ -387,3 +387,63 @@ async def test_job_list_and_prune_compact_summary_and_validation(remote, monkeyp
     text = pruned.content[0]
     assert isinstance(text, TextContent)
     assert "pruned_count=1 kept_count=2 running_count=1 freed_bytes=512" in text.text
+
+
+async def test_compact_summary_exec_job_fields_and_lifespan_close(remote, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from ghosthand.mcp_server import _summarize_result
+
+    exec_summary = _summarize_result(
+        "ssh_exec",
+        {
+            "target": "dev@host:22",
+            "cwd": "/srv/app",
+            "exit_code": None,
+            "process_state": "terminated",
+            "timed_out": True,
+            "duration_ms": 1000,
+            "error_code": "TIMEOUT",
+            "stdout_truncated": True,
+            "stderr_truncated": True,
+            "output_id": "abc123",
+        },
+    )
+    assert "error_code=TIMEOUT" in exec_summary
+    assert "stdout_truncated=true" in exec_summary
+    assert "stderr_truncated=true" in exec_summary
+    assert "output_id=abc123" in exec_summary
+
+    job_status_summary = _summarize_result(
+        "ssh_job_status",
+        {
+            "target": "dev@host:22",
+            "job_id": "a" * 32,
+            "state": "running",
+            "exit_code": None,
+            "next_offset": 120,
+            "available_chars": 240,
+            "log_truncated": False,
+        },
+    )
+    assert "target=dev@host:22" in job_status_summary
+    assert "next_offset=120 available_chars=240 log_truncated=False" in job_status_summary
+
+    job_start_summary = _summarize_result(
+        "ssh_job_start",
+        {
+            "target": "dev@host:22",
+            "job_id": "a" * 32,
+            "state": "running",
+            "exit_code": None,
+        },
+    )
+    assert job_start_summary.startswith("target=dev@host:22 job_id=")
+
+    project, _, _, _ = remote
+    close_spy = AsyncMock()
+    monkeypatch.setattr(project, "close", close_spy)
+    server = create_server(project)
+    async with server._mcp_server.lifespan(server._mcp_server):
+        pass
+    close_spy.assert_awaited_once()

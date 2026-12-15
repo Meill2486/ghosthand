@@ -108,3 +108,49 @@ def test_symlinks_are_refused(home, monkeypatch, capsys, link):
         assert cli.main(command) == 1
         assert "ERROR [SKILL_SYMLINK]" in capsys.readouterr().err
     assert (skills_dir / "ghosthand" / "SKILL.md").is_file()
+
+
+@pytest.mark.parametrize("kind", ["dir_is_file", "file_is_dir"])
+def test_type_conflicts_report_conflict_and_reject_mutations(home, capsys, kind):
+    skills_dir = skill.global_skills_dir()
+    skills_dir.mkdir(parents=True)
+    if kind == "dir_is_file":
+        (skills_dir / "ghosthand").write_text("not a dir\n", encoding="utf-8")
+    else:
+        (skills_dir / "ghosthand" / "SKILL.md").mkdir(parents=True)
+
+    report = skill.status(skills_dir)
+    assert report["status"] == "conflict"
+    for command in (["skill", "install"], ["skill", "install", "--force"], ["skill", "uninstall"]):
+        assert cli.main(command) == 1
+        assert "ERROR [SKILL_CONFLICT]" in capsys.readouterr().err
+
+
+def test_skill_wraps_unexpected_oserror(home, monkeypatch):
+    skills_dir = skill.global_skills_dir()
+    skill.install(skills_dir)
+    skill_file = skills_dir / "ghosthand" / "SKILL.md"
+    original_read_text = Path.read_text
+
+    def fail_read_text(self, *args, **kwargs):
+        if self == skill_file:
+            raise PermissionError("denied")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_read_text)
+    with pytest.raises(skill.ClientError) as exc_info:
+        skill.status(skills_dir)
+    assert exc_info.value.error_code == "SKILL_IO_ERROR"
+
+    monkeypatch.setattr(Path, "read_text", original_read_text)
+    original_unlink = Path.unlink
+
+    def fail_unlink(self, *args, **kwargs):
+        if self == skill_file:
+            raise PermissionError("denied")
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with pytest.raises(skill.ClientError) as exc_info:
+        skill.uninstall(skills_dir)
+    assert exc_info.value.error_code == "SKILL_IO_ERROR"

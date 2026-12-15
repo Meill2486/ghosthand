@@ -63,7 +63,7 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
         {
             "rel_path": ((str,), _REQUIRED),
             "start_line": ((int,), 1),
-            "end_line": ((int,), 200),
+            "end_line": ((int, _NONE), None),
         },
     ),
     "write": (
@@ -99,7 +99,12 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
     "job_start": ("ssh_job_start", {"command": ((str,), _REQUIRED), "cwd": ((str,), ".")}),
     "job_status": (
         "ssh_job_status",
-        {"job_id": ((str,), _REQUIRED), "offset": ((int,), 0), "length": ((int,), _PAGE)},
+        {
+            "job_id": ((str,), _REQUIRED),
+            "offset": ((int,), 0),
+            "length": ((int,), _PAGE),
+            "tail_lines": ((int, _NONE), None),
+        },
     ),
     "job_kill": ("ssh_job_kill", {"job_id": ((str,), _REQUIRED)}),
     "job_list": (
@@ -142,30 +147,46 @@ def load_user_config(path: Path) -> UserConfig:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return UserConfig()
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+    except tomllib.TOMLDecodeError as exc:
         raise GhosthandError(
-            "CONFIG_INVALID", f"Cannot parse user config {path}"
+            "CONFIG_INVALID", f"Cannot parse user config {path}: {exc}"
         ) from exc
-    enable = data.get("enable_sudo", False)
-    projects = data.get("sudo_projects", [])
-    idle = data.get("idle_timeout_seconds", DEFAULT_IDLE_TIMEOUT)
+    except (OSError, UnicodeError) as exc:
+        raise GhosthandError(
+            "CONFIG_INVALID", f"Cannot read user config {path}: {exc}"
+        ) from exc
     # Reject unknown keys so a typo cannot silently leave policy at an unexpected default.
-    if (
-        set(data) - _CONFIG_KEYS
-        or not isinstance(enable, bool)
-        or not isinstance(projects, list)
-        or not all(
-            isinstance(item, str) and Path(item).expanduser().is_absolute()
-            for item in projects
+    unknown = sorted(set(data) - _CONFIG_KEYS)
+    if unknown:
+        raise GhosthandError(
+            "CONFIG_INVALID",
+            f"Unknown key(s) in user config {path}: {', '.join(unknown)}; "
+            "allowed keys are enable_sudo, sudo_projects, idle_timeout_seconds",
+            fields=unknown,
         )
-        or isinstance(idle, bool)
-        or not isinstance(idle, int)
-        or idle < 1
+    enable = data.get("enable_sudo", False)
+    if not isinstance(enable, bool):
+        raise GhosthandError(
+            "CONFIG_INVALID",
+            f"Invalid enable_sudo in user config {path}: expected bool",
+            fields=["enable_sudo"],
+        )
+    projects = data.get("sudo_projects", [])
+    if not isinstance(projects, list) or not all(
+        isinstance(item, str) and Path(item).expanduser().is_absolute()
+        for item in projects
     ):
         raise GhosthandError(
             "CONFIG_INVALID",
-            f"Invalid user config {path}: allowed keys are enable_sudo (bool), "
-            "sudo_projects (list of absolute paths), idle_timeout_seconds (int >= 1)",
+            f"Invalid sudo_projects in user config {path}: expected list of absolute paths",
+            fields=["sudo_projects"],
+        )
+    idle = data.get("idle_timeout_seconds", DEFAULT_IDLE_TIMEOUT)
+    if isinstance(idle, bool) or not isinstance(idle, int) or idle < 1:
+        raise GhosthandError(
+            "CONFIG_INVALID",
+            f"Invalid idle_timeout_seconds in user config {path}: expected int >= 1",
+            fields=["idle_timeout_seconds"],
         )
     return UserConfig(
         enable_sudo=enable,
@@ -238,21 +259,39 @@ def _arguments(action: str, params: object) -> dict[str, Any]:
     return arguments
 
 
+def _ssh_config_fingerprint() -> tuple[int, int] | None:
+    return file_fingerprint(Path.home() / ".ssh" / "config")
+
+
 @dataclass
 class ManagedSession:
     project: SSHProject
     env_fingerprint: tuple[tuple[int, int] | None, ...]
     config_fingerprint: tuple[int, int] | None
+    ssh_config_fingerprint: tuple[int, int] | None = None
 
 
 def _write_state(state: dict[str, Any]) -> None:
     path = state_dir() / STATE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{STATE_FILE}.{os.getpid()}.tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as file:
-        json.dump(state, file)
-    os.replace(temporary, path)
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(state, file)
+        attempts = 5 if os.name == "nt" else 1
+        for attempt in range(attempts):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt + 1 == attempts:
+                    raise
+                time.sleep(0.02)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink()
+        raise
 
 
 class Daemon:
@@ -271,75 +310,112 @@ class Daemon:
         self._active = 0
         self._last_activity = time.monotonic()
 
-    def _user_config(self) -> UserConfig:
+    def _user_config(self, *, force: bool = False) -> UserConfig:
         fingerprint = file_fingerprint(self.config_path)
-        if fingerprint != self._config_fingerprint:
+        if force or fingerprint != self._config_fingerprint:
             # On parse failure keep the old fingerprint so every request reports CONFIG_INVALID until fixed.
             self._config = load_user_config(self.config_path)
             self._config_fingerprint = fingerprint
         return self._config
 
+    def _unlink_state(self) -> None:
+        state = read_state()
+        if state is not None and state.get("token") == self.token:
+            with suppress(FileNotFoundError):
+                (state_dir() / STATE_FILE).unlink()
+
     async def _project(self, start: Path) -> SSHProject:
         config = self._user_config()
         root = find_project_dir(start)
-        async with self._pool_lock:
-            env_fingerprint = config_fingerprint(root)
-            session = self.sessions.get(root)
-            if session is not None:
-                if (
-                    session.env_fingerprint == env_fingerprint
-                    and session.config_fingerprint == self._config_fingerprint
-                ):
-                    return session.project
-                # Project dotenv or user config changed: drop the old connection before rebuilding.
-                del self.sessions[root]
-                await session.project.close()
-            project = SSHProject(
-                Settings.from_env(root, process_env=False),
-                sudo_enabled=config.sudo_allowed(root),
-            )
-            self.sessions[root] = ManagedSession(
-                project, env_fingerprint, self._config_fingerprint
-            )
-            return project
+        old_session: ManagedSession | None = None
+        try:
+            async with self._pool_lock:
+                env_fingerprint = config_fingerprint(root)
+                session = self.sessions.get(root)
+                if session is not None:
+                    ssh_fp = (
+                        None
+                        if session.project.settings.is_wsl
+                        else _ssh_config_fingerprint()
+                    )
+                    if (
+                        session.env_fingerprint == env_fingerprint
+                        and session.config_fingerprint == self._config_fingerprint
+                        and session.ssh_config_fingerprint == ssh_fp
+                    ):
+                        return session.project
+                    # Project dotenv, user config, or ~/.ssh/config changed: pop old session before rebuilding.
+                    old_session = self.sessions.pop(root)
+                settings = Settings.from_env(root, process_env=False)
+                ssh_fp = None if settings.is_wsl else _ssh_config_fingerprint()
+                project = SSHProject(
+                    settings,
+                    sudo_enabled=config.sudo_allowed(root),
+                )
+                self.sessions[root] = ManagedSession(
+                    project,
+                    env_fingerprint,
+                    self._config_fingerprint,
+                    ssh_fp,
+                )
+                return project
+        finally:
+            if old_session is not None:
+                await old_session.project.close()
 
     async def _close_sessions(self) -> int:
         async with self._pool_lock:
             sessions = list(self.sessions.values())
             self.sessions.clear()
-            for session in sessions:
-                await session.project.close()
+        for session in sessions:
+            await session.project.close()
         return len(sessions)
 
     def _status(self) -> dict[str, Any]:
-        return {
-            "pid": os.getpid(),
-            "port": self.port,
-            "started_at": self.started_at,
-            "uptime_seconds": round(time.time() - self.started_at),
-            "idle_timeout_seconds": self._config.idle_timeout_seconds,
-            "config_path": str(self.config_path),
-            "executable": sys.executable,
-            "sessions": [
+        config_error: str | None = None
+        try:
+            self._user_config()
+        except GhosthandError as exc:
+            config_error = str(exc)
+        sessions: list[dict[str, Any]] = []
+        for root, session in self.sessions.items():
+            conn = getattr(session.project, "_connection", None)
+            sessions.append(
                 {
                     "project_dir": str(root),
                     # Resolved user@distro / host once connected, configured target before.
                     "target": session.project._effective_target(),
                     "sudo_enabled": session.project.sudo_enabled,
+                    "connected": conn is not None and not conn.is_closed(),
                 }
-                for root, session in self.sessions.items()
-            ],
+            )
+        payload: dict[str, Any] = {
+            "pid": os.getpid(),
+            "port": self.port,
+            "started_at": self.started_at,
+            "uptime_seconds": round(time.time() - self.started_at),
+            "idle_seconds": round(max(0.0, time.monotonic() - self._last_activity)),
+            "idle_timeout_seconds": self._config.idle_timeout_seconds,
+            "config_path": str(self.config_path),
+            "executable": sys.executable,
+            "sessions": sessions,
         }
+        if config_error is not None:
+            payload["config_error"] = config_error
+        return payload
 
     async def _dispatch(self, request: dict[str, Any]) -> Any:
         action = request.get("action")
         if action == "daemon.status":
             return self._status()
         if action == "daemon.stop":
+            # Remove daemon.json before returning so immediate follow-up clients don't race against the dying listener.
+            self._unlink_state()
             return {"stopping": True}
         if action == "daemon.reload":
+            # Validate config.toml before closing healthy sessions.
+            config = self._user_config(force=True)
             closed = await self._close_sessions()
-            config = self._user_config()
             return {
                 "closed_sessions": closed,
                 "idle_timeout_seconds": config.idle_timeout_seconds,
@@ -353,7 +429,23 @@ class Daemon:
             )
         arguments = _arguments(action, request.get("params", {}))
         project = await self._project(Path(project_dir))
-        return await getattr(project, _PROJECT_ACTIONS[action][0])(**arguments)
+        try:
+            return await getattr(project, _PROJECT_ACTIONS[action][0])(**arguments)
+        except GhosthandError as exc:
+            if action == "sudo" and exc.error_code == "SUDO_DISABLED":
+                project_root = find_project_dir(Path(project_dir))
+                raise GhosthandError(
+                    "SUDO_DISABLED",
+                    f"Desktop sudo approval is disabled for this project. Enable it in "
+                    f"{self.config_path} by setting enable_sudo = true or adding "
+                    f"{json.dumps(str(project_root))} to sudo_projects.",
+                    **{
+                        **exc.details,
+                        "config_path": str(self.config_path),
+                        "project_dir": str(project_root),
+                    },
+                ) from exc
+            raise
 
     async def _respond(self, request: object) -> dict[str, Any]:
         token = request.get("token") if isinstance(request, dict) else None
@@ -410,6 +502,8 @@ class Daemon:
 
     async def _watch_idle(self) -> None:
         while True:
+            with suppress(GhosthandError):
+                self._user_config()
             timeout = self._config.idle_timeout_seconds
             idle = time.monotonic() - self._last_activity
             # Never exit mid-request; in-flight work keeps the daemon alive.
@@ -441,13 +535,11 @@ class Daemon:
             await self._stop.wait()
         finally:
             watcher.cancel()
+            self._unlink_state()
             server.close()
             await server.wait_closed()
             await self._close_sessions()
-            state = read_state()
-            if state is not None and state.get("token") == self.token:
-                with suppress(FileNotFoundError):
-                    (state_dir() / STATE_FILE).unlink()
+            self._unlink_state()
 
 
 def main() -> int:

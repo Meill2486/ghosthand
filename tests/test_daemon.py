@@ -2,9 +2,10 @@
 import asyncio
 import json
 import os
+import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 
@@ -27,6 +28,7 @@ class FakeProject:
         self.sudo_enabled = sudo_enabled
         self.closed = False
         self.calls = []
+        self._connection: Any = None
         FakeProject.instances.append(self)
 
     async def close(self):
@@ -125,6 +127,7 @@ async def test_status_reload_stop_and_state_file(daemon_env):
             "project_dir": str(project.resolve()),
             "target": "dev@file.example:22",
             "sudo_enabled": False,
+            "connected": False,
         }
 
         reload = await send(state, {"action": "daemon.reload"})
@@ -380,25 +383,26 @@ def test_single_instance_lock(daemon_env, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "content",
+    ("content", "expected_snippet"),
     [
-        "enable_sudo = 1\n",
-        "enable-sudo = true\n",
-        "sudo_projects = 'D:/x'\n",
-        "sudo_projects = ['relative/dir']\n",
-        "sudo_projects = [1]\n",
-        "idle_timeout_seconds = 0\n",
-        "idle_timeout_seconds = true\n",
-        "idle_timeout_seconds = 1.5\n",
-        "not toml = = 1\n",
+        ("enable_sudo = 1\n", "enable_sudo"),
+        ("enable-sudo = true\n", "enable-sudo"),
+        ("sudo_projects = 'D:/x'\n", "sudo_projects"),
+        ("sudo_projects = ['relative/dir']\n", "sudo_projects"),
+        ("sudo_projects = [1]\n", "sudo_projects"),
+        ("idle_timeout_seconds = 0\n", "idle_timeout_seconds"),
+        ("idle_timeout_seconds = true\n", "idle_timeout_seconds"),
+        ("idle_timeout_seconds = 1.5\n", "idle_timeout_seconds"),
+        ("not toml = = 1\n", "line 1"),
     ],
 )
-def test_invalid_user_config_rejected(tmp_path, content):
+def test_invalid_user_config_rejected(tmp_path, content, expected_snippet):
     path = tmp_path / "config.toml"
     path.write_text(content, encoding="utf-8")
     with pytest.raises(GhosthandError) as error:
         load_user_config(path)
     assert error.value.error_code == "CONFIG_INVALID"
+    assert expected_snippet in str(error.value)
 
 
 def test_user_config_defaults_and_canonical_allowlist(tmp_path):
@@ -417,3 +421,211 @@ def test_user_config_defaults_and_canonical_allowlist(tmp_path):
     assert not config.sudo_allowed(tmp_path)
     if os.name == "nt":
         assert config.sudo_allowed(Path(str(project).lower()))
+
+
+async def test_status_reports_connected_idle_seconds_and_config_error(daemon_env):
+    project, config = daemon_env
+
+    class FakeConn:
+        def __init__(self, closed=False):
+            self._closed = closed
+
+        def is_closed(self):
+            return self._closed
+
+    async with running_daemon() as (_, state, _task):
+        await send(state, project_request(project, "ls"))
+        FakeProject.instances[0]._connection = FakeConn(closed=False)
+        status = (await send(state, {"action": "daemon.status"}))["result"]
+        assert isinstance(status["idle_seconds"], int) and status["idle_seconds"] >= 0
+        assert status["sessions"][0]["connected"] is True
+        assert "config_error" not in status
+
+        FakeProject.instances[0]._connection = FakeConn(closed=True)
+        config.write_text("bogus_key = 1\n", encoding="utf-8")
+        status = (await send(state, {"action": "daemon.status"}))["result"]
+        assert status["sessions"][0]["connected"] is False
+        assert "bogus_key" in status["config_error"]
+
+
+async def test_reload_validates_config_before_closing_sessions(daemon_env):
+    project, config = daemon_env
+    async with running_daemon() as (_, state, _task):
+        await send(state, project_request(project, "ls"))
+        first = FakeProject.instances[0]
+        config.write_text("enable_sudo = 'bad'\n", encoding="utf-8")
+        reply = await send(state, {"action": "daemon.reload"})
+        assert reply["ok"] is False
+        assert reply["error"]["error_code"] == "CONFIG_INVALID"
+        assert "enable_sudo" in reply["error"]["message"]
+        assert not first.closed
+        status = (await send(state, {"action": "daemon.status"}))["result"]
+        assert len(status["sessions"]) == 1
+
+
+async def test_ssh_config_edit_rebuilds_ssh_session_only(daemon_env, monkeypatch, tmp_path):
+    project, _ = daemon_env
+    home = tmp_path / "home"
+    ssh_dir = home / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    ssh_cfg = ssh_dir / "config"
+    ssh_cfg.write_text("Host app\n  HostName a.example\n", encoding="utf-8")
+    for var in ("USERPROFILE", "HOME"):
+        monkeypatch.setenv(var, str(home))
+
+    wsl_proj = tmp_path / "wsl_proj"
+    wsl_proj.mkdir()
+    (wsl_proj / ".ghosthand.env").write_text(
+        "WSL_DISTRO=Ubuntu-22.04\nREMOTE_PROJECT_ROOT=/home/dev/app\n",
+        encoding="utf-8",
+    )
+
+    async with running_daemon() as (_, state, _task):
+        await send(state, project_request(project, "ls"))
+        await send(state, project_request(wsl_proj, "ls"))
+        ssh_first, wsl_first = FakeProject.instances
+        assert not ssh_first.closed and not wsl_first.closed
+
+        ssh_cfg.write_text("Host app\n  HostName b.example\n  Port 2222\n", encoding="utf-8")
+        await send(state, project_request(project, "ls"))
+        await send(state, project_request(wsl_proj, "ls"))
+        assert ssh_first.closed
+        assert not wsl_first.closed
+
+
+async def test_slow_session_teardown_does_not_block_other_projects(daemon_env, tmp_path):
+    project, _ = daemon_env
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / ".ghosthand.env").write_text(ENV_TEXT, encoding="utf-8")
+    close_started = asyncio.Event()
+    allow_close = asyncio.Event()
+
+    async with running_daemon() as (_, state, _task):
+        await send(state, project_request(project, "ls"))
+        first = FakeProject.instances[0]
+
+        async def slow_close():
+            close_started.set()
+            await allow_close.wait()
+            first.closed = True
+
+        first.close = slow_close
+        (project / ".ghosthand.env").write_text(
+            ENV_TEXT.replace("file.example", "edited.example"), encoding="utf-8"
+        )
+        rebuilding = asyncio.create_task(send(state, project_request(project, "ls")))
+        await asyncio.wait_for(close_started.wait(), 2)
+        other_reply = await asyncio.wait_for(send(state, project_request(other, "ls")), 2)
+        assert other_reply["ok"] is True
+        allow_close.set()
+        assert (await asyncio.wait_for(rebuilding, 2))["ok"] is True
+        assert first.closed
+
+
+async def test_stop_unlinks_state_before_closing_sessions(daemon_env):
+    project, _ = daemon_env
+    close_started = asyncio.Event()
+    allow_close = asyncio.Event()
+    state_during_close: list[object] = []
+
+    async with running_daemon() as (_, state, task):
+        await send(state, project_request(project, "ls"))
+        first = FakeProject.instances[0]
+
+        async def slow_close():
+            state_during_close.append(ipc.read_state())
+            close_started.set()
+            await allow_close.wait()
+            first.closed = True
+
+        first.close = slow_close
+        reply = await send(state, {"action": "daemon.stop"})
+        assert reply["result"] == {"stopping": True}
+        assert ipc.read_state() is None
+        await asyncio.wait_for(close_started.wait(), 2)
+        assert state_during_close == [None]
+        allow_close.set()
+        await asyncio.wait_for(task, 5)
+
+
+async def test_idle_timeout_edit_applies_while_idle(daemon_env):
+    _, config = daemon_env
+    async with running_daemon() as (_, _state, task):
+        config.write_text("idle_timeout_seconds = 1\n", encoding="utf-8")
+        # No request sent after editing config.toml; _watch_idle refreshes config on its own.
+        await asyncio.wait_for(asyncio.shield(task), 4)
+
+
+async def test_sudo_disabled_error_includes_config_guidance(daemon_env):
+    project, config = daemon_env
+    FakeProject.behavior["ssh_sudo_exec"] = GhosthandError(
+        "SUDO_DISABLED", "Desktop sudo approval is disabled"
+    )
+    async with running_daemon() as (_, state, _task):
+        reply = await send(
+            state, project_request(project / "sub", "sudo", argv=["/usr/bin/id"])
+        )
+        assert reply["ok"] is False
+        error = reply["error"]
+        assert error["error_code"] == "SUDO_DISABLED"
+        assert str(config) in error["message"]
+        assert "sudo_projects" in error["message"]
+        assert error["details"]["config_path"] == str(config)
+        assert error["details"]["project_dir"] == str(project.resolve())
+
+
+def test_ipc_start_daemon_recovers_from_dying_daemon(monkeypatch):
+    running_states = iter([True, False, True])
+    connect_results = iter([None, None, ("sock", "tok")])
+    spawned: list[object] = []
+
+    class FakeProc:
+        returncode = None
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(ipc, "daemon_running", lambda: next(running_states))
+    monkeypatch.setattr(ipc, "_connect_running", lambda: next(connect_results))
+    monkeypatch.setattr(ipc, "_spawn", lambda: (spawned.append(1), FakeProc())[1])
+    monkeypatch.setattr(ipc.time, "sleep", lambda _: None)
+
+    assert ipc._start_daemon() == ("sock", "tok")
+    assert len(spawned) == 1
+
+
+def test_ipc_exchange_treats_eof_as_connection_lost():
+    client, peer = socket.socketpair()
+    peer.close()
+    with pytest.raises(ipc.ClientError) as exc_info:
+        ipc._exchange(client, "tok", {"action": "daemon.status", "params": {}})
+    assert exc_info.value.error_code == "DAEMON_CONNECTION_LOST"
+
+
+def test_write_state_retries_permission_error_and_cleans_temp(daemon_env, monkeypatch):
+    real_replace = daemon_module.os.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise PermissionError("locked by antivirus")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(daemon_module.os, "name", "nt")
+    monkeypatch.setattr(daemon_module.os, "replace", flaky_replace)
+    monkeypatch.setattr(daemon_module.time, "sleep", lambda _: None)
+
+    daemon_module._write_state({"pid": 1, "port": 1234, "token": "abc"})
+    assert calls["n"] == 3
+    assert ipc.read_state() == {"pid": 1, "port": 1234, "token": "abc"}
+
+    def always_denied(src, dst):
+        raise PermissionError("still locked")
+
+    monkeypatch.setattr(daemon_module.os, "replace", always_denied)
+    with pytest.raises(PermissionError):
+        daemon_module._write_state({"pid": 1, "port": 1234, "token": "def"})
+    tmp_files = list(ipc.state_dir().glob("*.tmp"))
+    assert tmp_files == []

@@ -2,8 +2,26 @@
 import pytest
 
 from ghosthand.errors import GhosthandError
-from ghosthand.exec_output import PagedOutputBuffer
+from ghosthand.exec_output import OutputBuffer, PagedOutputBuffer
 from ghosthand.settings import OUTPUT_LIMIT
+
+
+def test_output_buffer_omitted_range_matches_display():
+    buf = OutputBuffer(100)
+    buf.append("a" * 100)
+    assert buf.omitted_range() is None
+
+    buf = OutputBuffer(100)
+    data = "".join(f"{i % 10}" for i in range(500))
+    buf.append(data)
+    omitted = buf.omitted_range()
+    assert omitted is not None
+    start, end = omitted
+    rendered = buf.display()
+    assert len(rendered) == 100
+    assert rendered.startswith(data[:start])
+    assert rendered.endswith(data[end:])
+    assert f"[... {end - start} characters omitted ...]" in rendered
 
 
 @pytest.mark.parametrize(

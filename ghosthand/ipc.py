@@ -160,13 +160,15 @@ def _spawn() -> subprocess.Popen[bytes]:
 
 
 def _start_daemon() -> tuple[socket.socket, str]:
-    child = None if daemon_running() else _spawn()
+    child: subprocess.Popen[bytes] | None = None
     deadline = time.monotonic() + _START_TIMEOUT
     while time.monotonic() < deadline:
         connected = _connect_running()
         if connected is not None:
             return connected
-        if child is not None and child.poll() is not None and not daemon_running():
+        if child is None and not daemon_running():
+            child = _spawn()
+        elif child is not None and child.poll() is not None and not daemon_running():
             raise ClientError(
                 "DAEMON_START_FAILED",
                 f"Ghosthand daemon exited during startup (exit code {child.returncode}); "
@@ -193,6 +195,11 @@ def _exchange(sock: socket.socket, token: str, message: dict[str, Any]) -> Any:
             "DAEMON_CONNECTION_LOST",
             "Lost connection to the daemon; check remote state before retrying",
         ) from exc
+    if not line:
+        raise ClientError(
+            "DAEMON_CONNECTION_LOST",
+            "Lost connection to the daemon; check remote state before retrying",
+        )
     try:
         response = json.loads(line)
     except ValueError:
