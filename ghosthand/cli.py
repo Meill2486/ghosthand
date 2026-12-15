@@ -258,7 +258,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
                 )
     # rg/grep convention: 0 = matches, 1 = none; anything else is a search failure.
     if result.get("exit_code") not in (0, 1):
-        _write_text(result.get("stderr") or "", stream=sys.stderr)
+        if not _wants_json(args):
+            _write_text(result.get("stderr") or "", stream=sys.stderr)
         return 1
     return 0
 
@@ -312,9 +313,15 @@ def _cmd_read(args: argparse.Namespace) -> int:
             resume = (
                 shown_end + 1 if raw_content.endswith(("\n", "\r")) else shown_end
             )
-            print(
-                f"[content truncated at output limit; continue with --start-line {resume} or read a narrower range]"
-            )
+            if resume == args.start_line:
+                print(
+                    f"[content truncated at output limit; line {shown_end} exceeds output limit; "
+                    f"skip with --start-line {shown_end + 1} or slice with ghosthand exec]"
+                )
+            else:
+                print(
+                    f"[content truncated at output limit; continue with --start-line {resume} or read a narrower range]"
+                )
         else:
             print("[content truncated at output limit; read a narrower line range]")
     return 0

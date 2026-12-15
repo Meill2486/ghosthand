@@ -236,7 +236,7 @@ Key contracts:
 
 - Unattended recurring tasks: configure narrow `NOPASSWD` sudoers rules for dedicated wrapper scripts on the host and invoke `sudo -n` via `ssh_exec`.
 - One-time root commands (`ghosthand sudo` / `ssh_sudo_exec`): enable via `config.toml` (CLI) or `SSH_MCP_ENABLE_SUDO=1` in the MCP client process environment, on an interactive Windows desktop with `tkinter`. The Agent submits an absolute-path `argv` array; a local Tk window (automatically following Windows dark/light theme) displays the real target (`user@host:port` or `wsl:<user>@<distro>`), `cwd`, `argv`, and timeout for manual review.
-  - Non-root users: uses `/usr/bin/sudo -k -S` with a per-call random prompt token and `/bin/dash` release gate (verified on Ubuntu 22.04 with `!use_pty`, single-password `pam_unix`, and no sudo lecture; MFA/PTY prompts are unsupported).
+  - Non-root users: uses `/usr/bin/sudo -k -S` with a per-call random prompt token and `/bin/sh` release gate (verified on Ubuntu 22.04 with `!use_pty`, single-password `pam_unix`, and no sudo lecture; MFA/PTY prompts are unsupported).
   - WSL default `root` (`uid=0`): still requires manual click approval in the Windows window (password input hidden, initial focus on Cancel, Enter-key approval disabled), then runs directly through the `/bin/sh` release gate.
   - On `process_state=unknown`, timeout, or cancellation, inspect remote state read-only before retrying.
 

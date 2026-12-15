@@ -17,7 +17,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from .errors import GhosthandError
 from .exec_output import OUTPUT_PAGE_CHARS
@@ -124,6 +124,14 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
         {"argv": ((list,), _REQUIRED), "cwd": ((str,), "."), "timeout": ((int,), 30)},
     ),
 }
+# Read-only or abortable actions cancelled if the CLI client disconnects before receiving a reply.
+# Mutating / non-idempotent actions (write, patch, job_start, job_kill, job_prune, daemon.*) stay
+# excluded so a late disconnect cannot abort them mid-commit.
+_CANCELLABLE_ACTIONS = frozenset(
+    {"ls", "search", "read", "exec", "output", "job_status", "job_list", "sudo"}
+)
+_LOCK_RETRY_ATTEMPTS = 13
+_LOCK_RETRY_INTERVAL = 0.02
 
 
 def _canonical(path: Path) -> str:
@@ -292,6 +300,15 @@ def _write_state(state: dict[str, Any]) -> None:
         with suppress(OSError):
             temporary.unlink()
         raise
+
+
+async def _wait_disconnect(reader: asyncio.StreamReader) -> None:
+    """Return once the client closes or resets the socket (EOF or socket error)."""
+    try:
+        while await reader.read(4096):
+            pass
+    except OSError:
+        pass
 
 
 class Daemon:
@@ -468,35 +485,75 @@ class Daemon:
             )
             return {"ok": False, "error": error.payload()}
 
+    async def _respond_cancellable(
+        self, request: dict[str, Any], reader: asyncio.StreamReader
+    ) -> dict[str, Any] | None:
+        respond_task: asyncio.Task[Any] = asyncio.create_task(self._respond(request))
+        disconnect_task: asyncio.Task[Any] = asyncio.create_task(_wait_disconnect(reader))
+        try:
+            done, _ = await asyncio.wait(
+                (respond_task, disconnect_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if respond_task in done:
+                return respond_task.result()
+            respond_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await respond_task
+            return None
+        finally:
+            for task in (disconnect_task, respond_task):
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                else:
+                    with suppress(asyncio.CancelledError):
+                        task.result()
+
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         self._active += 1
-        self._last_activity = time.monotonic()
+        counts_as_activity = True
         stop = False
         try:
             try:
                 # readline raises ValueError when a line exceeds MAX_REQUEST_BYTES.
                 request = json.loads(await reader.readline())
             except ValueError:
-                response = {
+                self._last_activity = time.monotonic()
+                response: dict[str, Any] | None = {
                     "ok": False,
                     "error": GhosthandError(
                         "INVALID_REQUEST", "Malformed or oversized request"
                     ).payload(),
                 }
             else:
-                response = await self._respond(request)
-                stop = response["ok"] and request.get("action") == "daemon.stop"
-            writer.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
-            with suppress(ConnectionError):
-                await writer.drain()
+                action = request.get("action") if isinstance(request, dict) else None
+                counts_as_activity = action != "daemon.status"
+                if counts_as_activity:
+                    self._last_activity = time.monotonic()
+                if isinstance(request, dict) and action in _CANCELLABLE_ACTIONS:
+                    response = await self._respond_cancellable(request, reader)
+                else:
+                    response = await self._respond(request)
+                stop = (
+                    response is not None
+                    and response["ok"]
+                    and action == "daemon.stop"
+                )
+            if response is not None:
+                writer.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
+                with suppress(ConnectionError):
+                    await writer.drain()
         finally:
             writer.close()
             with suppress(ConnectionError):
                 await writer.wait_closed()
             self._active -= 1
-            self._last_activity = time.monotonic()
+            if counts_as_activity:
+                self._last_activity = time.monotonic()
         if stop:
             self._stop.set()
 
@@ -542,9 +599,20 @@ class Daemon:
             self._unlink_state()
 
 
+def _acquire_daemon_lock(path: Path) -> IO[bytes] | None:
+    """Retry try_lock briefly so transient ipc.daemon_running() lock probes do not abort cold start."""
+    for attempt in range(_LOCK_RETRY_ATTEMPTS):
+        lock = try_lock(path)
+        if lock is not None:
+            return lock
+        if attempt + 1 < _LOCK_RETRY_ATTEMPTS:
+            time.sleep(_LOCK_RETRY_INTERVAL)
+    return None
+
+
 def main() -> int:
     """Run the daemon in the foreground; exits immediately if another daemon owns the state dir."""
-    lock = try_lock(state_dir() / LOCK_FILE)
+    lock = _acquire_daemon_lock(state_dir() / LOCK_FILE)
     if lock is None:
         return 0
     try:

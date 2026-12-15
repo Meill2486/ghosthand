@@ -7,20 +7,16 @@ import shlex
 from contextlib import suppress
 from pathlib import PurePosixPath
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import anyio
 import asyncssh
 from asyncssh.constants import FILEXFER_TYPE_DIRECTORY, FILEXFER_TYPE_REGULAR
 
-from .backend import RemoteConnection, RemoteFileSystem
+from .backend import ProjectContext, RemoteConnection, RemoteFileSystem
 from .errors import GhosthandError
 from .exec_output import OutputBuffer, PagedOutputBuffer, collect_streams
 from .remote_files import relative_path, resolve_path
-
-if TYPE_CHECKING:
-    from .project import SSHProject
-
 
 _SEARCH_BACKEND_UNAVAILABLE = 69  # EX_UNAVAILABLE
 _MAX_MATCH_TEXT = 500
@@ -77,7 +73,7 @@ case $? in 1) exit 0;; 0) exit 1;; *) exit 2;; esac
 
 
 async def run_command(
-    project: SSHProject,
+    project: ProjectContext,
     connection: RemoteConnection,
     command: str,
     cwd: PurePosixPath,
@@ -223,7 +219,7 @@ def with_exec_details(
 
 
 async def execute(
-    project: SSHProject,
+    project: ProjectContext,
     details: dict[str, Any],
     command: str,
     cwd: str,
@@ -286,7 +282,7 @@ def _truncate_match_text(text: str, pattern: str, *, partial_eof: bool = False) 
 
 
 async def search(
-    project: SSHProject,
+    project: ProjectContext,
     details: dict[str, Any],
     pattern: str,
     sub_path: str,

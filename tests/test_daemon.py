@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import socket
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, ClassVar
@@ -21,7 +22,7 @@ class FakeProject:
     """Stands in for SSHProject: records construction, close, and every ssh_* call."""
 
     instances: ClassVar[list["FakeProject"]] = []
-    behavior: ClassVar[dict[str, object]] = {}
+    behavior: ClassVar[dict[str, BaseException | asyncio.Event | Callable[..., Awaitable[Any]]]] = {}
 
     def __init__(self, settings, *, sudo_enabled=None):
         self.settings = settings
@@ -48,6 +49,8 @@ class FakeProject:
                 raise action
             if isinstance(action, asyncio.Event):
                 await action.wait()
+            elif callable(action):
+                return await action(**kwargs)
             return {"method": name, **kwargs}
 
         return method
@@ -433,19 +436,26 @@ async def test_status_reports_connected_idle_seconds_and_config_error(daemon_env
         def is_closed(self):
             return self._closed
 
-    async with running_daemon() as (_, state, _task):
+    async with running_daemon() as (daemon, state, _task):
         await send(state, project_request(project, "ls"))
         FakeProject.instances[0]._connection = FakeConn(closed=False)
+        daemon._last_activity -= 42.0
         status = (await send(state, {"action": "daemon.status"}))["result"]
-        assert isinstance(status["idle_seconds"], int) and status["idle_seconds"] >= 0
+        assert isinstance(status["idle_seconds"], int) and status["idle_seconds"] >= 42
         assert status["sessions"][0]["connected"] is True
         assert "config_error" not in status
 
         FakeProject.instances[0]._connection = FakeConn(closed=True)
         config.write_text("bogus_key = 1\n", encoding="utf-8")
         status = (await send(state, {"action": "daemon.status"}))["result"]
+        assert status["idle_seconds"] >= 42
         assert status["sessions"][0]["connected"] is False
         assert "bogus_key" in status["config_error"]
+
+        config.write_text("", encoding="utf-8")
+        await send(state, project_request(project, "ls"))
+        status = (await send(state, {"action": "daemon.status"}))["result"]
+        assert status["idle_seconds"] < 5
 
 
 async def test_reload_validates_config_before_closing_sessions(daemon_env):
@@ -629,3 +639,146 @@ def test_write_state_retries_permission_error_and_cleans_temp(daemon_env, monkey
         daemon_module._write_state({"pid": 1, "port": 1234, "token": "def"})
     tmp_files = list(ipc.state_dir().glob("*.tmp"))
     assert tmp_files == []
+
+
+@pytest.mark.parametrize(
+    ("action", "method_name", "params"),
+    [
+        ("sudo", "ssh_sudo_exec", {"argv": ["/usr/bin/id"]}),
+        ("exec", "ssh_exec", {"command": "sleep 60"}),
+    ],
+)
+async def test_client_disconnect_cancels_inflight_cancellable_request(
+    daemon_env, action, method_name, params
+):
+    project, _ = daemon_env
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def blocked(**_kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    FakeProject.behavior[method_name] = blocked
+    async with running_daemon() as (daemon, state, _task):
+        _reader, writer = await asyncio.open_connection("127.0.0.1", state["port"])
+        payload = {"token": state["token"], **project_request(project, action, **params)}
+        writer.write(json.dumps(payload).encode() + b"\n")
+        await writer.drain()
+        await asyncio.wait_for(started.wait(), 2)
+
+        writer.close()
+        await writer.wait_closed()
+
+        await asyncio.wait_for(cancelled.wait(), 2)
+        status = await send(state, {"action": "daemon.status"})
+        assert status["ok"] is True
+        assert daemon._active == 0
+
+
+@pytest.mark.parametrize(
+    ("action", "method_name", "params"),
+    [
+        ("write", "ssh_write_file", {"rel_path": "a.txt", "content": "hi"}),
+        ("job_start", "ssh_job_start", {"command": "long-job"}),
+    ],
+)
+async def test_client_disconnect_does_not_cancel_mutating_actions(
+    daemon_env, action, method_name, params
+):
+    project, _ = daemon_env
+    assert {"write", "patch", "job_start", "job_kill", "job_prune"}.isdisjoint(
+        daemon_module._CANCELLABLE_ACTIONS
+    )
+    started = asyncio.Event()
+    allow_finish = asyncio.Event()
+    finished = asyncio.Event()
+    was_cancelled = False
+
+    async def slow_mutation(**kwargs):
+        nonlocal was_cancelled
+        started.set()
+        try:
+            await allow_finish.wait()
+        except asyncio.CancelledError:
+            was_cancelled = True
+            raise
+        finished.set()
+        return {"method": method_name, **kwargs}
+
+    FakeProject.behavior[method_name] = slow_mutation
+    async with running_daemon() as (_, state, _task):
+        _reader, writer = await asyncio.open_connection("127.0.0.1", state["port"])
+        payload = {"token": state["token"], **project_request(project, action, **params)}
+        writer.write(json.dumps(payload).encode() + b"\n")
+        await writer.drain()
+        await asyncio.wait_for(started.wait(), 2)
+
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.sleep(0.05)
+        assert not was_cancelled
+        assert not finished.is_set()
+
+        allow_finish.set()
+        await asyncio.wait_for(finished.wait(), 2)
+        assert not was_cancelled
+        assert (await send(state, {"action": "daemon.status"}))["ok"] is True
+
+
+async def test_status_polling_does_not_reset_idle_timeout(daemon_env):
+    _, config = daemon_env
+    config.write_text("idle_timeout_seconds = 1\n", encoding="utf-8")
+    polls = 0
+    async with running_daemon() as (_, state, task):
+        for _ in range(25):
+            if task.done():
+                break
+            try:
+                reply = await send(state, {"action": "daemon.status"})
+            except (OSError, ValueError):
+                break
+            assert reply["ok"] is True
+            polls += 1
+            await asyncio.sleep(0.15)
+        await asyncio.wait_for(asyncio.shield(task), 4)
+    assert polls >= 2
+
+
+def test_main_retries_transient_lock_probe_and_exits_when_held(daemon_env, monkeypatch):
+    real_try_lock = ipc.try_lock
+    attempts = {"n": 0}
+    sleeps: list[float] = []
+    served: list[bool] = []
+
+    def transient_lock(path):
+        attempts["n"] += 1
+        if attempts["n"] <= 3:
+            return None
+        return real_try_lock(path)
+
+    def fake_run(coroutine):
+        coroutine.close()
+        served.append(ipc.daemon_running())
+
+    monkeypatch.setattr(daemon_module, "try_lock", transient_lock)
+    monkeypatch.setattr(daemon_module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(daemon_module.asyncio, "run", fake_run)
+
+    assert daemon_module.main() == 0
+    assert attempts["n"] == 4
+    assert len(sleeps) == 3
+    assert served == [True]
+    assert not ipc.daemon_running()
+
+    sleeps.clear()
+    monkeypatch.setattr(daemon_module, "try_lock", lambda _path: None)
+    monkeypatch.setattr(
+        daemon_module.asyncio, "run", lambda _coro: pytest.fail("must not serve")
+    )
+    assert daemon_module.main() == 0
+    assert len(sleeps) == daemon_module._LOCK_RETRY_ATTEMPTS - 1

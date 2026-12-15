@@ -354,7 +354,7 @@ async def test_wsl_sudo_non_root_and_root_branches(
     words = shlex.split(launched_commands[0])
     if uid != 0:
         assert "/usr/bin/sudo" in words
-        assert "/bin/dash" in words
+        assert "/bin/sh" in words
         assert len(writes) == 2
     else:
         assert "/usr/bin/sudo" not in words

@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable
-from typing import Any, Protocol
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    from .exec_output import OutputCache
+    from .settings import Settings
+
+T = TypeVar("T")
 
 
 class FileAttrs(Protocol):
@@ -141,3 +150,45 @@ class RemoteConnection(Protocol):
         *args: Any,
         **kwargs: Any,
     ) -> Awaitable[CompletedProcess]: ...
+
+
+class ProjectContext(Protocol):
+    """Structural contract for project state and session helpers used by remote operations."""
+
+    @property
+    def settings(self) -> Settings: ...
+
+    @property
+    def outputs(self) -> OutputCache: ...
+
+    @property
+    def sudo_enabled(self) -> bool: ...
+
+    @property
+    def _write_lock(self) -> asyncio.Lock: ...
+
+    @property
+    def _sudo_slot(self) -> asyncio.Lock: ...
+
+    @property
+    def _exec_slots(self) -> asyncio.Semaphore: ...
+
+    @property
+    def _job_logs(self) -> dict[str, bytes]: ...
+
+    @property
+    def _resolved_wsl(self) -> tuple[str, str, int] | None: ...
+
+    def _session(
+        self,
+    ) -> AbstractAsyncContextManager[
+        tuple[RemoteConnection, RemoteFileSystem, PurePosixPath]
+    ]: ...
+
+    def _run_idempotent(
+        self,
+        operation: Callable[
+            [RemoteConnection, RemoteFileSystem, PurePosixPath],
+            Awaitable[T],
+        ],
+    ) -> Awaitable[T]: ...

@@ -8,17 +8,13 @@ import math
 import re
 import shlex
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from .backend import RemoteConnection, RemoteFileSystem
+from .backend import ProjectContext, RemoteConnection, RemoteFileSystem
 from .errors import GhosthandError
 from .exec_output import OUTPUT_PAGE_CHARS, RedactedOutputBuffer
 from .linux_job import LOG_LIMIT
 from .remote_files import relative_path, resolve_path
-
-if TYPE_CHECKING:
-    from .project import SSHProject
-
 
 _JOB_BOOTSTRAP_CMD = "python3 -I -c " + shlex.quote(
     "import sys; s=sys.stdin.read(int(sys.stdin.readline())); "
@@ -58,7 +54,7 @@ async def _run_helper(
 
 
 async def perform(
-    project: SSHProject,
+    project: ProjectContext,
     details: dict[str, Any],
     action: str,
     job_id: str,
@@ -178,7 +174,7 @@ async def perform(
 
 
 async def list_jobs(
-    project: SSHProject,
+    project: ProjectContext,
     details: dict[str, Any],
     *,
     max_results: int = 50,
@@ -221,7 +217,7 @@ async def list_jobs(
 
 
 async def prune_jobs(
-    project: SSHProject,
+    project: ProjectContext,
     details: dict[str, Any],
     *,
     keep: int | None = None,

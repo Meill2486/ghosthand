@@ -12,9 +12,10 @@ from contextlib import aclosing, suppress
 from hashlib import sha256
 from pathlib import PurePosixPath
 from stat import S_IMODE
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import Annotated, Any, cast
 from uuid import uuid4
 
+import anyio
 import asyncssh
 from asyncssh.constants import (
     FILEXFER_TYPE_DIRECTORY,
@@ -24,7 +25,13 @@ from asyncssh.constants import (
 from pydantic import ConfigDict, Field, with_config
 from typing_extensions import TypedDict
 
-from .backend import DirEntry, RemoteConnection, RemoteFile, RemoteFileSystem
+from .backend import (
+    DirEntry,
+    ProjectContext,
+    RemoteConnection,
+    RemoteFile,
+    RemoteFileSystem,
+)
 from .errors import (
     EXISTS_ERRORS,
     FS_ERRORS,
@@ -32,10 +39,6 @@ from .errors import (
     UNSUPPORTED_ERRORS,
     GhosthandError,
 )
-
-if TYPE_CHECKING:
-    from .project import SSHProject
-
 
 _DIRECTORY_ENTRY_TYPES = {
     FILEXFER_TYPE_DIRECTORY: "directory",
@@ -201,7 +204,7 @@ async def _ensure_parent_dir(
 
 
 async def list_directory(
-    project: SSHProject,
+    project: ProjectContext,
     details: dict[str, Any],
     rel_path: str,
     max_entries: int,
@@ -291,7 +294,7 @@ async def list_directory(
 
 
 async def read_file(
-    project: SSHProject,
+    project: ProjectContext,
     details: dict[str, Any],
     rel_path: str,
     start_line: int,
@@ -413,7 +416,7 @@ def _apply_patch(
 
 
 async def update_file(
-    project: SSHProject,
+    project: ProjectContext,
     details: dict[str, Any],
     rel_path: str,
     content: bytes | list[TextEdit],
@@ -448,8 +451,18 @@ async def update_file(
     # Serialize in-process writes; external writers are caught by expected_sha256 or create_only.
     async with project._write_lock, project._session() as (_, sftp, root):
         details["path"] = str(root / path)
-        if isinstance(content, bytes):
+        if isinstance(content, bytes) and expected_sha256 is None:
             parent = await _ensure_parent_dir(sftp, root, path.parent)
+        elif isinstance(content, bytes):
+            # Optimistic-locked writes target an existing file; never create parent directories on a missing path.
+            try:
+                parent = await resolve_path(sftp, root, path.parent)
+            except MISSING_PATH:
+                raise GhosthandError(
+                    "SHA256_CONFLICT",
+                    "SHA-256 conflict: destination has changed or is missing",
+                    current_sha256=None,
+                ) from None
         else:
             parent = await resolve_path(sftp, root, path.parent)
         destination = str(parent / path.name)
@@ -558,7 +571,8 @@ async def update_file(
             created = atomic_method == "hardlink"
         finally:
             if created:
-                with suppress(*FS_ERRORS):
+                # Shield temp cleanup so task cancellation after staging does not orphan remote .tmp files.
+                with anyio.move_on_after(3, shield=True), suppress(*FS_ERRORS):
                     await sftp.remove(temporary)
 
     return {

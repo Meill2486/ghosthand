@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 from unittest.mock import Mock
 
+import anyio
 import asyncssh
 import pytest
 from asyncssh.constants import (
@@ -304,6 +305,88 @@ async def test_new_file_creates_missing_parent_dirs_and_uses_rename(
     assert result["atomic_method"] == "rename"
 
 
+@pytest.mark.parametrize("realpath_accepts_missing", [False, True])
+async def test_expected_sha256_write_with_missing_parent_never_creates_dirs(
+    remote, realpath_accepts_missing, remote_root
+):
+    project, _, _, sftp = remote
+
+    async def realpath(path):
+        if not realpath_accepts_missing and path != remote_root:
+            raise asyncssh.SFTPNoSuchFile("missing")
+        return path
+
+    sftp.realpath.side_effect = realpath
+    sftp.lstat.side_effect = asyncssh.SFTPNoSuchFile("missing")
+
+    with pytest.raises(GhosthandError, match="SHA-256 conflict") as error:
+        await project.ssh_write_file(
+            "missing_dir/sub/file.txt", "hello", expected_sha256="a" * 64
+        )
+    assert error.value.error_code == "SHA256_CONFLICT"
+    assert error.value.details["current_sha256"] is None
+    assert error.value.details["path"] == f"{remote_root}/missing_dir/sub/file.txt"
+    sftp.mkdir.assert_not_called()
+    sftp.open.assert_not_called()
+
+
+@pytest.mark.parametrize("patch", [False, True])
+@pytest.mark.parametrize("phase", ["stage", "rename"])
+async def test_cancelled_update_shields_temp_cleanup_and_propagates_cancellation(
+    remote, mock_files, patch, phase
+):
+    project, _, _, sftp = remote
+    events, writer = mock_files(sftp, b"old")
+    blocked = asyncio.Event()
+    removed: list[str] = []
+
+    async def hang(*_args):
+        blocked.set()
+        await asyncio.Future()
+
+    async def async_remove(path: str) -> None:
+        await asyncio.sleep(0)
+        removed.append(path)
+
+    if phase == "stage":
+        writer.write.side_effect = hang
+    else:
+        sftp.posix_rename.side_effect = hang
+    sftp.remove.side_effect = async_remove
+
+    scope = anyio.CancelScope()
+    propagated = False
+
+    async def run() -> None:
+        nonlocal propagated
+        with scope:
+            try:
+                expected = sha256(b"old").hexdigest()
+                if patch:
+                    await project.ssh_patch_file(
+                        "file",
+                        [{"old_text": "old", "new_text": "new"}],
+                        expected,
+                    )
+                else:
+                    await project.ssh_write_file("file", "new", expected)
+            except asyncio.CancelledError:
+                propagated = True
+                raise
+
+    task = asyncio.create_task(run())
+    await blocked.wait()
+    scope.cancel()
+    await task
+
+    temporary = events.open.call_args.args[0]
+    assert PurePosixPath(temporary).name.startswith(".ssh-mcp-")
+    assert propagated is True
+    assert scope.cancelled_caught is True
+    assert removed == [temporary]
+    sftp.remove.assert_awaited_once_with(temporary)
+
+
 async def test_short_write_cleans_temp_without_replacing_destination(
     remote, mock_files
 ):
@@ -345,7 +428,7 @@ async def test_write_rejects_destination_symlink(remote):
 @pytest.mark.parametrize(
     ("original", "old", "code", "match_count"),
     [
-        (b"start aaa", "aa", "PATCH_MATCH_FAILED", 2),
+        (b"start zzz", "zz", "PATCH_MATCH_FAILED", 2),
         (b"start", "secret_missing_needle", "PATCH_MATCH_FAILED", 0),
         (b"start\x00bin", "secret_bin_needle", "BINARY_FILE", None),
         (b"start\xff", "secret_utf8_needle", "NON_UTF8_FILE", None),

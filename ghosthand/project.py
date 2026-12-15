@@ -7,7 +7,6 @@ import logging
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from functools import cached_property
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, TypeVar
 from uuid import uuid4
@@ -42,6 +41,8 @@ class SSHProject:
     def __init__(
         self, settings: Settings | None = None, *, sudo_enabled: bool | None = None
     ):
+        self._settings: Settings | None = None
+        self._slots: asyncio.Semaphore | None = None
         if settings is not None:
             self.settings = settings
         # Lock order: _write_lock / _sudo_slot -> _connection_lock (never acquire in reverse).
@@ -65,13 +66,24 @@ class SSHProject:
         # Bounded (8-entry) append-only raw log prefix cache shared across ssh_job_status polls.
         self._job_logs: dict[str, bytes] = {}
 
-    @cached_property
+    @property
     def settings(self) -> Settings:
-        return Settings.from_env()
+        if self._settings is None:
+            cfg = Settings.from_env()
+            self._settings = cfg
+            self.__dict__["settings"] = cfg
+        return self._settings
 
-    @cached_property
+    @settings.setter
+    def settings(self, value: Settings) -> None:
+        self._settings = value
+        self.__dict__["settings"] = value
+
+    @property
     def _exec_slots(self) -> asyncio.Semaphore:
-        return asyncio.Semaphore(self.settings.max_concurrent_exec)
+        if self._slots is None:
+            self._slots = asyncio.Semaphore(self.settings.max_concurrent_exec)
+        return self._slots
 
     def _effective_target(self, cfg: Settings | None = None) -> str | None:
         # Inspect __dict__ to avoid triggering lazy Settings.from_env() during error formatting.

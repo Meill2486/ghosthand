@@ -188,6 +188,11 @@ def test_search_no_matches_and_backend_failure(monkeypatch, capsys):
     assert captured.out == ""
     assert "rg: bad" in captured.err
 
+    assert cli.main(["search", "zzz", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == fake.results["search"]
+    assert captured.err == ""
+
     # Output-limit truncation does not print "(no matches)" and guides narrowing sub_path/pattern.
     fake.results["search"] = {
         "matches": [],
@@ -607,17 +612,43 @@ def test_read_default_window_eol_and_resume_footer(monkeypatch, capsys):
 
     fake.results["read"] = {
         "path": "/srv/app/lf.py",
-        "content": "partial-line",
+        "content": "line5\npartial-line",
         "end_line": 10,
         "total_lines": 100,
         "eol": "lf",
         "sha256": SHA,
         "content_truncated": True,
     }
-    assert cli.main(["read", "lf.py", "--start-line", "10"]) == 0
+    assert cli.main(["read", "lf.py", "--start-line", "5"]) == 0
     out = capsys.readouterr().out.splitlines()
     assert "eol=" not in out[0]
     assert "continue with --start-line 10" in out[-1]
+
+
+def test_read_single_oversized_line_truncation_hint(monkeypatch, capsys):
+    FakeRequest(
+        monkeypatch,
+        {
+            "read": {
+                "path": "/srv/app/app.min.js",
+                "content": "var a=1;" * 100,
+                "end_line": 1,
+                "total_lines": 5,
+                "eol": "lf",
+                "sha256": SHA,
+                "content_truncated": True,
+            }
+        },
+    )
+    assert cli.main(["read", "app.min.js", "--start-line", "1"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == f"# path=/srv/app/app.min.js lines=1-1 (truncated) total_lines=5 sha256={SHA}"
+    hint = out[-1]
+    assert (
+        hint
+        == "[content truncated at output limit; line 1 exceeds output limit; skip with --start-line 2 or slice with ghosthand exec]"
+    )
+    assert "--start-line 1" not in hint
 
 
 def test_leading_dash_values_for_patch_and_write(monkeypatch, capsys):

@@ -11,19 +11,17 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import uuid4
 
 import anyio
 
 from . import sudo_prompt
+from .backend import ProjectContext
 from .errors import RECONNECT_ERRORS, GhosthandError
 from .exec_output import TerminalOutputBuffer, collect_streams
 from .remote_exec import with_exec_details
 from .remote_files import relative_path, resolve_path
-
-if TYPE_CHECKING:
-    from .project import SSHProject
 
 
 async def _approve_sudo(review: dict[str, Any]) -> bytes:
@@ -84,7 +82,7 @@ async def _approve_sudo(review: dict[str, Any]) -> bytes:
 
 
 async def execute(
-    project: SSHProject,
+    project: ProjectContext,
     details: dict[str, Any],
     argv: list[str],
     cwd: str,
@@ -164,7 +162,7 @@ async def execute(
                     "-u",
                     "root",
                     "--",
-                    "/bin/dash",
+                    "/bin/sh",
                     "-c",
                     gate,
                     "ghosthand",
