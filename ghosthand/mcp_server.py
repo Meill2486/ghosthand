@@ -109,7 +109,7 @@ def _summarize_result(name: str, payload: dict[str, Any]) -> str:
 class GhosthandMCP(FastMCP):
     def __init__(self, project: SSHProject, **kwargs: Any):
         self.project = project
-        super().__init__("ghosthand-mcp", **kwargs)
+        super().__init__("ghosthand", **kwargs)
 
     async def call_tool(self, name: str, arguments: dict[str, Any]):  # pyright: ignore[reportIncompatibleMethodOverride]
         try:

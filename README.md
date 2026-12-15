@@ -1,4 +1,4 @@
-# ghosthand-mcp
+# ghosthand
 
 English | [简体中文](README.zh-CN.md)
 
@@ -159,16 +159,16 @@ Sudo is enabled for a project only if `enable_sudo = true` or its root matches `
 
 ## MCP Server (Compatible Mode)
 
-The original MCP server stays fully supported in parallel. Configure `ghosthand-mcp` globally in your MCP client; when the client launches the server with the project folder as `cwd`, configuration is loaded lazily from that project's `.ghosthand.env` (or `.env`) on the first tool call—normal local projects initialize cleanly without SSH settings.
+The original MCP server stays fully supported in parallel. Configure `ghosthand` globally in your MCP client; when the client launches the server with the project folder as `cwd`, configuration is loaded lazily from that project's `.ghosthand.env` (or `.env`) on the first tool call—normal local projects initialize cleanly without SSH settings.
 
 Standard `mcpServers` JSON:
 
 ```json
 {
   "mcpServers": {
-    "ghosthand-mcp": {
-      "command": "D:/ghosthand-mcp/.venv/Scripts/python.exe",
-      "args": ["D:/ghosthand-mcp/server.py"]
+    "ghosthand": {
+      "command": "D:/ghosthand/.venv/Scripts/python.exe",
+      "args": ["D:/ghosthand/server.py"]
     }
   }
 }
@@ -177,9 +177,9 @@ Standard `mcpServers` JSON:
 Codex CLI (`~/.codex/config.toml`):
 
 ```toml
-[mcp_servers.ghosthand_mcp]
-command = "D:/ghosthand-mcp/.venv/Scripts/python.exe"
-args = ["D:/ghosthand-mcp/server.py"]
+[mcp_servers.ghosthand]
+command = "D:/ghosthand/.venv/Scripts/python.exe"
+args = ["D:/ghosthand/server.py"]
 ```
 
 Static client-level `env` can also be added directly if you only target a single host.

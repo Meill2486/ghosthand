@@ -31,7 +31,7 @@ from .settings import Settings
 from .ssh_config import Endpoint
 from .wsl_backend import open_wsl_session
 
-logger = logging.getLogger("ghosthand-mcp")
+logger = logging.getLogger("ghosthand")
 
 T = TypeVar("T")
 

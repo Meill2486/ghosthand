@@ -1,1 +1,1 @@
-"""AsyncSSH tools for the Ghosthand MCP server."""
+"""Lightweight AsyncSSH and WSL toolkit (CLI, local daemon, and MCP server) for remote Linux hosts."""

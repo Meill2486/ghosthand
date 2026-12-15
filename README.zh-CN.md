@@ -1,4 +1,4 @@
-# ghosthand-mcp
+# ghosthand
 
 [English](README.md) | 简体中文
 
@@ -166,9 +166,9 @@ idle_timeout_seconds = 1200
 ```json
 {
   "mcpServers": {
-    "ghosthand-mcp": {
-      "command": "D:/ghosthand-mcp/.venv/Scripts/python.exe",
-      "args": ["D:/ghosthand-mcp/server.py"]
+    "ghosthand": {
+      "command": "D:/ghosthand/.venv/Scripts/python.exe",
+      "args": ["D:/ghosthand/server.py"]
     }
   }
 }
@@ -177,9 +177,9 @@ idle_timeout_seconds = 1200
 Codex CLI（`~/.codex/config.toml`）：
 
 ```toml
-[mcp_servers.ghosthand_mcp]
-command = "D:/ghosthand-mcp/.venv/Scripts/python.exe"
-args = ["D:/ghosthand-mcp/server.py"]
+[mcp_servers.ghosthand]
+command = "D:/ghosthand/.venv/Scripts/python.exe"
+args = ["D:/ghosthand/server.py"]
 ```
 
 如果只固定连接单一目标，也可以直接在客户端配置块中写静态 `env`。

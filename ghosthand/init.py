@@ -126,7 +126,7 @@ def init_project(
     skip_existing: bool = False,
     no_gitignore: bool = False,
 ) -> InitResult:
-    """Render and write ghosthand-mcp project files into target_dir."""
+    """Render and write ghosthand project files into target_dir."""
     if mode not in ("ssh", "wsl"):
         raise ValueError(f"Unsupported mode: {mode}")
     if force and skip_existing:

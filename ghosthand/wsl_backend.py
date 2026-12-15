@@ -24,7 +24,7 @@ import anyio
 from .errors import GhosthandError
 from .settings import Settings
 
-logger = logging.getLogger("ghosthand-mcp")
+logger = logging.getLogger("ghosthand")
 
 # Wire frame: [u32be meta_len][utf8 json meta][u32be payload_len][raw payload].
 _HEADER = struct.Struct(">I")
