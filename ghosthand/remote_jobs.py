@@ -103,10 +103,11 @@ async def perform(
     ) -> dict[str, Any]:
         request = {"action": action, "job_id": job_id, "root": str(root)}
         if action == "start":
+            details["cwd"] = str(root / path)
             directory = await resolve_path(sftp, root, path)
+            details["cwd"] = str(directory)
             if not await sftp.isdir(str(directory)):
                 raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")
-            details["cwd"] = str(directory)
             request.update(command=command, cwd=str(directory))
         result = await _run_helper(connection, request)
         if result.get("error"):
@@ -214,9 +215,9 @@ async def list_jobs(
                 redactor = RedactedOutputBuffer(max(len(cmd) * 4, 256))
                 redactor.append(cmd, final=True)
                 job["command"] = redactor.display()
-        return result
+        return {**details, **result}
 
-    return {**details, **await project._run_idempotent(_op)}
+    return await project._run_idempotent(_op)
 
 
 async def prune_jobs(

@@ -24,9 +24,31 @@ if TYPE_CHECKING:
 
 _SEARCH_BACKEND_UNAVAILABLE = 69  # EX_UNAVAILABLE
 _MAX_MATCH_TEXT = 500
+_TRUNCATED_PREFIX = "...[truncated] "
 _TRUNCATED_SUFFIX = " ...[truncated]"
-_GIT_GREP_AWK_CAP = shlex.quote(
-    r'{ if (length($0) > 650) printf "%s ...[truncated]\n", substr($0, 1, 650); else print }'
+# POSIX awk filter (gawk/mawk compatible) that separates the NUL/colon header from
+# match text and keeps a match-centered window of _MAX_MATCH_TEXT chars on the remote host.
+_SEARCH_AWK_WINDOW = shlex.quote(
+    " ".join(
+        (
+            'BEGIN { nul = "\\0"; pat = ENVIRON["GHOSTHAND_PATTERN"]; plen = length(pat);',
+            f'max = {_MAX_MATCH_TEXT}; pre = "{_TRUNCATED_PREFIX}"; suf = "{_TRUNCATED_SUFFIX}" }}',
+            "{ p1 = index($0, nul); if (!p1) { print; next }",
+            'rest = substr($0, p1 + 1); pn = index(rest, nul); pc = index(rest, ":");',
+            "p2 = (pn && (!pc || pn < pc)) ? pn : pc; if (!p2) { print; next }",
+            "hdr = substr($0, 1, p1 + p2); txt = substr(rest, p2 + 1); n = length(txt);",
+            'if (n > 0 && substr(txt, n, 1) == "\\r") { txt = substr(txt, 1, n - 1); n-- }',
+            'if (n <= max) { printf "%s%s\\n", hdr, txt; next }',
+            "pos = (plen > 0) ? index(txt, pat) : 0;",
+            "if (!pos) start = 1;",
+            "else if (plen >= max) start = pos;",
+            "else { start = pos - int((max - plen) / 2);",
+            "if (start < 1) start = 1; if (start > n - max + 1) start = n - max + 1 }",
+            "win = substr(txt, start, max);",
+            'out = (start > 1 ? pre : "") win (start + max - 1 < n ? suf : "");',
+            'printf "%s%s\\n", hdr, out }',
+        )
+    )
 )
 # Exit codes: 0 = group gone, 1 = still live after SIGTERM+SIGKILL, 2 = ps/probe failed.
 _CANCEL_GROUP = """
@@ -224,6 +246,45 @@ async def execute(
     return with_exec_details(result, details)
 
 
+def _wrap_search_window(producer: str, needle: str) -> str:
+    # Truncate long matching lines around the match on the remote host while preserving
+    # the producer's POSIX exit status (0/1/2) without bash pipefail.
+    return (
+        f"exec 3>&1; rc=$( ({{ {producer}; echo $? >&4; }} | "
+        f"GHOSTHAND_PATTERN={needle} awk {_SEARCH_AWK_WINDOW} >&3) 4>&1 ); "
+        'exit "$rc"'
+    )
+
+
+def _truncate_match_text(text: str, pattern: str, *, partial_eof: bool = False) -> str:
+    text = text.removesuffix("\r")
+    has_left = text.startswith(_TRUNCATED_PREFIX)
+    if has_left:
+        text = text[len(_TRUNCATED_PREFIX) :]
+    has_right = text.endswith(_TRUNCATED_SUFFIX)
+    if has_right:
+        text = text[: -len(_TRUNCATED_SUFFIX)]
+    if len(text) > _MAX_MATCH_TEXT:
+        n = len(text)
+        idx = text.find(pattern) if pattern else -1
+        if idx < 0:
+            start = 0
+        elif len(pattern) >= _MAX_MATCH_TEXT:
+            start = idx
+        else:
+            start = idx - (_MAX_MATCH_TEXT - len(pattern)) // 2
+            start = max(0, min(start, n - _MAX_MATCH_TEXT))
+        end = start + _MAX_MATCH_TEXT
+        has_left = has_left or start > 0
+        has_right = has_right or end < n
+        text = text[start:end]
+    if partial_eof:
+        has_right = True
+    prefix = _TRUNCATED_PREFIX if has_left else ""
+    suffix = _TRUNCATED_SUFFIX if has_right else ""
+    return f"{prefix}{text}{suffix}"
+
+
 async def search(
     project: SSHProject,
     details: dict[str, Any],
@@ -260,12 +321,9 @@ async def search(
         )
         hidden = " --hidden" if effective_hidden else ""
         rg_opts = f"--no-require-git{hidden}"
-        rg = (
-            "rg --no-config --color=never --null -n -H -F "
-            "--max-columns 500 --max-columns-preview"
-        )
+        rg = "rg --no-config --color=never --null -n -H -F"
         if rel == PurePosixPath("."):
-            rg_command = f"{rg} {rg_opts} -- {needle} ."
+            rg_producer = f"{rg} {rg_opts} -- {needle} ."
         else:
             # Explicit rg paths bypass ignore rules. Filter root's eligible file list first.
             scope = shlex.quote(f"./{rel}")
@@ -276,10 +334,11 @@ async def search(
             batch = shlex.quote(
                 f'pattern=$1; shift; {rg} -- "$pattern" "$@"; [ "$?" -le 1 ]'
             )
-            rg_command = (
+            rg_producer = (
                 f"rg --no-config {rg_opts} --files -0 . | GHOSTHAND_SCOPE={scope} awk {select} | "
                 f"xargs -0 -r sh -c {batch} sh {needle}"
             )
+        rg_command = _wrap_search_window(rg_producer, needle)
         exclusions = (
             ""
             if effective_hidden
@@ -291,11 +350,7 @@ async def search(
             "git grep --no-index --exclude-standard --no-color --no-column "
             f"--null -n -F -I -e {needle} -- {literal_target}{exclusions}"
         )
-        # Cap minified lines via awk while preserving git grep's POSIX exit status (0/1/2) without bash pipefail.
-        git = (
-            f'exec 3>&1; rc=$( ({{ {git_grep}; echo $? >&4; }} | '
-            f'awk {_GIT_GREP_AWK_CAP} >&3) 4>&1 ); exit "$rc"'
-        )
+        git = _wrap_search_window(git_grep, needle)
         # Prefer Linux rg/git on WSL rather than Windows binaries on DrvFs PATH.
         clean_path = getattr(connection, "clean_path", None)
         path_setup = f"export PATH={shlex.quote(clean_path)}; " if clean_path else ""
@@ -335,19 +390,13 @@ async def search(
             and "\\" not in filename
             and "\ufffd" not in filename
         ):
-            text = text.removesuffix("\r")
-            already_truncated = text.endswith(_TRUNCATED_SUFFIX)
-            if already_truncated:
-                text = text[: -len(_TRUNCATED_SUFFIX)]
-            if len(text) > _MAX_MATCH_TEXT:
-                text = text[:_MAX_MATCH_TEXT] + _TRUNCATED_SUFFIX
-            elif already_truncated or partial_eof:
-                text += _TRUNCATED_SUFFIX
             matches.append(
                 {
                     "path": str(PurePosixPath(filename)),
                     "line": int(line),
-                    "text": text,
+                    "text": _truncate_match_text(
+                        text, pattern, partial_eof=partial_eof
+                    ),
                 }
             )
         if partial_eof:

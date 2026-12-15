@@ -15,7 +15,13 @@ from mcp.types import CallToolResult
 
 from ghosthand.mcp_server import create_server
 from ghosthand.project import SSHProject
-from ghosthand.remote_exec import run_command
+from ghosthand.remote_exec import (
+    _MAX_MATCH_TEXT,
+    _TRUNCATED_PREFIX,
+    _TRUNCATED_SUFFIX,
+    _truncate_match_text,
+    run_command,
+)
 from ghosthand.settings import OUTPUT_LIMIT, Settings
 
 
@@ -321,16 +327,85 @@ async def test_search_shell_backends(remote, linux_shell, tmp_path, backend):
     # Long minified line does not starve subsequent matches in the 20KB OutputBuffer.
     (tmp_path / "min").mkdir()
     (tmp_path / "min" / "01_bundle.min.js").write_text(
-        "var a='" + ("x" * 25_000) + "long_needle" + ("y" * 25_000) + "';\n",
+        "var a='" + ("x" * 25_000) + "long_needle" + ("y" * 25_000) + "';\r\n",
         encoding="utf-8",
+        newline="\n",
     )
     (tmp_path / "min" / "02_app.js").write_text(
-        "const x = 'long_needle';\n", encoding="utf-8"
+        "const x = 'long_needle';\n", encoding="utf-8", newline="\n"
     )
     long_res = await project.ssh_search("long_needle", "min")
-    paths = {m["path"] for m in long_res["matches"]}
-    assert paths == {"min/01_bundle.min.js", "min/02_app.js"}
-    assert all(len(m["text"]) <= 520 for m in long_res["matches"])
+    by_path = {m["path"]: m for m in long_res["matches"]}
+    assert set(by_path) == {"min/01_bundle.min.js", "min/02_app.js"}
+    bundle_text = by_path["min/01_bundle.min.js"]["text"]
+    assert "long_needle" in bundle_text
+    assert bundle_text.startswith(_TRUNCATED_PREFIX)
+    assert bundle_text.endswith(_TRUNCATED_SUFFIX)
+    assert "\r" not in bundle_text
+    assert len(bundle_text) <= 535
+    assert by_path["min/02_app.js"]["text"] == "const x = 'long_needle';"
+
+    # Match positions, special characters, overlong patterns, and long paths (> 200 chars).
+    (tmp_path / "win").mkdir()
+    (tmp_path / "win" / "start.txt").write_text(
+        "aa" + "edge_needle" + ("b" * 900) + "\r\n", encoding="utf-8", newline="\n"
+    )
+    (tmp_path / "win" / "end.txt").write_text(
+        ("c" * 900) + "edge_needle" + "dd\r\n", encoding="utf-8", newline="\n"
+    )
+    edge_res = await project.ssh_search("edge_needle", "win")
+    edge_by_path = {m["path"]: m["text"] for m in edge_res["matches"]}
+    start_text = edge_by_path["win/start.txt"]
+    assert "edge_needle" in start_text
+    assert not start_text.startswith(_TRUNCATED_PREFIX)
+    assert start_text.endswith(_TRUNCATED_SUFFIX)
+    assert "\r" not in start_text
+    assert len(start_text) == _MAX_MATCH_TEXT + len(_TRUNCATED_SUFFIX)
+    end_text = edge_by_path["win/end.txt"]
+    assert "edge_needle" in end_text
+    assert end_text.startswith(_TRUNCATED_PREFIX)
+    assert not end_text.endswith(_TRUNCATED_SUFFIX)
+    assert "\r" not in end_text
+    assert len(end_text) == len(_TRUNCATED_PREFIX) + _MAX_MATCH_TEXT
+
+    special_pat = r"""needle.*'"\$%s`"""
+    (tmp_path / "win" / "special.txt").write_text(
+        ("p" * 800) + special_pat + ("q" * 800) + "\n", encoding="utf-8"
+    )
+    special_res = await project.ssh_search(special_pat, "win")
+    assert len(special_res["matches"]) == 1
+    special_text = special_res["matches"][0]["text"]
+    assert special_pat in special_text
+    assert special_text.startswith(_TRUNCATED_PREFIX)
+    assert special_text.endswith(_TRUNCATED_SUFFIX)
+    assert len(special_text) == (
+        len(_TRUNCATED_PREFIX) + _MAX_MATCH_TEXT + len(_TRUNCATED_SUFFIX)
+    )
+
+    huge_pat = "H" * (_MAX_MATCH_TEXT + 120)
+    (tmp_path / "win" / "huge.txt").write_text(
+        ("m" * 200) + huge_pat + ("n" * 200) + "\n", encoding="utf-8"
+    )
+    huge_res = await project.ssh_search(huge_pat, "win")
+    assert huge_res["matches"] == [
+        {
+            "path": "win/huge.txt",
+            "line": 1,
+            "text": _TRUNCATED_PREFIX + huge_pat[:_MAX_MATCH_TEXT] + _TRUNCATED_SUFFIX,
+        }
+    ]
+
+    deep_dir = tmp_path / "longpath"
+    for idx in range(12):
+        deep_dir = deep_dir / f"segment_{idx:02d}_0123456789"
+    deep_dir.mkdir(parents=True)
+    deep_file = deep_dir / "exact_window.txt"
+    rel_deep = deep_file.relative_to(tmp_path).as_posix()
+    assert len(rel_deep) > 200
+    exact_500 = ("z" * (_MAX_MATCH_TEXT - len("path_needle"))) + "path_needle"
+    deep_file.write_text(exact_500 + "\n", encoding="utf-8")
+    deep_res = await project.ssh_search("path_needle", "longpath")
+    assert deep_res["matches"] == [{"path": rel_deep, "line": 1, "text": exact_500}]
 
 
 async def test_search_builds_literal_commands_and_limits_structured_matches(
@@ -347,6 +422,8 @@ async def test_search_builds_literal_commands_and_limits_structured_matches(
     command = shlex.split(connection.create_process.call_args.args[0])[-1]
     q_pattern = shlex.quote(pattern)
     assert "--no-require-git --hidden --files -0" in command
+    assert "--max-columns" not in command
+    assert f"GHOSTHAND_PATTERN={q_pattern}" in command
     assert f"--null -n -F -I -e {q_pattern} -- ':(literal){path}'" in command
     assert result["matches"] == [{"path": path, "line": 1, "text": "one:two"}]
     assert result["path"] == f"{remote_root}/{path}"
@@ -390,3 +467,249 @@ async def test_search_parses_partial_eof_when_truncated_and_caps_match_text(
     assert result["matches"][1]["line"] == 42
     assert result["matches"][1]["text"].endswith(" ...[truncated]")
     assert len(result["matches"][1]["text"]) == 500 + len(" ...[truncated]")
+
+
+def test_truncate_match_text_window_positions_and_special_patterns():
+    assert _truncate_match_text("hello needle\r", "needle") == "hello needle"
+    exact = ("a" * (_MAX_MATCH_TEXT - 6)) + "needle"
+    assert _truncate_match_text(exact + "\r", "needle") == exact
+
+    # Match near start: right-truncated only, full window budget used.
+    start_line = "xx" + "needle" + ("y" * 800) + "\r"
+    start_out = _truncate_match_text(start_line, "needle")
+    assert start_out == start_line[:_MAX_MATCH_TEXT] + _TRUNCATED_SUFFIX
+    assert not start_out.startswith(_TRUNCATED_PREFIX)
+    assert "needle" in start_out
+
+    # Match past char 500 in the middle: both sides truncated, centered, full budget used.
+    mid_line = ("a" * 700) + "needle" + ("b" * 700)
+    mid_out = _truncate_match_text(mid_line, "needle")
+    assert mid_out.startswith(_TRUNCATED_PREFIX)
+    assert mid_out.endswith(_TRUNCATED_SUFFIX)
+    mid_core = mid_out[len(_TRUNCATED_PREFIX) : -len(_TRUNCATED_SUFFIX)]
+    assert len(mid_core) == _MAX_MATCH_TEXT
+    assert mid_core == ("a" * 247) + "needle" + ("b" * 247)
+
+    # Match near end: left-truncated only, full window budget used.
+    end_line = ("a" * 800) + "needle" + "zz\r"
+    end_out = _truncate_match_text(end_line, "needle")
+    assert end_out.startswith(_TRUNCATED_PREFIX)
+    assert not end_out.endswith(_TRUNCATED_SUFFIX)
+    end_core = end_out[len(_TRUNCATED_PREFIX) :]
+    assert len(end_core) == _MAX_MATCH_TEXT
+    assert end_core.endswith("needlezz")
+
+    # Regex metacharacters and shell characters are matched literally.
+    special = r"""needle.*'"\$%s"""
+    special_line = ("l" * 650) + special + ("r" * 650)
+    special_out = _truncate_match_text(special_line, special)
+    assert special_out.startswith(_TRUNCATED_PREFIX)
+    assert special_out.endswith(_TRUNCATED_SUFFIX)
+    assert special in special_out
+    assert len(special_out) == len(_TRUNCATED_PREFIX) + _MAX_MATCH_TEXT + len(
+        _TRUNCATED_SUFFIX
+    )
+
+    # Pattern longer than _MAX_MATCH_TEXT starts at match position and takes _MAX_MATCH_TEXT chars.
+    long_pat = "P" * (_MAX_MATCH_TEXT + 80)
+    long_pat_line = ("a" * 120) + long_pat + ("b" * 120)
+    assert (
+        _truncate_match_text(long_pat_line, long_pat)
+        == _TRUNCATED_PREFIX + long_pat[:_MAX_MATCH_TEXT] + _TRUNCATED_SUFFIX
+    )
+    assert (
+        _truncate_match_text(long_pat + "tail", long_pat)
+        == long_pat[:_MAX_MATCH_TEXT] + _TRUNCATED_SUFFIX
+    )
+
+    # Defensive fallback when pattern is absent from text.
+    missing_out = _truncate_match_text("q" * 700, "absent")
+    assert missing_out == ("q" * _MAX_MATCH_TEXT) + _TRUNCATED_SUFFIX
+
+
+def test_truncate_match_text_no_duplicate_markers_and_partial_eof():
+    core = "x" * _MAX_MATCH_TEXT
+    left_only = _TRUNCATED_PREFIX + core
+    right_only = core + _TRUNCATED_SUFFIX
+    both = _TRUNCATED_PREFIX + core + _TRUNCATED_SUFFIX
+
+    assert _truncate_match_text(left_only, "x") == left_only
+    assert _truncate_match_text(right_only, "x") == right_only
+    assert _truncate_match_text(right_only + "\r", "x") == right_only
+    assert _truncate_match_text(both, "x") == both
+
+    # Partial EOF appends right marker once, never duplicating an existing right marker.
+    assert _truncate_match_text(right_only, "x", partial_eof=True) == right_only
+    assert _truncate_match_text(both, "x", partial_eof=True) == both
+    assert _truncate_match_text(left_only, "x", partial_eof=True) == both
+    assert _truncate_match_text("short", "short", partial_eof=True) == (
+        "short" + _TRUNCATED_SUFFIX
+    )
+
+    # Oversized partial EOF with match near the truncated tail keeps both markers.
+    tail_line = ("a" * 700) + "needle"
+    tail_out = _truncate_match_text(tail_line, "needle", partial_eof=True)
+    assert tail_out.startswith(_TRUNCATED_PREFIX)
+    assert tail_out.endswith(_TRUNCATED_SUFFIX)
+    assert "needle" in tail_out
+    assert tail_out.count("...[truncated]") == 2
+
+
+async def test_search_host_fallback_centers_window_and_preserves_long_paths(
+    remote, process
+):
+    project, _, connection, _ = remote
+    long_path = (
+        "/".join(f"dir_{i:02d}_0123456789" for i in range(12)) + "/bundle.min.js"
+    )
+    assert len(long_path) > 200
+    raw_output = (
+        # Raw un-windowed rg line (match past char 500)
+        f"{long_path}\x001:" + ("a" * 600) + "needle" + ("b" * 600) + "\r\n"
+        # Raw un-windowed git grep line with long path and exact 500-char text
+        f"{long_path}\x002\x00" + ("c" * 494) + "needle\n"
+        # Already both-side truncated line from remote awk (must not duplicate markers)
+        f"min.js\x003:{_TRUNCATED_PREFIX}"
+        + ("d" * 247)
+        + "needle"
+        + ("e" * 247)
+        + f"{_TRUNCATED_SUFFIX}\n"
+        # Partial EOF truncated by OutputBuffer after already-left-truncated remote text
+        f"tail.js\x004:{_TRUNCATED_PREFIX}" + ("f" * OUTPUT_LIMIT)
+    )
+    connection.create_process.side_effect = None
+    connection.create_process.return_value = process(raw_output)
+
+    result = await project.ssh_search("needle")
+    assert result["output_truncated"] is True
+    assert len(result["matches"]) == 4
+
+    m0, m1, m2, m3 = result["matches"]
+    assert m0["path"] == long_path
+    assert m0["line"] == 1
+    assert m0["text"] == (
+        _TRUNCATED_PREFIX + ("a" * 247) + "needle" + ("b" * 247) + _TRUNCATED_SUFFIX
+    )
+    assert m1 == {"path": long_path, "line": 2, "text": ("c" * 494) + "needle"}
+    assert m2["text"] == (
+        _TRUNCATED_PREFIX + ("d" * 247) + "needle" + ("e" * 247) + _TRUNCATED_SUFFIX
+    )
+    assert m2["text"].count("...[truncated]") == 2
+    assert m3["path"] == "tail.js"
+    assert m3["line"] == 4
+    assert m3["text"].startswith(_TRUNCATED_PREFIX)
+    assert m3["text"].endswith(_TRUNCATED_SUFFIX)
+    assert m3["text"].count("...[truncated]") == 2
+    assert len(m3["text"]) == (
+        len(_TRUNCATED_PREFIX) + _MAX_MATCH_TEXT + len(_TRUNCATED_SUFFIX)
+    )
+
+
+@pytest.mark.parametrize("awk_name", ["awk", "mawk"])
+async def test_search_rg_wrapper_window_and_exit_codes(
+    remote, linux_shell, tmp_path, awk_name
+):
+    spawn, cwd = linux_shell
+    project, _, connection, _ = remote
+    project.settings = Settings("local", "test", PurePosixPath(cwd), "unused")
+
+    check_awk = await spawn(f"command -v {awk_name}")
+    await check_awk.communicate()
+    if check_awk.returncode:
+        pytest.skip(f"{awk_name} not available in Linux shell")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    setup = await spawn(
+        "for tool in sh setsid xargs printf cat; do "
+        'ln -s "$(command -v "$tool")" "bin/$tool" || exit 1; done; '
+        f'ln -s "$(command -v {awk_name})" "bin/awk" || exit 1'
+    )
+    _, stderr = await setup.communicate()
+    assert setup.returncode == 0, stderr
+
+    # Stub rg that emits rg-formatted NUL/colon lines and configurable exit codes.
+    long_path = "/".join(f"d_{i:02d}_0123456789" for i in range(15)) + "/app.min.js"
+    assert len(long_path) > 200
+    (tmp_path / "stub_out").write_bytes(
+        f"./{long_path}\x007:".encode()
+        + (b"x" * 25_000)
+        + b"needle.*'\"$"
+        + (b"y" * 25_000)
+        + b"\r\n"
+        + f"./{long_path}\x008:".encode()
+        + (b"z" * (_MAX_MATCH_TEXT - len("needle.*'\"$")))
+        + b"needle.*'\"$\n"
+    )
+    (tmp_path / "stub_files").write_bytes(b"./sub/file.js\x00")
+    rg_stub = bin_dir / "rg"
+    rg_stub.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "--files" ]; then cat stub_files; exit 0; fi\n'
+        "done\n"
+        "mode=$(cat stub_mode)\n"
+        'if [ "$mode" = "match" ]; then cat stub_out; exit 0; fi\n'
+        'if [ "$mode" = "nomatch" ]; then exit 1; fi\n'
+        'printf "rg fatal error\\n" >&2; exit 2\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    chmod = await spawn("chmod +x bin/rg")
+    await chmod.communicate()
+    assert chmod.returncode == 0
+
+    async def spawn_stub(command):
+        return await spawn(
+            f"export PATH={shlex.quote(cwd + '/bin')} SHELL=/bin/sh; {command}"
+        )
+
+    local = shell_connection(spawn_stub)
+    connection.create_process.side_effect = local.create_process
+
+    # rel == "." branch: match (0), no-match (1), error (2)
+    (tmp_path / "stub_mode").write_text("match", encoding="utf-8")
+    res = await project.ssh_search("needle.*'\"$")
+    assert res["exit_code"] == 0
+    assert len(res["matches"]) == 2
+    assert res["matches"][0]["path"] == long_path
+    assert res["matches"][0]["line"] == 7
+    assert "needle.*'\"$" in res["matches"][0]["text"]
+    assert res["matches"][0]["text"].startswith(_TRUNCATED_PREFIX)
+    assert res["matches"][0]["text"].endswith(_TRUNCATED_SUFFIX)
+    assert "\r" not in res["matches"][0]["text"]
+    assert len(res["matches"][0]["text"]) == (
+        len(_TRUNCATED_PREFIX) + _MAX_MATCH_TEXT + len(_TRUNCATED_SUFFIX)
+    )
+    assert res["matches"][1] == {
+        "path": long_path,
+        "line": 8,
+        "text": ("z" * (_MAX_MATCH_TEXT - len("needle.*'\"$"))) + "needle.*'\"$",
+    }
+
+    (tmp_path / "stub_mode").write_text("nomatch", encoding="utf-8")
+    no_match = await project.ssh_search("needle.*'\"$")
+    assert no_match["exit_code"] == 1
+    assert no_match["matches"] == []
+
+    (tmp_path / "stub_mode").write_text("error", encoding="utf-8")
+    err = await project.ssh_search("needle.*'\"$")
+    assert err["exit_code"] == 2
+    assert "rg fatal error" in err["stderr"]
+
+    # rel != "." (xargs) branch: match (0), no-match (1), error (non-zero/non-1)
+    (tmp_path / "stub_mode").write_text("match", encoding="utf-8")
+    sub_res = await project.ssh_search("needle.*'\"$", "sub")
+    assert sub_res["exit_code"] == 0
+    assert len(sub_res["matches"]) == 2
+    assert "needle.*'\"$" in sub_res["matches"][0]["text"]
+
+    (tmp_path / "stub_mode").write_text("nomatch", encoding="utf-8")
+    sub_nomatch = await project.ssh_search("needle.*'\"$", "sub")
+    assert sub_nomatch["exit_code"] == 1
+    assert sub_nomatch["matches"] == []
+
+    (tmp_path / "stub_mode").write_text("error", encoding="utf-8")
+    sub_err = await project.ssh_search("needle.*'\"$", "sub")
+    assert sub_err["exit_code"] not in (0, 1)
+    assert "rg fatal error" in sub_err["stderr"]

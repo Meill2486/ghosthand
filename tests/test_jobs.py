@@ -175,7 +175,17 @@ async def test_start_rejects_realpath_escape(remote):
     )
     assert isinstance(reply, CallToolResult) and reply.structuredContent
     assert reply.structuredContent["error_code"] == "PATH_OUTSIDE_ROOT"
+    assert reply.structuredContent["details"]["cwd"] == "/workspace/link"
     connection.create_process.assert_not_called()
+
+    sftp.realpath.side_effect = ["/workspace/file.txt"]
+    sftp.isdir.side_effect = [False]
+    not_dir = await create_server(project).call_tool(
+        "ssh_job_start", {"command": "true", "cwd": "file.txt"}
+    )
+    assert isinstance(not_dir, CallToolResult) and not_dir.structuredContent
+    assert not_dir.structuredContent["error_code"] == "PATH_NOT_FOUND"
+    assert not_dir.structuredContent["details"]["cwd"] == "/workspace/file.txt"
 
 
 @pytest.mark.parametrize(
@@ -196,7 +206,7 @@ async def test_uncertain_delivery_includes_id_without_retry(remote, tool, args):
     connection.run.assert_awaited_once()
 
 
-async def test_job_list_redacts_commands_and_reconnects_once(remote):
+async def test_job_list_redacts_commands_and_reconnects_once(remote, remote_root):
     project, connect, connection, _ = remote
     payload = {
         "jobs": [
@@ -220,12 +230,13 @@ async def test_job_list_redacts_commands_and_reconnects_once(remote):
     result = await project.ssh_job_list(max_results=10, state="finished")
     assert connect.await_count == 2
     assert connection.run.await_count == 2
+    assert result["cwd"] == str(remote_root)
     assert result["total_jobs"] == 1
     assert "sk-secret-123" not in result["jobs"][0]["command"]
     assert "OPENAI_API_KEY=[REDACTED]" in result["jobs"][0]["command"]
 
 
-async def test_job_prune_evicts_log_cache_and_never_retries(remote):
+async def test_job_prune_evicts_log_cache_and_never_retries(remote, remote_root):
     project, connect, connection, _ = remote
     pruned_id = "d" * 32
     kept_id = "e" * 32
@@ -249,6 +260,7 @@ async def test_job_prune_evicts_log_cache_and_never_retries(remote):
     )()
     connection.run = AsyncMock(return_value=ok_reply)
     result = await project.ssh_job_prune(keep=1)
+    assert result["cwd"] == str(remote_root)
     assert result["pruned_job_ids"] == [pruned_id]
     assert f"/home/dev/.ghosthand-jobs/proj/{pruned_id}/log" not in project._job_logs
     assert f"/home/dev/.ghosthand-jobs/proj/{kept_id}/log" in project._job_logs
@@ -258,6 +270,7 @@ async def test_job_prune_evicts_log_cache_and_never_retries(remote):
     reply = await create_server(project).call_tool("ssh_job_prune", {"prune_all": True})
     assert isinstance(reply, CallToolResult) and reply.structuredContent
     assert reply.structuredContent["error_code"] == "CONNECTION_FAILED"
+    assert reply.structuredContent["details"]["cwd"] == str(remote_root)
     connection.run.assert_awaited_once()
 
 
