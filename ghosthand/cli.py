@@ -294,7 +294,20 @@ def _cmd_search(args: argparse.Namespace) -> int:
     # rg/grep convention: 0 = matches, 1 = none; anything else is a search failure.
     if result.get("exit_code") not in (0, 1):
         if not _wants_json(args):
-            _write_text(result.get("stderr") or "", stream=sys.stderr)
+            stderr = result.get("stderr") or ""
+            if stderr:
+                _write_text(stderr, stream=sys.stderr)
+            elif result.get("timed_out"):
+                print(
+                    f"ERROR [TIMEOUT]: Search timed out after {result.get('duration_ms')}ms "
+                    f"(process_state={result.get('process_state')})",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"ERROR [SEARCH_FAILED]: Search exited with code {result.get('exit_code')}",
+                    file=sys.stderr,
+                )
         return 1
     return 0
 
@@ -486,7 +499,12 @@ def _cmd_push(args: argparse.Namespace) -> int:
 
 def _cmd_exec(args: argparse.Namespace) -> int:
     result = _call(
-        args, "exec", command=_command_text(args), cwd=args.cwd, timeout=args.timeout
+        args,
+        "exec",
+        command=_command_text(args),
+        cwd=args.cwd,
+        timeout=args.timeout,
+        max_output_chars=args.max_output_chars,
     )
     if _wants_json(args):
         _print_json(result)
@@ -1012,6 +1030,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = add(commands, "exec", "Run a non-interactive shell command", _cmd_exec)
     sub.add_argument("--timeout", type=int, default=30, help="seconds (default: 30)")
+    sub.add_argument(
+        "--max-output-chars",
+        type=int,
+        default=None,
+        help="per-stream preview cap >= 100 (default/max: SSH_MAX_OUTPUT_CHARS)",
+    )
     add_command_input(sub)
 
     sub = add(commands, "output", "Page through truncated exec output", _cmd_output)

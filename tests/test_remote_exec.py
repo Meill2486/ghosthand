@@ -426,7 +426,7 @@ async def test_search_shell_backends(remote, linux_shell, tmp_path, backend):
     (tmp_path / "dir[1]" / "meta.py").write_text("token_333 eta\n", encoding="utf-8")
     (tmp_path / "dir[1]" / "meta.txt").write_text("token_444 theta\n", encoding="utf-8")
     (tmp_path / "pkg" / "long_case.txt").write_text(
-        ("x" * 700) + "MiXeD_CaSe_ToKeN" + ("y" * 700) + "\n", encoding="utf-8"
+        ("x" * 2200) + "MiXeD_CaSe_ToKeN" + ("y" * 2200) + "\n", encoding="utf-8"
     )
 
     sftp.stat.return_value.type = FILEXFER_TYPE_DIRECTORY
@@ -561,7 +561,15 @@ async def test_search_builds_literal_commands_and_limits_structured_matches(
     result = await project.ssh_search(pattern, path, max_results=1, include_hidden=True)
     command = shlex.split(connection.create_process.call_args.args[0])[-1]
     q_pattern = shlex.quote(pattern)
-    assert "--no-require-git --hidden --files -0" in command
+    assert (
+        "--no-require-git --hidden -g '!.git/' --max-depth 1 --files -0 ." in command
+    )
+    assert "xargs" not in command
+    assert f"GHOSTHAND_SCOPE=./{path}" in command
+    assert (
+        f"rg --no-config --color=never --null -n -H -F -- {q_pattern} ./{path}"
+        in command
+    )
     assert "--max-columns" not in command
     assert f"GHOSTHAND_PATTERN={q_pattern}" in command
     assert f"--null -n -F -I -e {q_pattern} -- ':(literal){path}'" in command
@@ -750,7 +758,7 @@ async def test_search_rg_wrapper_window_and_exit_codes(
     remote, linux_shell, tmp_path, awk_name
 ):
     spawn, cwd = linux_shell
-    project, _, connection, _ = remote
+    project, _, connection, sftp = remote
     project.settings = Settings("local", "test", PurePosixPath(cwd), "unused")
 
     check_awk = await spawn(f"command -v {awk_name}")
@@ -761,7 +769,7 @@ async def test_search_rg_wrapper_window_and_exit_codes(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     setup = await spawn(
-        "for tool in sh setsid xargs printf cat; do "
+        "for tool in sh setsid printf cat; do "
         'ln -s "$(command -v "$tool")" "bin/$tool" || exit 1; done; '
         f'ln -s "$(command -v {awk_name})" "bin/awk" || exit 1'
     )
@@ -782,11 +790,18 @@ async def test_search_rg_wrapper_window_and_exit_codes(
         + b"needle.*'\"$\n"
     )
     (tmp_path / "stub_files").write_bytes(b"./sub/file.js\x00")
+    (tmp_path / "stub_files_mode").write_text("ok", encoding="utf-8")
     rg_stub = bin_dir / "rg"
     rg_stub.write_text(
         "#!/bin/sh\n"
         'for arg in "$@"; do\n'
-        '  if [ "$arg" = "--files" ]; then cat stub_files; exit 0; fi\n'
+        '  if [ "$arg" = "--files" ]; then\n'
+        "    fmode=$(cat stub_files_mode)\n"
+        '    if [ "$fmode" = "error" ]; then printf "rg files fatal error\\n" >&2; exit 2; fi\n'
+        '    if [ "$fmode" = "found_error" ]; then cat stub_files; printf "rg files partial error\\n" >&2; exit 2; fi\n'
+        '    if [ "$fmode" = "empty" ]; then exit 1; fi\n'
+        "    cat stub_files; exit 0\n"
+        "  fi\n"
         "done\n"
         "mode=$(cat stub_mode)\n"
         'if [ "$mode" = "match" ]; then cat stub_out; exit 0; fi\n'
@@ -808,6 +823,7 @@ async def test_search_rg_wrapper_window_and_exit_codes(
     connection.create_process.side_effect = local.create_process
 
     # rel == "." branch: match (0), no-match (1), error (2)
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
     (tmp_path / "stub_mode").write_text("match", encoding="utf-8")
     res = await project.ssh_search("needle.*'\"$")
     assert res["exit_code"] == 0
@@ -837,7 +853,7 @@ async def test_search_rg_wrapper_window_and_exit_codes(
     assert err["exit_code"] == 2
     assert "rg fatal error" in err["stderr"]
 
-    # rel != "." (xargs) branch: match (0), no-match (1), error (non-zero/non-1)
+    # Directory sub_path branch: match (0), no-match (1), exact fatal error (2)
     (tmp_path / "stub_mode").write_text("match", encoding="utf-8")
     sub_res = await project.ssh_search("needle.*'\"$", "sub")
     assert sub_res["exit_code"] == 0
@@ -851,10 +867,62 @@ async def test_search_rg_wrapper_window_and_exit_codes(
 
     (tmp_path / "stub_mode").write_text("error", encoding="utf-8")
     sub_err = await project.ssh_search("needle.*'\"$", "sub")
-    assert sub_err["exit_code"] not in (0, 1)
+    assert sub_err["exit_code"] == 2
     assert "rg fatal error" in sub_err["stderr"]
 
+    # Single-file sub_path branch: eligible match (0), nomatch (1), rg fatal error (2),
+    # ignored/excluded (1), and rg --files fatal error (2).
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+    (tmp_path / "stub_files").write_bytes(b"./sub/other.js\x00./sub/file.js\x00")
+    (tmp_path / "stub_files_mode").write_text("ok", encoding="utf-8")
+
+    (tmp_path / "stub_mode").write_text("match", encoding="utf-8")
+    file_res = await project.ssh_search("needle.*'\"$", "sub/file.js")
+    assert file_res["exit_code"] == 0
+    assert len(file_res["matches"]) == 2
+    assert "needle.*'\"$" in file_res["matches"][0]["text"]
+
+    (tmp_path / "stub_mode").write_text("nomatch", encoding="utf-8")
+    file_nomatch = await project.ssh_search("needle.*'\"$", "sub/file.js")
+    assert file_nomatch["exit_code"] == 1
+    assert file_nomatch["matches"] == []
+
+    (tmp_path / "stub_mode").write_text("error", encoding="utf-8")
+    file_err = await project.ssh_search("needle.*'\"$", "sub/file.js")
+    assert file_err["exit_code"] == 2
+    assert "rg fatal error" in file_err["stderr"]
+
+    # Ignored / excluded single file: parent listing succeeds (rc=0) without target, or empty (rc=1).
+    (tmp_path / "stub_mode").write_text("match", encoding="utf-8")
+    (tmp_path / "stub_files").write_bytes(b"./sub/other.js\x00")
+    file_ignored = await project.ssh_search("needle.*'\"$", "sub/file.js")
+    assert file_ignored["exit_code"] == 1
+    assert file_ignored["matches"] == []
+    assert file_ignored["stderr"] == ""
+
+    (tmp_path / "stub_files_mode").write_text("empty", encoding="utf-8")
+    file_empty = await project.ssh_search("needle.*'\"$", "sub/file.js")
+    assert file_empty["exit_code"] == 1
+    assert file_empty["matches"] == []
+    assert file_empty["stderr"] == ""
+
+    # Fatal error in `rg --files` (e.g. invalid glob syntax) preserves exit code 2 and stderr.
+    (tmp_path / "stub_files_mode").write_text("error", encoding="utf-8")
+    file_probe_err = await project.ssh_search("needle.*'\"$", "sub/file.js")
+    assert file_probe_err["exit_code"] == 2
+    assert "rg files fatal error" in file_probe_err["stderr"]
+
+    # Emitting the target file before `rg --files` fails with exit code 2 must fail closed (never run rg).
+    (tmp_path / "stub_mode").write_text("match", encoding="utf-8")
+    (tmp_path / "stub_files").write_bytes(b"./sub/file.js\x00")
+    (tmp_path / "stub_files_mode").write_text("found_error", encoding="utf-8")
+    file_partial_err = await project.ssh_search("needle.*'\"$", "sub/file.js")
+    assert file_partial_err["exit_code"] == 2
+    assert file_partial_err["matches"] == []
+    assert "rg files partial error" in file_partial_err["stderr"]
+
     # ignore_case=True passes GHOSTHAND_ICASE=1 and centers mixed-case matches in awk/mawk.
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
     (tmp_path / "stub_mode").write_text("match", encoding="utf-8")
     icase_res = await project.ssh_search("NEEDLE.*'\"$", ignore_case=True)
     assert icase_res["exit_code"] == 0
@@ -870,7 +938,11 @@ async def test_search_rg_wrapper_window_and_exit_codes(
 
 async def test_search_builds_regex_icase_and_glob_commands(remote, process):
     project, _, connection, sftp = remote
-    connection.create_process.side_effect = [process(exit_code=1), process(exit_code=1)]
+    connection.create_process.side_effect = [
+        process(exit_code=1),
+        process(exit_code=1),
+        process(exit_code=1),
+    ]
 
     # Root search with regex + ignore_case + globs.
     await project.ssh_search(
@@ -890,7 +962,7 @@ async def test_search_builds_regex_icase_and_glob_commands(remote, process):
     assert "':(glob)**/*.py'" in cmd
     assert "':(glob,exclude)**/test_*.py'" in cmd
 
-    # sub_path directory search with literal ignore_case + globs.
+    # sub_path directory search passes ./src directly to rg (no --files or xargs).
     sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
     await project.ssh_search(
         "Hello",
@@ -900,11 +972,36 @@ async def test_search_builds_regex_icase_and_glob_commands(remote, process):
         globs=["*.py", "!test_*.py"],
     )
     cmd_sub = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "rg --no-config --no-require-git -g '*.py' -g '!test_*.py' --files -0 ." in cmd_sub
-    assert "rg --no-config --color=never --null -n -H -F -i" in cmd_sub
+    assert (
+        "rg --no-config --color=never --null -n -H -F -i "
+        "--no-require-git -g '*.py' -g '!test_*.py' -- Hello ./src"
+    ) in cmd_sub
+    assert "--files" not in cmd_sub
+    assert "xargs" not in cmd_sub
     assert "GHOSTHAND_ICASE=1 GHOSTHAND_PATTERN=Hello" in cmd_sub
     assert "--null -n -F -i -I -e Hello -- ':(glob)src/**/*.py'" in cmd_sub
     assert "':(glob,exclude)**/test_*.py'" in cmd_sub
+
+    # sub_path single-file search probes only ./src at --max-depth 1, then runs rg directly on ./src/app.py.
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+    await project.ssh_search(
+        "Hello",
+        "src/app.py",
+        regex=False,
+        ignore_case=True,
+        globs=["*.py", "!test_*.py"],
+    )
+    cmd_file = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert (
+        "rg --no-config --no-require-git -g '*.py' -g '!test_*.py' "
+        "--max-depth 1 --files -0 ./src"
+    ) in cmd_file
+    assert "GHOSTHAND_SCOPE=./src/app.py" in cmd_file
+    assert (
+        "rg --no-config --color=never --null -n -H -F -i -- Hello ./src/app.py"
+        in cmd_file
+    )
+    assert "xargs" not in cmd_file
 
 
 def test_git_grep_pathspecs_edge_cases():
@@ -1192,7 +1289,7 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
     )
     file_inner_cmd = shlex.split(file_outer_cmd)[-1]
     assert (
-        "rg --no-config --color=never --null -n -H -F --no-require-git --hidden -- token_ref ./app.conf"
+        "rg --no-config --color=never --null -n -H -F --no-require-git --hidden -g '!.git/' -- token_ref ./app.conf"
         in file_inner_cmd
     )
     assert "-- ':(literal)app.conf'" in file_inner_cmd
@@ -1233,3 +1330,927 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
     assert "-n -E -i -I" in dir_cmd
     assert "':(glob)**/*.conf'" in dir_cmd
     assert "':(glob,exclude)**/*.bak'" in dir_cmd
+
+
+@pytest.mark.parametrize("backend", ["rg_shim", "rg", "git"])
+async def test_search_sub_path_does_not_traverse_unreadable_sibling(
+    remote, linux_shell, tmp_path, backend
+):
+    spawn, _ = linux_shell
+    uid_proc = await spawn("id -u")
+    uid_out, _ = await uid_proc.communicate()
+    if uid_out.decode().strip() == "0":
+        pytest.skip("chmod 000 permission test requires a non-root Linux user")
+    if backend == "rg":
+        check = await spawn("command -v rg")
+        await check.communicate()
+        if check.returncode:
+            pytest.skip("real ripgrep test requires Linux rg")
+
+    # Use a real Linux filesystem directory under /tmp so chmod 000 is enforced even under WSL.
+    mk_proc = await spawn("mktemp -d /tmp/gh-search-perm-XXXXXX")
+    root_out, mk_err = await mk_proc.communicate()
+    assert mk_proc.returncode == 0, mk_err
+    linux_root = root_out.decode().strip()
+
+    try:
+        setup_script = (
+            f"root={shlex.quote(linux_root)}\n"
+            'mkdir -p "$root/bin" "$root/locked_sibling" "$root/sub" "$root/file_dir/locked_child"\n'
+            'printf "find_me in sub\\n" > "$root/sub/target.txt"\n'
+            'printf "find_me in file_dir\\n" > "$root/file_dir/target.txt"\n'
+            'printf "find_me at top\\n" > "$root/top.txt"\n'
+            'printf "secret find_me\\n" > "$root/locked_sibling/secret.txt"\n'
+            'printf "secret child find_me\\n" > "$root/file_dir/locked_child/secret.txt"\n'
+            'chmod 000 "$root/locked_sibling" "$root/file_dir/locked_child"\n'
+        )
+        setup_tools = ["sh", "setsid", "awk", "printf", "find", "grep"]
+        if backend in ("rg", "git"):
+            setup_tools.append(backend)
+        setup_script += (
+            f"for tool in {' '.join(setup_tools)}; do "
+            'ln -s "$(command -v "$tool")" "$root/bin/$tool" || exit 1; done\n'
+        )
+        if backend == "rg_shim":
+            # Real-filesystem rg shim that traverses only the requested target/depth,
+            # surfacing Permission Denied on stderr and exit 2 if an unreadable dir is traversed.
+            shim = (
+                "#!/bin/sh\n"
+                "files=0\n"
+                'maxdepth=""\n'
+                "while [ $# -gt 0 ]; do\n"
+                '  case "$1" in\n'
+                "    --files) files=1; shift ;;\n"
+                '    --max-depth) maxdepth="$2"; shift 2 ;;\n'
+                "    --) shift; break ;;\n"
+                "    -g) shift 2 ;;\n"
+                "    -*) shift ;;\n"
+                "    *) break ;;\n"
+                "  esac\n"
+                "done\n"
+                'if [ "$files" -eq 1 ]; then\n'
+                '  target="$1"\n'
+                '  if [ -n "$maxdepth" ]; then\n'
+                '    find "$target" -maxdepth "$maxdepth" -type f -print0\n'
+                "  else\n"
+                '    find "$target" -type f -print0\n'
+                "  fi\n"
+                "  rc=$?\n"
+                '  [ "$rc" -ne 0 ] && exit 2\n'
+                "  exit 0\n"
+                "fi\n"
+                'pattern="$1"; target="$2"\n'
+                'if [ -d "$target" ]; then\n'
+                '  list=$(find "$target" -type f) || exit 2\n'
+                "  rc=1\n"
+                "  for f in $list; do\n"
+                '    grep -F -n -H -Z -- "$pattern" "$f"\n'
+                "    grc=$?\n"
+                '    if [ "$grc" -eq 0 ]; then rc=0; elif [ "$grc" -gt 1 ]; then exit 2; fi\n'
+                "  done\n"
+                '  exit "$rc"\n'
+                "fi\n"
+                'grep -F -n -H -Z -- "$pattern" "$target"\n'
+            )
+            setup_script += (
+                f'printf %s {shlex.quote(shim)} > "$root/bin/rg"\n'
+                'chmod +x "$root/bin/rg"\n'
+            )
+        setup_proc = await spawn(setup_script)
+        _, setup_err = await setup_proc.communicate()
+        assert setup_proc.returncode == 0, setup_err
+
+        # Confirm chmod 000 actually blocks traversal on this filesystem.
+        probe = await spawn(f"ls {shlex.quote(linux_root + '/locked_sibling')} >/dev/null 2>&1")
+        await probe.communicate()
+        if probe.returncode == 0:
+            pytest.skip("filesystem does not enforce chmod 000")
+
+        project, _, connection, sftp = remote
+        project.settings = Settings("local", "test", PurePosixPath(linux_root), "unused")
+
+        async def spawn_backend(command):
+            return await spawn(
+                f"export PATH={shlex.quote(linux_root + '/bin')} SHELL=/bin/sh; {command}"
+            )
+
+        local = shell_connection(spawn_backend)
+        connection.create_process.side_effect = local.create_process
+
+        # 1. Directory sub_path does not touch unreadable sibling directory.
+        sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+        dir_hit = await project.ssh_search("find_me", "sub")
+        assert dir_hit["exit_code"] == 0
+        assert dir_hit["stderr"] == ""
+        assert dir_hit["matches"] == [
+            {"path": "sub/target.txt", "line": 1, "text": "find_me in sub"}
+        ]
+        dir_miss = await project.ssh_search("absent_needle", "sub")
+        assert dir_miss["exit_code"] == 1
+        assert dir_miss["stderr"] == ""
+        assert dir_miss["matches"] == []
+
+        # 2. Single-file sub_path does not touch unreadable sibling OR unreadable child dir.
+        sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+        file_hit = await project.ssh_search("find_me", "file_dir/target.txt")
+        assert file_hit["exit_code"] == 0
+        assert file_hit["stderr"] == ""
+        assert file_hit["matches"] == [
+            {"path": "file_dir/target.txt", "line": 1, "text": "find_me in file_dir"}
+        ]
+        file_miss = await project.ssh_search("absent_needle", "file_dir/target.txt")
+        assert file_miss["exit_code"] == 1
+        assert file_miss["stderr"] == ""
+        assert file_miss["matches"] == []
+
+        # 3. Single-file at project root (parent='.') does not descend into unreadable sibling.
+        top_hit = await project.ssh_search("find_me", "top.txt")
+        assert top_hit["exit_code"] == 0
+        assert top_hit["stderr"] == ""
+        assert top_hit["matches"] == [
+            {"path": "top.txt", "line": 1, "text": "find_me at top"}
+        ]
+        top_miss = await project.ssh_search("absent_needle", "top.txt")
+        assert top_miss["exit_code"] == 1
+        assert top_miss["stderr"] == ""
+        assert top_miss["matches"] == []
+    finally:
+        cleanup = await spawn(
+            f"chmod -R u+rwx {shlex.quote(linux_root)} 2>/dev/null; "
+            f"rm -rf {shlex.quote(linux_root)}"
+        )
+        await cleanup.communicate()
+
+
+async def test_exec_max_output_chars_narrowing_clamping_paging_and_validation(
+    remote, process
+):
+    from dataclasses import replace
+
+    project, connect, connection, _ = remote
+
+    # Invalid values (< 100 or bool) fail before connecting to SSH.
+    for bad in (99, 0, -1, True, False):
+        with pytest.raises(GhosthandError, match="integer >= 100") as exc:
+            await project.ssh_exec("echo hi", max_output_chars=bad)  # type: ignore[arg-type]
+        assert exc.value.error_code == "INVALID_ARGUMENT"
+    connect.assert_not_awaited()
+
+    # Direct run_command() also validates max_output_chars.
+    with pytest.raises(GhosthandError, match="integer >= 100") as exc:
+        await run_command(
+            project,
+            connection,
+            "echo hi",
+            PurePosixPath("/srv/project"),
+            timeout=5,
+            max_output_chars=50,
+        )
+    assert exc.value.error_code == "INVALID_ARGUMENT"
+
+    # Narrowing below settings.output_limit truncates preview while caching full output for paging.
+    lines = "".join(f"line-{i:04d} payload\n" for i in range(300))  # 5,400 chars < 20,000
+    assert len(lines) < project.settings.output_limit
+    connection.create_process.side_effect = None
+    connection.create_process.return_value = process(lines, "err\n", 0)
+    narrow = await project.ssh_exec("dump", max_output_chars=400)
+    assert narrow["stdout_truncated"] is True
+    assert narrow["stderr_truncated"] is False
+    assert len(narrow["stdout"]) <= 400
+    assert narrow["stdout_total_chars"] == len(lines)
+    assert narrow["stdout_cached_chars"] == len(lines)
+    oid = narrow["output_id"]
+    omitted_start = narrow["stdout_omitted_offset"]
+    omitted_end = narrow["stdout_omitted_end"]
+    assert omitted_start < omitted_end
+
+    # Full output and omitted-only range remain readable via ssh_output.
+    full_page = await project.ssh_output(oid, offset=0, length=len(lines))
+    assert full_page["content"] == lines
+    assert full_page["next_offset"] is None
+    omitted_page = await project.ssh_output(oid, omitted_only=True, length=len(lines))
+    assert omitted_page["content"] == lines[omitted_start:omitted_end]
+    assert omitted_page["next_offset"] is None
+
+    # Clamping: values larger than settings.output_limit are clamped to settings.output_limit.
+    project.settings = replace(project.settings, output_limit=500)
+    connection.create_process.return_value = process(lines, "", 0)
+    clamped = await project.ssh_exec("dump", max_output_chars=50_000)
+    assert clamped["stdout_truncated"] is True
+    assert len(clamped["stdout"]) <= 500
+    assert clamped["stdout_total_chars"] == len(lines)
+
+
+@pytest.mark.parametrize(
+    "bad_globs",
+    [
+        ["../a.py"],
+        ["sub/../other/*.py"],
+        ["!../secret"],
+        ["/../etc"],
+        [".."],
+        ["!.."],
+    ],
+)
+async def test_search_rejects_parent_traversal_globs(remote, bad_globs):
+    project, connect, connection, _ = remote
+    with pytest.raises(GhosthandError, match=r"\.\.") as exc_info:
+        await project.ssh_search("needle", globs=bad_globs)
+    assert exc_info.value.error_code == "INVALID_ARGUMENT"
+    assert exc_info.value.details["fields"] == ["globs"]
+    connect.assert_not_awaited()
+    connection.create_process.assert_not_called()
+
+
+async def test_search_allows_double_dot_inside_filename_globs(remote, process):
+    project, _, connection, _ = remote
+    connection.create_process.side_effect = None
+    connection.create_process.return_value = process(exit_code=1)
+    res = await project.ssh_search("needle", globs=["a..b.py", "sub/..keep.py"])
+    assert res["exit_code"] == 1
+    cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "-g a..b.py -g sub/..keep.py" in cmd
+
+
+async def test_search_rg_hidden_excludes_dotgit_unless_targeting_dotgit(
+    remote, process
+):
+    from dataclasses import replace
+
+    project, _, connection, sftp = remote
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+    connection.create_process.side_effect = [process(exit_code=1) for _ in range(7)]
+
+    # include_hidden=True at root places -g '!.git/' AFTER user globs so -g '*' cannot re-include .git/.
+    await project.ssh_search("needle", ".", include_hidden=True, globs=["*.py"])
+    root_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "--no-require-git --hidden -g '*.py' -g '!.git/'" in root_cmd
+
+    await project.ssh_search("needle", ".", include_hidden=True, globs=["*"])
+    star_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "--no-require-git --hidden -g '*' -g '!.git/'" in star_cmd
+
+    # Implicit hidden sub_path outside .git also excludes .git/.
+    await project.ssh_search("needle", ".github/workflows")
+    gh_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "--no-require-git --hidden -g '!.git/'" in gh_cmd
+
+    # Explicit sub_path targeting .git or inside .git does NOT exclude .git/.
+    await project.ssh_search("needle", ".git")
+    git_dir_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "--no-require-git --hidden -- " in git_dir_cmd
+    assert "-g '!.git/'" not in git_dir_cmd
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+    await project.ssh_search("needle", ".git/config")
+    git_file_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "--no-require-git --hidden --max-depth 1 --files -0 ./.git" in git_file_cmd
+    assert "-g '!.git/'" not in git_file_cmd
+
+    # Readonly root also puts -g '!.git/' after user globs, and omits it when targeting .git.
+    project.settings = replace(
+        project.settings, readonly_roots=(PurePosixPath("/srv/repo"),)
+    )
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+    await project.ssh_search("needle", "/srv/repo", include_hidden=True, globs=["*"])
+    ro_star_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "--no-require-git --hidden -g '*' -g '!.git/'" in ro_star_cmd
+
+    await project.ssh_search("needle", "/srv/repo/.git")
+    ro_git_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "--no-require-git --hidden -- " in ro_git_cmd
+    assert "-g '!.git/'" not in ro_git_cmd
+
+
+@pytest.mark.parametrize("backend", ["rg", "git"])
+async def test_search_hidden_with_star_glob_still_excludes_dotgit_e2e(
+    remote, linux_shell, tmp_path, backend
+):
+    spawn, cwd = linux_shell
+    if backend == "rg":
+        check = await spawn("command -v rg")
+        await check.communicate()
+        if check.returncode:
+            pytest.skip("ripgrep backend verification requires Linux rg")
+
+    (tmp_path / "bin").mkdir()
+    setup = await spawn(
+        f"for tool in sh setsid awk printf {backend}; do "
+        'ln -s "$(command -v "$tool")" "bin/$tool" || exit 1; done'
+    )
+    _, stderr = await setup.communicate()
+    assert setup.returncode == 0, stderr
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("needle in git metadata\n", encoding="utf-8")
+    (tmp_path / ".hidden.txt").write_text("needle in hidden file\n", encoding="utf-8")
+    (tmp_path / "visible.txt").write_text("needle in visible file\n", encoding="utf-8")
+
+    project, _, connection, sftp = remote
+    project.settings = Settings("local", "test", PurePosixPath(cwd), "unused")
+
+    async def spawn_backend(command):
+        return await spawn(
+            f"export PATH={shlex.quote(cwd + '/bin')} SHELL=/bin/sh; {command}"
+        )
+
+    local = shell_connection(spawn_backend)
+    connection.create_process.side_effect = local.create_process
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+
+    res = await project.ssh_search("needle", ".", include_hidden=True, globs=["*"])
+    assert res["exit_code"] == 0
+    assert {m["path"] for m in res["matches"]} == {".hidden.txt", "visible.txt"}
+
+
+async def test_search_dir_scope_negative_glob_exclusion_and_reinclusion(
+    remote, process
+):
+    from ghosthand.remote_exec import _dir_scope_excluded
+
+    # Direct helper checks: directory, single file, ancestor, re-inclusion, anchored, and ** globs.
+    assert _dir_scope_excluded(PurePosixPath("."), is_file=False, globs=["!templates/"]) is False
+    assert _dir_scope_excluded(PurePosixPath("templates"), is_file=False, globs=["!templates/"]) is True
+    assert _dir_scope_excluded(PurePosixPath("templates/a.py"), is_file=True, globs=["!templates/"]) is True
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("templates/a.py"), is_file=True, globs=["!templates/", "*.py"]
+        )
+        is True
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("templates/a.py"), is_file=True, globs=["*.py", "!templates/"]
+        )
+        is True
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("templates"), is_file=False, globs=["!templates/", "templates/"]
+        )
+        is False
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("templates/a.py"),
+            is_file=True,
+            globs=["!templates/", "templates/"],
+        )
+        is False
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("templates"), is_file=False, globs=["!templates/**", "*.py"]
+        )
+        is False
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("templates/sub"),
+            is_file=False,
+            globs=["!templates/**", "*.py"],
+        )
+        is True
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("templates/sub/a.py"),
+            is_file=True,
+            globs=["!templates/**", "*.py"],
+        )
+        is True
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("a/templates/b.py"), is_file=True, globs=["!templates/"]
+        )
+        is True
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("a/templates/b.py"), is_file=True, globs=["!/templates/"]
+        )
+        is False
+    )
+
+    # Generated rg commands short-circuit with `false` when excluded, and run rg when re-included.
+    project, _, connection, sftp = remote
+    connection.create_process.side_effect = [process(exit_code=1) for _ in range(5)]
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+    await project.ssh_search("x", "templates", globs=["!templates/", "*.py"])
+    excl_dir_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "{ false; echo $? >&4; }" in excl_dir_cmd
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+    await project.ssh_search("x", "templates/a.py", globs=["!templates/", "*.py"])
+    excl_file_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "{ false; echo $? >&4; }" in excl_file_cmd
+
+    # Re-included directory runs rg directly on ./templates.
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+    await project.ssh_search("x", "templates", globs=["!templates/", "templates/"])
+    reincl_dir_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "{ false; echo $? >&4; }" not in reincl_dir_cmd
+    assert "-- x ./templates" in reincl_dir_cmd
+
+    # !templates/** + *.py does not short-circuit templates itself, but does short-circuit templates/sub/a.py.
+    await project.ssh_search("x", "templates", globs=["!templates/**", "*.py"])
+    globstar_dir_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "{ false; echo $? >&4; }" not in globstar_dir_cmd
+    assert "-- x ./templates" in globstar_dir_cmd
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+    await project.ssh_search("x", "templates/sub/a.py", globs=["!templates/**", "*.py"])
+    globstar_file_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "{ false; echo $? >&4; }" in globstar_file_cmd
+
+
+@pytest.mark.parametrize(
+    ("awk_name", "locale"),
+    [("awk", "C.UTF-8"), ("awk", "C"), ("mawk", "C.UTF-8")],
+)
+async def test_search_awk_window_multibyte_utf8_and_long_ascii_preview(
+    remote, linux_shell, tmp_path, awk_name, locale
+):
+    spawn, cwd = linux_shell
+    project, _, connection, sftp = remote
+    project.settings = Settings("local", "test", PurePosixPath(cwd), "unused")
+
+    check_awk = await spawn(f"command -v {awk_name}")
+    await check_awk.communicate()
+    if check_awk.returncode:
+        pytest.skip(f"{awk_name} not available in Linux shell")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    setup = await spawn(
+        "for tool in sh setsid printf cat; do "
+        'ln -s "$(command -v "$tool")" "bin/$tool" || exit 1; done; '
+        f'ln -s "$(command -v {awk_name})" "bin/awk" || exit 1'
+    )
+    _, stderr = await setup.communicate()
+    assert setup.returncode == 0, stderr
+
+    # 209-char (609-byte) line must NOT be falsely truncated;
+    # 610-char (1810-byte) and 2000-char (6000-byte) lines must truncate cleanly to 500 Unicode chars with zero \ufffd.
+    line_209 = ("汉" * 100) + "a" * 7 + "目标" + ("字" * 100)
+    assert len(line_209) == 209
+    assert len(line_209.encode("utf-8")) == 613
+
+    line_610 = ("甲" * 300) + "x" * 8 + "目标" + ("乙" * 300)
+    assert len(line_610) == 610
+    assert len(line_610.encode("utf-8")) == 1814
+
+    line_610_tail = ("丙" * 608) + "目标"
+    assert len(line_610_tail) == 610
+
+    line_610_head = "目标" + ("丁" * 608)
+    assert len(line_610_head) == 610
+
+    line_2000 = "a" + ("丙" * 999) + "目标" + ("丁" * 998)
+    assert len(line_2000) == 2000
+    assert len(line_2000.encode("utf-8")) > 5900
+
+    (tmp_path / "stub_out").write_bytes(
+        f"./zh.txt\x001:{line_209}\n"
+        f"./zh.txt\x002:{line_610}\n"
+        f"./zh.txt\x003:{line_610_tail}\n"
+        f"./zh.txt\x004:{line_610_head}\n"
+        f"./zh.txt\x005:{line_2000}\n".encode()
+    )
+    rg_stub = bin_dir / "rg"
+    rg_stub.write_text("#!/bin/sh\ncat stub_out\nexit 0\n", encoding="utf-8", newline="\n")
+    chmod = await spawn("chmod +x bin/rg")
+    await chmod.communicate()
+    assert chmod.returncode == 0
+
+    async def spawn_stub(command):
+        return await spawn(
+            f"export LC_ALL={locale} PATH={shlex.quote(cwd + '/bin')} SHELL=/bin/sh; {command}"
+        )
+
+    local = shell_connection(spawn_stub)
+    connection.create_process.side_effect = local.create_process
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+
+    res = await project.ssh_search("目标")
+    assert res["exit_code"] == 0
+    assert len(res["matches"]) == 5
+
+    m1, m2, m3, m4, m5 = res["matches"]
+    assert m1 == {"path": "zh.txt", "line": 1, "text": line_209}
+    assert "\ufffd" not in m1["text"]
+
+    for m in (m2, m5):
+        text = m["text"]
+        assert "\ufffd" not in text
+        assert "目标" in text
+        assert text.startswith(_TRUNCATED_PREFIX)
+        assert text.endswith(_TRUNCATED_SUFFIX)
+        assert text.count("...[truncated]") == 2
+        core = text[len(_TRUNCATED_PREFIX) : -len(_TRUNCATED_SUFFIX)]
+        assert len(core) == _MAX_MATCH_TEXT
+
+    assert m3["text"].startswith(_TRUNCATED_PREFIX)
+    assert not m3["text"].endswith(_TRUNCATED_SUFFIX)
+    assert m3["text"].endswith("目标")
+    assert len(m3["text"][len(_TRUNCATED_PREFIX) :]) == _MAX_MATCH_TEXT
+
+    assert not m4["text"].startswith(_TRUNCATED_PREFIX)
+    assert m4["text"].endswith(_TRUNCATED_SUFFIX)
+    assert m4["text"].startswith("目标")
+    assert len(m4["text"][: -len(_TRUNCATED_SUFFIX)]) == _MAX_MATCH_TEXT
+
+    # Long ASCII line (1800 chars, match at char 1700) under tight output_limit=600 MUST keep exact 500-char
+    # centered window in byte_mode so the match survives stdout preview truncation.
+    ascii_line = ("a" * 1700) + "NEEDLE" + ("b" * 94)
+    assert len(ascii_line) == 1800
+    (tmp_path / "stub_out").write_bytes(f"./big.js\x009:{ascii_line}\n".encode())
+    project.settings = Settings(
+        "local", "test", PurePosixPath(cwd), "unused", output_limit=600
+    )
+    ascii_res = await project.ssh_search("NEEDLE")
+    assert ascii_res["exit_code"] == 0
+    assert ascii_res["output_truncated"] is False
+    assert len(ascii_res["matches"]) == 1
+    ascii_text = ascii_res["matches"][0]["text"]
+    assert "NEEDLE" in ascii_text
+    assert ascii_text.startswith(_TRUNCATED_PREFIX)
+    assert not ascii_text.endswith(_TRUNCATED_SUFFIX)
+    assert len(ascii_text[len(_TRUNCATED_PREFIX) :]) == _MAX_MATCH_TEXT
+
+
+@pytest.mark.parametrize("awk_name", ["awk", "mawk"])
+async def test_search_single_file_awk_missing_or_corrupted_rc_fails_closed(
+    linux_shell, awk_name
+):
+    from ghosthand.remote_exec import _SEARCH_AWK_SINGLE_FILE
+
+    spawn, _ = linux_shell
+    check_awk = await spawn(f"command -v {awk_name}")
+    await check_awk.communicate()
+    if check_awk.returncode:
+        pytest.skip(f"{awk_name} not available in Linux shell")
+
+    for raw_bytes, expected in (
+        (b"./sub/other.js\x00", "0 2"),
+        (b"", "0 2"),
+        (b"./sub/other.js\x00__RC__=abc\x00", "0 2"),
+        (b"./sub/other.js\x00__RC__=0extra\x00", "0 2"),
+        (b"./sub/other.js\x00__RC__=0\x00", "0 0"),
+        (b"./sub/file.js\x00__RC__=0\x00", "1 0"),
+        (b"./sub/file.js\x00", "1 2"),
+        (b"./sub/file.js\x00__RC__=2\x00", "1 2"),
+        (b"./sub/file.js\x00__RC__=bad\x00", "1 2"),
+    ):
+        proc = await spawn(
+            f"GHOSTHAND_SCOPE=./sub/file.js {awk_name} {_SEARCH_AWK_SINGLE_FILE}"
+        )
+        out, err = await proc.communicate(raw_bytes)
+        assert proc.returncode == 0, err
+        assert out.decode("utf-8").strip() == expected
+
+    # End-to-end POSIX case handler fails closed with exit code 2 on missing/corrupted/non-zero __RC__,
+    # even when the target file was already emitted before failure.
+    for bad_stream in (
+        r"printf './sub/other.js\0'",
+        r"printf './sub/other.js\0__RC__=bad\0'",
+        r"printf './sub/file.js\0'",
+        r"printf './sub/file.js\0__RC__=2\0'",
+        r"printf './sub/file.js\0__RC__=bad\0'",
+    ):
+        check_case = await spawn(
+            f"( chk=$( {{ {bad_stream}; }} | GHOSTHAND_SCOPE=./sub/file.js {awk_name} {_SEARCH_AWK_SINGLE_FILE} ); "
+            'case "$chk" in "1 0") exit 0 ;; "0 0"|"0 1") exit 1 ;; '
+            '"0 "*) exit "${chk#0 }" ;; "1 "*) exit "${chk#1 }" ;; *) exit 2 ;; esac )'
+        )
+        await check_case.communicate()
+        assert check_case.returncode == 2
+
+
+def test_glob_to_regex_brace_alternation_and_dir_scope():
+    from ghosthand.remote_exec import (
+        _dir_scope_excluded,
+        _glob_match,
+        _glob_matches_file,
+    )
+
+    # Basic and nested brace alternation.
+    assert _glob_match("**/{templates,tests}", "templates") is True
+    assert _glob_match("**/{templates,tests}", "tests") is True
+    assert _glob_match("**/{templates,tests}", "ghosthand/templates") is True
+    assert _glob_match("**/{templates,tests}", "src") is False
+    assert _glob_match("**/{templates,tests}", "templates2") is False
+
+    assert _glob_match("**/{a,{templates,tests}}", "a") is True
+    assert _glob_match("**/{a,{templates,tests}}", "ghosthand/templates") is True
+    assert _glob_match("**/{a,{templates,tests}}", "sub/tests") is True
+    assert _glob_match("**/{a,{templates,tests}}", "b") is False
+
+    # Empty alternatives match ripgrep globset semantics: empty branches in `{2,}`/`{,2}`
+    # do not match empty string, whereas `{}` matches empty.
+    assert _glob_match("templates{2,}", "templates2") is True
+    assert _glob_match("templates{2,}", "templates") is False
+    assert _glob_match("templates{2,}", "templates3") is False
+    assert _glob_match("templates{,2}", "templates2") is True
+    assert _glob_match("templates{,2}", "templates") is False
+    assert _glob_match("templates{}", "templates") is True
+    assert _glob_match("templates{}", "templates2") is False
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("ghosthand/templates"),
+            is_file=False,
+            globs=["!templates{2,}/"],
+        )
+        is False
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("ghosthand/templates2"),
+            is_file=False,
+            globs=["!templates{2,}/"],
+        )
+        is True
+    )
+    # Pathological unmatched opening braces compile in linear time without quadratic rescans.
+    many_open = "{" * 2000
+    assert _glob_match(many_open, many_open) is True
+    assert _glob_match(many_open, "x") is False
+
+    # Escaped braces / commas stay literal.
+    assert _glob_match(r"\{templates,tests\}", "{templates,tests}") is True
+    assert _glob_match(r"\{templates,tests\}", "templates") is False
+    assert _glob_match(r"\{templates,tests\}", "tests") is False
+    assert _glob_match(r"{a\,b,c}", "a,b") is True
+    assert _glob_match(r"{a\,b,c}", "c") is True
+    assert _glob_match(r"{a\,b,c}", "a") is False
+
+    # Unclosed brace falls back cleanly to literal '{' without raising.
+    assert _glob_match("{templates", "{templates") is True
+    assert _glob_match("{templates", "templates") is False
+    assert _glob_match("{a,{b,c}", "{a,b") is True
+    assert _glob_match("{a,{b,c}", "{a,c") is True
+
+    # Character classes containing '{', ',', '}' keep them literal.
+    assert _glob_match("[{,}]", "{") is True
+    assert _glob_match("[{,}]", ",") is True
+    assert _glob_match("[{,}]", "}") is True
+    assert _glob_match("[{,}]", "a") is False
+    assert _glob_match("{[a,b],c}", "a") is True
+    assert _glob_match("{[a,b],c}", ",") is True
+    assert _glob_match("{[a,b],c}", "c") is True
+    assert _glob_match("{[}],c}", "}") is True
+
+    # Deeply nested braces hit the depth guard safely without raising.
+    deep = ("{" * 25) + "a,b" + ("}" * 25)
+    assert isinstance(_glob_match(deep, "a"), bool)
+
+    # File matching and directory scope exclusion with brace globs.
+    assert _glob_matches_file(PurePosixPath("src/app.py"), "*.{py,ts}") is True
+    assert _glob_matches_file(PurePosixPath("src/app.rs"), "*.{py,ts}") is False
+
+    for target, is_file in (
+        (PurePosixPath("ghosthand/templates"), False),
+        (PurePosixPath("ghosthand/templates/skill"), False),
+        (PurePosixPath("ghosthand/templates/skill/SKILL.md"), True),
+        (PurePosixPath("tests"), False),
+        (PurePosixPath("tests/test_sample.md"), True),
+    ):
+        assert _dir_scope_excluded(target, is_file=is_file, globs=["!{templates,tests}/"]) is True
+        assert (
+            _dir_scope_excluded(
+                target, is_file=is_file, globs=["!{templates,tests}/", "*.md"]
+            )
+            is True
+        )
+        assert (
+            _dir_scope_excluded(
+                target, is_file=is_file, globs=["!{a,{templates,tests}}/"]
+            )
+            is True
+        )
+        assert (
+            _dir_scope_excluded(
+                target,
+                is_file=is_file,
+                globs=["!{templates,tests}/", "{templates,tests}/"],
+            )
+            is False
+        )
+
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("ghosthand/templates"),
+            is_file=False,
+            globs=[r"!\{templates,tests\}/"],
+        )
+        is False
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("ghosthand/{templates,tests}"),
+            is_file=False,
+            globs=[r"!\{templates,tests\}/"],
+        )
+        is True
+    )
+    assert (
+        _dir_scope_excluded(
+            PurePosixPath("ghosthand/templates"),
+            is_file=False,
+            globs=["!{templates/"],
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize("backend", ["rg_shim", "rg"])
+async def test_search_brace_negative_glob_consistent_across_root_dir_and_file(
+    remote, linux_shell, tmp_path, backend
+):
+    from pathlib import Path
+
+    spawn, cwd = linux_shell
+    if backend == "rg":
+        check = await spawn("command -v rg")
+        await check.communicate()
+        if check.returncode:
+            pytest.skip("real ripgrep test requires Linux rg")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    setup_tools = ["sh", "setsid", "awk", "printf"]
+    if backend == "rg":
+        setup_tools.append("rg")
+    else:
+        setup_tools.extend(["env", "python3"])
+    setup = await spawn(
+        f"for tool in {' '.join(setup_tools)}; do "
+        'ln -s "$(command -v "$tool")" "bin/$tool" || exit 1; done'
+    )
+    _, stderr = await setup.communicate()
+    assert setup.returncode == 0, stderr
+
+    if backend == "rg_shim":
+        # Real-filesystem rg shim that evaluates -g globs (including {a,b}) on traversed
+        # children, mirroring real rg's behavior of not checking ancestors of explicit targets.
+        shim = (
+            "#!/usr/bin/env python3\n"
+            "import os, re, sys\n"
+            "args = sys.argv[1:]\n"
+            "files_mode = False\n"
+            "max_depth = None\n"
+            "globs = []\n"
+            "i = 0\n"
+            "while i < len(args):\n"
+            "    a = args[i]\n"
+            "    if a == '--': i += 1; break\n"
+            "    elif a == '--files': files_mode = True; i += 1\n"
+            "    elif a == '--max-depth': max_depth = int(args[i + 1]); i += 2\n"
+            "    elif a == '-g': globs.append(args[i + 1]); i += 2\n"
+            "    elif a.startswith('-'): i += 1\n"
+            "    else: break\n"
+            "rest = args[i:]\n"
+            "def expand_braces(p):\n"
+            "    m = re.search(r'\\{([^{}]+)\\}', p)\n"
+            "    if not m: return [p]\n"
+            "    res = []\n"
+            "    for alt in m.group(1).split(','):\n"
+            "        res.extend(expand_braces(p[:m.start()] + alt + p[m.end():]))\n"
+            "    return res\n"
+            "def glob_re(p):\n"
+            "    out = ['\\\\A']\n"
+            "    j = 0\n"
+            "    while j < len(p):\n"
+            "        if p[j:j+3] == '**/': out.append('(?:.*/)?'); j += 3\n"
+            "        elif p[j:j+2] == '**': out.append('.*'); j += 2\n"
+            "        elif p[j] == '*': out.append('[^/]*'); j += 1\n"
+            "        else: out.append(re.escape(p[j])); j += 1\n"
+            "    out.append('\\\\Z')\n"
+            "    return re.compile(''.join(out))\n"
+            "rules = []\n"
+            "for g in globs:\n"
+            "    neg = g.startswith('!')\n"
+            "    b = g[1:] if neg else g\n"
+            "    dir_only = b.endswith('/')\n"
+            "    b = b.lstrip('/').rstrip('/')\n"
+            "    pats = [glob_re(x if '/' in x else '**/' + x) for x in expand_braces(b)]\n"
+            "    rules.append((neg, dir_only, pats))\n"
+            "def dir_excluded(rel):\n"
+            "    excl = False\n"
+            "    for neg, _do, pats in rules:\n"
+            "        if any(r.match(rel) for r in pats): excl = neg\n"
+            "    return excl\n"
+            "def file_allowed(rel):\n"
+            "    has_pos = any(not neg and not do for neg, do, _ in rules)\n"
+            "    ok = not has_pos\n"
+            "    for neg, do, pats in rules:\n"
+            "        if do: continue\n"
+            "        if any(r.match(rel) for r in pats): ok = not neg\n"
+            "    return ok\n"
+            "def iter_files(root):\n"
+            "    if os.path.isfile(root): yield root; return\n"
+            "    base_depth = 0 if root == '.' else len(root.lstrip('./').split('/'))\n"
+            "    for dp, dns, fns in os.walk(root):\n"
+            "        rel_dp = '' if dp == '.' else dp[2:] if dp.startswith('./') else dp\n"
+            "        cur_depth = 0 if not rel_dp else len(rel_dp.split('/'))\n"
+            "        if max_depth is not None and cur_depth - base_depth >= max_depth:\n"
+            "            dns[:] = []\n"
+            "        else:\n"
+            "            dns[:] = [d for d in sorted(dns) if not dir_excluded((rel_dp + '/' if rel_dp else '') + d)]\n"
+            "        for f in sorted(fns):\n"
+            "            rel = (rel_dp + '/' if rel_dp else '') + f\n"
+            "            if file_allowed(rel): yield './' + rel\n"
+            "if files_mode:\n"
+            "    found = False\n"
+            "    for f in iter_files(rest[0]):\n"
+            "        sys.stdout.buffer.write(f.encode() + b'\\0')\n"
+            "        found = True\n"
+            "    sys.exit(0 if found else 1)\n"
+            "needle, target = rest[0], rest[1]\n"
+            "hit = False\n"
+            "for f in iter_files(target):\n"
+            "    with open(f, 'r', encoding='utf-8') as fh:\n"
+            "        for ln, line in enumerate(fh, 1):\n"
+            "            if needle in line:\n"
+            "                sys.stdout.buffer.write(f'{f}\\0{ln}:{line.rstrip(chr(10))}\\n'.encode())\n"
+            "                hit = True\n"
+            "sys.exit(0 if hit else 1)\n"
+        )
+        rg_path = bin_dir / "rg"
+        rg_path.write_text(shim, encoding="utf-8", newline="\n")
+        chmod = await spawn("chmod +x bin/rg")
+        await chmod.communicate()
+        assert chmod.returncode == 0
+
+    (proj_dir / "ghosthand" / "templates" / "skill").mkdir(parents=True)
+    (proj_dir / "tests").mkdir()
+    (proj_dir / "docs").mkdir()
+    (proj_dir / "ghosthand" / "templates" / "skill" / "SKILL.md").write_text(
+        "brace_needle in template\n", encoding="utf-8"
+    )
+    (proj_dir / "tests" / "test_sample.md").write_text(
+        "brace_needle in tests\n", encoding="utf-8"
+    )
+    (proj_dir / "docs" / "guide.md").write_text(
+        "brace_needle in docs md\n", encoding="utf-8"
+    )
+    (proj_dir / "docs" / "notes.txt").write_text(
+        "brace_needle in docs txt\n", encoding="utf-8"
+    )
+
+    proj_posix = PurePosixPath(f"{cwd}/proj")
+    project, _, connection, sftp = remote
+    project.settings = Settings("local", "test", proj_posix, "unused")
+
+    async def spawn_backend(command):
+        return await spawn(
+            f"export PATH={shlex.quote(cwd + '/bin')} SHELL=/bin/sh; {command}"
+        )
+
+    local = shell_connection(spawn_backend)
+    connection.create_process.side_effect = local.create_process
+
+    async def real_stat(path: str) -> asyncssh.SFTPAttrs:
+        rel = PurePosixPath(path).relative_to(proj_posix)
+        host_path = proj_dir / Path(*rel.parts)
+        kind = FILEXFER_TYPE_DIRECTORY if host_path.is_dir() else FILEXFER_TYPE_REGULAR
+        return asyncssh.SFTPAttrs(type=kind)
+
+    sftp.stat.side_effect = real_stat
+
+    for globs, expected_root_paths in (
+        (["!{templates,tests}/"], {"docs/guide.md", "docs/notes.txt"}),
+        (["!{templates,tests}/", "*.md"], {"docs/guide.md"}),
+    ):
+        root_res = await project.ssh_search("brace_needle", ".", globs=globs)
+        assert root_res["exit_code"] == 0
+        assert {m["path"] for m in root_res["matches"]} == expected_root_paths
+
+        # Scoped excluded dir, nested dir, and single file must match root's exclusion identically.
+        for excluded_scope in (
+            "ghosthand/templates",
+            "ghosthand/templates/skill",
+            "ghosthand/templates/skill/SKILL.md",
+            "tests",
+            "tests/test_sample.md",
+        ):
+            scoped_res = await project.ssh_search(
+                "brace_needle", excluded_scope, globs=globs
+            )
+            assert scoped_res["exit_code"] == 1
+            assert scoped_res["matches"] == []
+
+        # Non-excluded subdir and single file still return their expected matches.
+        docs_res = await project.ssh_search("brace_needle", "docs", globs=globs)
+        assert docs_res["exit_code"] == 0
+        assert {m["path"] for m in docs_res["matches"]} == expected_root_paths
+
+        guide_res = await project.ssh_search(
+            "brace_needle", "docs/guide.md", globs=globs
+        )
+        assert guide_res["exit_code"] == 0
+        assert [m["path"] for m in guide_res["matches"]] == ["docs/guide.md"]

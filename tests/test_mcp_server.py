@@ -618,3 +618,50 @@ async def test_mcp_readonly_roots_allow_read_tools_and_block_mutating_or_exec_to
     assert search_res.structuredContent["matches"] == [
         {"path": "/var/log/access.log", "line": 12, "text": "GET /healthz 200"}
     ]
+
+
+async def test_exec_mcp_schema_and_max_output_chars(remote, process):
+    project, connect, connection, _ = remote
+    server = create_server(project)
+
+    tools = await server.list_tools()
+    exec_tool = next(tool for tool in tools if tool.name == "ssh_exec")
+    props = exec_tool.inputSchema["properties"]
+    assert exec_tool.inputSchema["additionalProperties"] is False
+    assert exec_tool.inputSchema["required"] == ["command"]
+    assert "max_output_chars" in props
+    assert props["max_output_chars"]["default"] is None
+
+    # Invalid max_output_chars values (including JSON-parseable strings and floats) are rejected before connecting to SSH.
+    for bad in ("500", "null", 500.0, True, False, 99, 0, -5, "not-an-int"):
+        invalid = await server.call_tool(
+            "ssh_exec", {"command": "echo hi", "max_output_chars": bad}
+        )
+        assert isinstance(invalid, CallToolResult) and invalid.isError
+        assert invalid.structuredContent is not None
+        assert invalid.structuredContent["error_code"] == "INVALID_ARGUMENT"
+    connect.assert_not_awaited()
+
+    # Valid max_output_chars narrows the preview while keeping full output cached for ssh_output.
+    lines = "".join(f"row-{i:04d} data\n" for i in range(250))
+    connection.create_process.side_effect = [process(lines)]
+    reply = await server.call_tool(
+        "ssh_exec", {"command": "dump", "max_output_chars": 300}
+    )
+    assert isinstance(reply, CallToolResult) and not reply.isError
+    payload = reply.structuredContent
+    assert payload is not None
+    assert payload["stdout_truncated"] is True
+    assert len(payload["stdout"]) <= 300
+    assert payload["stdout_total_chars"] == len(lines)
+    oid = payload["output_id"]
+
+    page = await server.call_tool(
+        "ssh_output", {"output_id": oid, "omitted_only": True, "length": len(lines)}
+    )
+    assert isinstance(page, CallToolResult) and not page.isError
+    assert page.structuredContent is not None
+    assert (
+        page.structuredContent["content"]
+        == lines[payload["stdout_omitted_offset"] : payload["stdout_omitted_end"]]
+    )

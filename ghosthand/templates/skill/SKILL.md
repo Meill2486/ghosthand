@@ -20,7 +20,7 @@ ghosthand patch src/app.py --sha256 <sha256> --old "DEBUG = True" --delete
 ghosthand write docs/new.md --create-only --from-file ./new.md
 ghosthand pull <remote_path> [local_path] [--force]
 ghosthand push <local_path> <remote_path> [--sha256 <sha256> | --create-only]
-ghosthand exec --cwd . --timeout 120 -- pytest -q
+ghosthand exec --cwd . --timeout 120 [--max-output-chars 8000] -- pytest -q
 ghosthand exec --from-file ./run.sh --timeout 300
 ghosthand exec --argv -- python3 -c "import sys; print(sys.argv[1:])" "a b" "c;d"
 ghosthand output <output_id> [--stream stderr] --omitted-only [--length 16000]
@@ -31,11 +31,11 @@ ghosthand job prune --keep 20
 ```
 - 修改前先 `read` 取得首行 `sha256`（加 `-n` 显示 1-based 行号），再 `patch` / `write --sha256` / `push --sha256`；返回 `SHA256_CONFLICT` 时重新读取后再改。
 - `read --start-line N` 默认读取 200 行窗口（`--end-line` 可选），仅读取 32 MiB 以内的 UTF-8 文本（超出报 `FILE_TOO_LARGE`，含 NUL 报 `BINARY_FILE`，非 UTF-8 报 `NON_UTF8_FILE`）；非 LF 文件首行标注 `eol=crlf`/`eol=mixed`。
-- `search` 默认精确大小写字面量搜索；`-E`/`--regex` 启用正则，`-i`/`--ignore-case` 忽略大小写，`-g`/`--glob` 可重复指定过滤（`!` 排除），`sub_path` 为隐藏路径时自动包含隐藏项。
+- `search` 默认精确大小写字面量搜索；`-E`/`--regex` 启用正则，`-i`/`--ignore-case` 忽略大小写，`-g`/`--glob` 可重复指定过滤（`!` 排除，拒绝 `..`）。`sub_path` 直接限定遍历起点而不扫描整个根目录（单文件仅检查其父目录一层）；`sub_path` 为隐藏路径时自动包含隐藏项，`--include-hidden` 默认排除 `.git/`（除非 `sub_path` 明确指向 `.git`）。
 - `pull` / `push` 以流式传输与 SHA-256 校验原子收发二进制或大文件：`pull` 省略 `local_path` 或传目录时按远端文件名保存，未传 `--force` 拒绝覆盖本地已有文件；`push` 受 `REMOTE_PROJECT_ROOT` 与 `--sha256` / `--create-only` 保护。
 - `exec` / `job start` / `sudo` 的选项必须写在命令之前，命令前可加 `--`；`exec` 退出码透传远端命令，脚本需严格区分远端退出码与 ghosthand 报错时应使用 `--json`（失败时 stderr 输出 `ERROR [error_code]: ...` 且退出码非零）。
 - 含空格、分号或引号的单条命令参数用 `exec --argv -- ...`；多行或非 ASCII shell 脚本优先用 `exec --from-file` / `job start --from-file`（别名 `--script-file`，自动去 BOM 并将 CRLF 转为 LF），也可用 `--stdin`。
-- `exec` 与 `output`/`job status` 分页按行边界对齐（仅单行超限时按字符回退）；输出截断时会提示 `omitted=<start>..<end>` 与 `ghosthand output <output_id> [--stream stderr] --omitted-only`（只读中间省略段、不重复已显示的头尾；`--length` 默认 `8000`，最高可设到 `SSH_MAX_OUTPUT_CHARS`，默认 `20000`）。
+- `exec` 与 `output`/`job status` 分页按行边界对齐（仅单行超限时按字符回退）；输出截断时会提示 `omitted=<start>..<end>` 与 `ghosthand output <output_id> [--stream stderr] --omitted-only`（只读中间省略段、不重复已显示的头尾；`--length` 默认 `8000`，最高可设到 `SSH_MAX_OUTPUT_CHARS`，默认 `20000`）。若当前 Agent 宿主会在低于 20KB 时截断输出，可在 `.ghosthand.env` 调低 `SSH_MAX_OUTPUT_CHARS` 或按次传 `exec --max-output-chars <N>`（`>= 100` 且受限于 `SSH_MAX_OUTPUT_CHARS`），仍会缓存前 200k 字符供 `output --omitted-only` 续读。
 - 长耗时任务用 `job start`，配合 `job list`、`job status`、`job kill`、`job prune` 管理（绝不删运行中任务）。
 
 ## PowerShell 传参范式

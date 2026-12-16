@@ -654,3 +654,50 @@ async def test_download_allows_readonly_roots_while_upload_stays_confined(
         await project.upload_file(str(src), "/var/log/new.bin")
     assert push_err.value.error_code == "PATH_OUTSIDE_ROOT"
     connect.assert_not_awaited()
+
+
+async def test_preflight_error_normalizes_details_path_for_regular_and_slash_root(
+    remote, remote_root, tmp_path
+):
+    from dataclasses import replace
+
+    project, connect, _, _ = remote
+    existing_dest = tmp_path / "existing.txt"
+    existing_dest.write_bytes(b"already here")
+    missing_src = tmp_path / "does_not_exist.txt"
+
+    # Regular REMOTE_PROJECT_ROOT (e.g. /srv/project): pre-flight errors include normalized path.
+    with pytest.raises(GhosthandError) as pull_regular:
+        await project.download_file("sub/pkg.tar.gz", str(existing_dest))
+    assert pull_regular.value.error_code == "TARGET_EXISTS"
+    assert pull_regular.value.details["path"] == f"{remote_root}/sub/pkg.tar.gz"
+
+    with pytest.raises(GhosthandError) as push_regular:
+        await project.upload_file(str(missing_src), "sub/pkg.tar.gz")
+    assert push_regular.value.error_code == "PATH_NOT_FOUND"
+    assert push_regular.value.details["path"] == f"{remote_root}/sub/pkg.tar.gz"
+
+    # REMOTE_PROJECT_ROOT=/: pre-flight errors normalize etc/hostname -> /etc/hostname.
+    project.settings = replace(project.settings, root=PurePosixPath("/"))
+    with pytest.raises(GhosthandError) as pull_slash:
+        await project.download_file("etc/hostname", str(existing_dest))
+    assert pull_slash.value.error_code == "TARGET_EXISTS"
+    assert pull_slash.value.details["path"] == "/etc/hostname"
+
+    with pytest.raises(GhosthandError) as push_slash:
+        await project.upload_file(str(missing_src), "etc/hostname")
+    assert push_slash.value.error_code == "PATH_NOT_FOUND"
+    assert push_slash.value.details["path"] == "/etc/hostname"
+
+    # Readonly root absolute path in download_file keeps its absolute path on pre-flight failure.
+    project.settings = replace(
+        project.settings,
+        root=PurePosixPath(remote_root),
+        readonly_roots=(PurePosixPath("/var/log"),),
+    )
+    with pytest.raises(GhosthandError) as pull_ro:
+        await project.download_file("/var/log/app.log", str(existing_dest))
+    assert pull_ro.value.error_code == "TARGET_EXISTS"
+    assert pull_ro.value.details["path"] == "/var/log/app.log"
+
+    connect.assert_not_awaited()

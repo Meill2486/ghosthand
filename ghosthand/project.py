@@ -369,12 +369,23 @@ class SSHProject:
         raise RuntimeError("Unreachable")
 
     async def ssh_exec(
-        self, command: str, cwd: str = ".", timeout: int = 30
+        self,
+        command: str,
+        cwd: str = ".",
+        timeout: int = 30,
+        max_output_chars: Annotated[int, Field(strict=True, ge=100)] | None = None,
     ) -> dict[str, Any]:
         """Run a non-interactive shell command; use ssh_output when an output_id is returned."""
         async with self._request("cwd", cwd) as details:
             return self._with_target(
-                await remote_exec.execute(self, details, command, cwd, timeout)
+                await remote_exec.execute(
+                    self,
+                    details,
+                    command,
+                    cwd,
+                    timeout,
+                    max_output_chars=max_output_chars,
+                )
             )
 
     async def ssh_job_start(self, command: str, cwd: str = ".") -> dict[str, Any]:

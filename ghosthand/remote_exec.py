@@ -29,19 +29,42 @@ _MAX_MATCH_TEXT = 500
 _TRUNCATED_PREFIX = "...[truncated] "
 _TRUNCATED_SUFFIX = " ...[truncated]"
 # POSIX awk filter (gawk/mawk compatible) that separates the NUL/colon header from
-# match text and keeps a match-centered window of _MAX_MATCH_TEXT chars on the remote host.
+# match text and keeps a match-centered window of _MAX_MATCH_TEXT Unicode chars on the remote host.
+# On byte-oriented awks (e.g. mawk or C locale), pure ASCII lines use the exact byte window while
+# multibyte UTF-8 lines compute an exact _MAX_MATCH_TEXT UTF-8 character window without splitting sequences.
 _SEARCH_AWK_WINDOW = shlex.quote(
     " ".join(
         (
             'BEGIN { nul = "\\0"; icase = (ENVIRON["GHOSTHAND_ICASE"] == "1");',
             'pat = ENVIRON["GHOSTHAND_PATTERN"]; lpat = icase ? tolower(pat) : pat; plen = length(pat);',
-            f'max = {_MAX_MATCH_TEXT}; pre = "{_TRUNCATED_PREFIX}"; suf = "{_TRUNCATED_SUFFIX}" }}',
+            f'max = {_MAX_MATCH_TEXT}; byte_mode = (length("\\344\\270\\255") == 3);',
+            'cont_re = byte_mode ? "[\\200-\\277]" : "";',
+            "if (byte_mode) { ptmp = pat; pchars = plen - gsub(cont_re, \"\", ptmp) } else pchars = plen;",
+            f'pre = "{_TRUNCATED_PREFIX}"; suf = "{_TRUNCATED_SUFFIX}" }}',
             "{ p1 = index($0, nul); if (!p1) { print; next }",
             'rest = substr($0, p1 + 1); pn = index(rest, nul); pc = index(rest, ":");',
             "p2 = (pn && (!pc || pn < pc)) ? pn : pc; if (!p2) { print; next }",
             "hdr = substr($0, 1, p1 + p2); txt = substr(rest, p2 + 1); n = length(txt);",
             'if (n > 0 && substr(txt, n, 1) == "\\r") { txt = substr(txt, 1, n - 1); n-- }',
             'if (n <= max) { printf "%s%s\\n", hdr, txt; next }',
+            "if (byte_mode) {",
+            'tmp = txt; n_cont = gsub(cont_re, "", tmp);',
+            'if (n - n_cont <= max) { printf "%s%s\\n", hdr, txt; next }',
+            "if (n_cont > 0) {",
+            "pos = (plen > 0) ? (icase ? index(tolower(txt), lpat) : index(txt, pat)) : 0;",
+            "if (!pos || pchars >= max) {",
+            "s = pos ? pos : 1; e = s - 1; k = 0;",
+            'while (e < n && k < max) { e++; k++; while (e < n) { c = substr(txt, e + 1, 1); if (c >= "\\200" && c <= "\\277") e++; else break } }',
+            "} else {",
+            "lneed = int((max - pchars) / 2); rneed = max - pchars - lneed;",
+            's = pos; lgot = 0; while (s > 1 && lgot < lneed) { s--; c = substr(txt, s, 1); if (c < "\\200" || c > "\\277") lgot++ }',
+            "e = pos + plen - 1; rwant = rneed + (lneed - lgot); rgot = 0;",
+            'while (e < n && rgot < rwant) { e++; rgot++; while (e < n) { c = substr(txt, e + 1, 1); if (c >= "\\200" && c <= "\\277") e++; else break } }',
+            'rem = max - pchars - lgot - rgot; while (s > 1 && rem > 0) { s--; c = substr(txt, s, 1); if (c < "\\200" || c > "\\277") rem-- }',
+            "}",
+            "win = substr(txt, s, e - s + 1);",
+            'out = (s > 1 ? pre : "") win (e < n ? suf : "");',
+            'printf "%s%s\\n", hdr, out; next } }',
             "pos = (plen > 0) ? (icase ? index(tolower(txt), lpat) : index(txt, pat)) : 0;",
             "if (!pos) start = 1;",
             "else if (plen >= max) start = pos;",
@@ -52,6 +75,14 @@ _SEARCH_AWK_WINDOW = shlex.quote(
             'printf "%s%s\\n", hdr, out }',
         )
     )
+)
+# POSIX awk filter (gawk/mawk compatible) that checks whether a single file is emitted
+# by `rg --files -0` while capturing its exit status without early exit (avoiding SIGPIPE).
+_SEARCH_AWK_SINGLE_FILE = shlex.quote(
+    r'BEGIN { RS = "\0"; scope = ENVIRON["GHOSTHAND_SCOPE"]; found = 0; rc = 2; seen = 0 } '
+    "$0 == scope { found = 1 } "
+    '$0 ~ /^__RC__=[0-9]+$/ { rc = substr($0, 8) + 0; seen = 1 } '
+    "END { print found, (seen ? rc : 2) }"
 )
 # Exit codes: 0 = group gone, 1 = still live after SIGTERM+SIGKILL, 2 = ps/probe failed.
 _CANCEL_GROUP = """
@@ -79,6 +110,21 @@ case $? in 1) exit 0;; 0) exit 1;; *) exit 2;; esac
 """
 
 
+def _resolve_output_limit(output_limit: int, max_output_chars: int | None) -> int:
+    if max_output_chars is None:
+        return output_limit
+    if (
+        isinstance(max_output_chars, bool)
+        or not isinstance(max_output_chars, int)
+        or max_output_chars < 100
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "max_output_chars must be an integer >= 100",
+        )
+    return min(max_output_chars, output_limit)
+
+
 async def run_command(
     project: ProjectContext,
     connection: RemoteConnection,
@@ -87,8 +133,9 @@ async def run_command(
     timeout: int,
     *,
     search: bool = False,
+    max_output_chars: int | None = None,
 ) -> dict[str, Any]:
-    limit = project.settings.output_limit
+    limit = _resolve_output_limit(project.settings.output_limit, max_output_chars)
     streams = (
         None
         if search
@@ -232,6 +279,7 @@ async def execute(
     command: str,
     cwd: str,
     timeout: int,
+    max_output_chars: int | None = None,
 ) -> dict[str, Any]:
     path = relative_path(cwd)
     if timeout < 1 or not command.strip() or "\0" in command:
@@ -239,6 +287,7 @@ async def execute(
             "INVALID_ARGUMENT",
             "Provide a nonempty command and a positive timeout",
         )
+    _resolve_output_limit(project.settings.output_limit, max_output_chars)
     project.settings.check_command(command)
     async with project._session() as (connection, sftp, root):
         details["cwd"] = str(root / path)
@@ -246,7 +295,14 @@ async def execute(
         details["cwd"] = str(directory)
         if not await sftp.isdir(str(directory)):
             raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")
-        result = await run_command(project, connection, command, directory, timeout)
+        result = await run_command(
+            project,
+            connection,
+            command,
+            directory,
+            timeout,
+            max_output_chars=max_output_chars,
+        )
     return with_exec_details(result, details)
 
 
@@ -272,61 +328,123 @@ def _escape_git_glob(text: str) -> str:
     return "".join(f"\\{ch}" if ch in "\\*?[]" else ch for ch in text)
 
 
+_MAX_GLOB_BRACE_DEPTH = 16
+
+
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
-    out: list[str] = [r"\A"]
-    i = 0
     n = len(pattern)
-    while i < n:
-        ch = pattern[i]
-        if ch == "\\":
-            if i + 1 < n:
-                out.append(re.escape(pattern[i + 1]))
-                i += 2
+
+    def _scan_char_class(idx: int) -> int:
+        j = idx + 1
+        if j < n and pattern[j] in ("!", "^"):
+            j += 1
+        if j < n and pattern[j] == "]":
+            j += 1
+        while j < n and pattern[j] != "]":
+            if pattern[j] == "\\" and j + 1 < n:
+                j += 2
             else:
-                out.append(r"\\")
-                i += 1
-        elif ch == "*":
-            if i + 1 < n and pattern[i + 1] == "*":
-                if i + 2 < n and pattern[i + 2] == "/":
-                    out.append("(?:.*/)?")
-                    i += 3
-                else:
-                    out.append(".*")
-                    i += 2
-            else:
-                out.append("[^/]*")
-                i += 1
-        elif ch == "?":
-            out.append("[^/]")
-            i += 1
-        elif ch == "[":
-            j = i + 1
-            if j < n and pattern[j] in ("!", "^"):
                 j += 1
-            if j < n and pattern[j] == "]":
-                j += 1
-            while j < n and pattern[j] != "]":
-                if pattern[j] == "\\" and j + 1 < n:
-                    j += 2
-                else:
-                    j += 1
-            if j >= n:
-                out.append(r"\[")
-                i += 1
+        return j
+
+    # Single O(N) pre-pass pairing balanced `{...}` groups and top-level commas so
+    # unmatched opening braces never trigger quadratic rescans.
+    brace_map: dict[int, tuple[int, list[int]]] = {}
+    brace_stack: list[tuple[int, list[int]]] = []
+    bracket_map: dict[int, int] = {}
+    idx = 0
+    while idx < n:
+        c = pattern[idx]
+        if c == "\\":
+            idx += 2 if idx + 1 < n else 1
+        elif c == "[":
+            close_bracket = _scan_char_class(idx)
+            if close_bracket < n:
+                bracket_map[idx] = close_bracket
+                idx = close_bracket + 1
             else:
-                body = pattern[i + 1 : j]
-                if body.startswith("!"):
-                    body = "^" + body[1:]
-                if body.startswith("^"):
-                    out.append(f"[{body}/]")
-                else:
-                    out.append(f"[{body}]")
-                i = j + 1
+                idx += 1
+        elif c == "{":
+            brace_stack.append((idx, []))
+            idx += 1
+        elif c == "," and brace_stack:
+            brace_stack[-1][1].append(idx)
+            idx += 1
+        elif c == "}" and brace_stack:
+            open_idx, commas = brace_stack.pop()
+            brace_map[open_idx] = (idx, commas)
+            idx += 1
         else:
-            out.append(re.escape(ch))
-            i += 1
-    out.append(r"\Z")
-    return re.compile("".join(out))
+            idx += 1
+
+    def _compile_glob_segment(start: int, end: int, depth: int = 0) -> str:
+        out: list[str] = []
+        i = start
+        while i < end:
+            ch = pattern[i]
+            if ch == "\\":
+                if i + 1 < end:
+                    out.append(re.escape(pattern[i + 1]))
+                    i += 2
+                else:
+                    out.append(r"\\")
+                    i += 1
+            elif ch == "*":
+                if i + 1 < end and pattern[i + 1] == "*":
+                    if i + 2 < end and pattern[i + 2] == "/":
+                        out.append("(?:.*/)?")
+                        i += 3
+                    else:
+                        out.append(".*")
+                        i += 2
+                else:
+                    out.append("[^/]*")
+                    i += 1
+            elif ch == "?":
+                out.append("[^/]")
+                i += 1
+            elif ch == "[":
+                j = bracket_map.get(i)
+                if j is None or j >= end:
+                    out.append(r"\[")
+                    i += 1
+                else:
+                    body = pattern[i + 1 : j]
+                    if body.startswith("!"):
+                        body = "^" + body[1:]
+                    if body.startswith("^"):
+                        out.append(f"[{body}/]")
+                    else:
+                        out.append(f"[{body}]")
+                    i = j + 1
+            elif ch == "{" and depth < _MAX_GLOB_BRACE_DEPTH and i in brace_map:
+                close_brace, commas = brace_map[i]
+                if close_brace < end:
+                    branches: list[tuple[int, int]] = []
+                    b_start = i + 1
+                    for comma in commas:
+                        branches.append((b_start, comma))
+                        b_start = comma + 1
+                    branches.append((b_start, close_brace))
+                    # Align with ripgrep's globset: ignore empty branches when non-empty
+                    # alternatives exist (e.g. `{2,}` matches only `2`, while `{}` matches empty).
+                    non_empty = [(s, e) for s, e in branches if s < e]
+                    if non_empty:
+                        compiled = "|".join(
+                            _compile_glob_segment(s, e, depth + 1)
+                            for s, e in non_empty
+                        )
+                        out.append(f"(?:{compiled})")
+                    i = close_brace + 1
+                else:
+                    out.append(r"\{")
+                    i += 1
+            else:
+                out.append(re.escape(ch))
+                i += 1
+        return "".join(out)
+
+    return re.compile(rf"\A{_compile_glob_segment(0, n)}\Z")
 
 
 def _glob_match(pattern: str, text: str) -> bool:
@@ -355,6 +473,29 @@ def _glob_matches_file(rel: PurePosixPath, raw: str) -> bool:
     else:
         effective = pat_clean if anchored else f"**/{pat_clean}"
     return _glob_match(effective, rel.as_posix())
+
+
+def _dir_scope_excluded(
+    rel: PurePosixPath, *, is_file: bool, globs: list[str]
+) -> bool:
+    if rel == PurePosixPath(".") or not globs:
+        return False
+    parts = rel.parts[:-1] if is_file else rel.parts
+    for i in range(1, len(parts) + 1):
+        directory = PurePosixPath(*parts[:i]).as_posix()
+        excluded = False
+        for raw in globs:
+            is_neg = raw.startswith("!")
+            body = raw[1:] if is_neg else raw
+            pat_clean, anchored, _dir_only = _normalize_glob(body)
+            if not pat_clean:
+                continue
+            effective = pat_clean if anchored else f"**/{pat_clean}"
+            if _glob_match(effective, directory):
+                excluded = is_neg
+        if excluded:
+            return True
+    return False
 
 
 def _git_grep_pathspecs(
@@ -539,6 +680,13 @@ async def search(
                     "Each glob must be a nonempty single-line pattern and not '!' alone",
                     fields=["globs"],
                 )
+            body = item.removeprefix("!")
+            if ".." in body.lstrip("/").split("/"):
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    "Each glob must not contain '..' path segments",
+                    fields=["globs"],
+                )
             active_globs.append(item)
     needle = shlex.quote(pattern)
 
@@ -568,22 +716,35 @@ async def search(
                 part.startswith(".") and part not in (".", "..") for part in rel.parts
             )
             hidden = " --hidden" if effective_hidden else ""
-            rg_opts = f"--no-require-git{hidden}{glob_opts}"
+            git_exclude = (
+                " -g '!.git/'" if effective_hidden and ".git" not in rel.parts else ""
+            )
+            rg_opts = f"--no-require-git{hidden}{glob_opts}{git_exclude}"
             if rel == PurePosixPath("."):
                 rg_producer = f"{rg} {rg_opts} -- {needle} ."
-            else:
-                # Explicit rg paths bypass ignore rules. Filter root's eligible file list first.
+            elif _dir_scope_excluded(
+                rel, is_file=(kind == FILEXFER_TYPE_REGULAR), globs=active_globs
+            ):
+                rg_producer = "false"
+            elif kind == FILEXFER_TYPE_DIRECTORY:
                 scope = shlex.quote(f"./{rel}")
-                select = shlex.quote(
-                    r'BEGIN { RS = ORS = "\0"; scope = ENVIRON["GHOSTHAND_SCOPE"] } '
-                    '$0 == scope || index($0, scope "/") == 1'
-                )
-                batch = shlex.quote(
-                    f'pattern=$1; shift; {rg} -- "$pattern" "$@"; [ "$?" -le 1 ]'
-                )
+                rg_producer = f"{rg} {rg_opts} -- {needle} {scope}"
+            else:
+                # Explicit rg file paths bypass ignore/glob rules; probe only the parent dir
+                # at depth 1 so subdirectories are never traversed and ignore/glob semantics stay intact.
+                parent = "." if rel.parent == PurePosixPath(".") else f"./{rel.parent}"
+                q_parent = shlex.quote(parent)
+                scope = shlex.quote(f"./{rel}")
                 rg_producer = (
-                    f"rg --no-config {rg_opts} --files -0 . | GHOSTHAND_SCOPE={scope} awk {select} | "
-                    f"xargs -0 -r sh -c {batch} sh {needle}"
+                    f"( chk=$( {{ rg --no-config {rg_opts} --max-depth 1 --files -0 {q_parent}; "
+                    r"""printf '\0__RC__=%s\0' "$?"; } | """
+                    f"GHOSTHAND_SCOPE={scope} awk {_SEARCH_AWK_SINGLE_FILE} ); "
+                    'case "$chk" in '
+                    f'"1 0") {rg} -- {needle} {scope} ;; '
+                    '"0 0"|"0 1") exit 1 ;; '
+                    '"0 "*) exit "${chk#0 }" ;; '
+                    '"1 "*) exit "${chk#1 }" ;; '
+                    "*) exit 2 ;; esac )"
                 )
             git_rel = rel
             search_cwd = root
@@ -593,7 +754,12 @@ async def search(
                 for part in resolved.parts
             )
             hidden = " --hidden" if effective_hidden else ""
-            rg_opts = f"--no-require-git{hidden}{glob_opts}"
+            git_exclude = (
+                " -g '!.git/'"
+                if effective_hidden and ".git" not in resolved.parts
+                else ""
+            )
+            rg_opts = f"--no-require-git{hidden}{glob_opts}{git_exclude}"
             if kind == FILEXFER_TYPE_DIRECTORY:
                 rg_producer = f"{rg} {rg_opts} -- {needle} ."
                 git_rel = PurePosixPath(".")

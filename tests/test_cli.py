@@ -1222,3 +1222,102 @@ def test_pull_and_push_cli(monkeypatch, capsys, tmp_path):
     assert cli.main(["push", "", "dist/build.bin"]) == 1
     assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
     assert len(fake.calls) == calls_before
+
+
+def test_exec_max_output_chars_cli(monkeypatch, capsys):
+    result = {
+        "stdout": "ok\n",
+        "stderr": "",
+        "exit_code": 0,
+        "process_state": "exited",
+        "duration_ms": 3,
+        "timed_out": False,
+    }
+    fake = FakeRequest(monkeypatch, {"exec": lambda _params: dict(result)})
+
+    # Omitting --max-output-chars omits max_output_chars from RPC params.
+    assert cli.main(["exec", "echo", "hi"]) == 0
+    assert fake.calls[-1]["params"] == {"command": "echo hi", "cwd": ".", "timeout": 30}
+    assert "max_output_chars" not in fake.calls[-1]["params"]
+    capsys.readouterr()
+
+    # Passing --max-output-chars forwards it cleanly alongside --cwd and --timeout.
+    assert (
+        cli.main(
+            [
+                "exec",
+                "--cwd",
+                "sub",
+                "--timeout",
+                "12",
+                "--max-output-chars",
+                "4000",
+                "--",
+                "ls",
+                "-la",
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"] == {
+        "command": "ls -la",
+        "cwd": "sub",
+        "timeout": 12,
+        "max_output_chars": 4000,
+    }
+    assert capsys.readouterr().out == "ok\n"
+
+    # Non-integer --max-output-chars is rejected by argparse before calling daemon.
+    calls_before = len(fake.calls)
+    assert cli.main(["exec", "--max-output-chars", "abc", "echo", "hi"]) == 2
+    assert len(fake.calls) == calls_before
+    capsys.readouterr()
+
+    # --help documents --max-output-chars concisely.
+    assert cli.main(["exec", "--help"]) == 0
+    help_text = capsys.readouterr().out
+    assert "--max-output-chars" in help_text
+    assert "SSH_MAX_OUTPUT_CHARS" in help_text
+
+
+def test_search_cli_timeout_and_empty_stderr_messages(monkeypatch, capsys):
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "search": {
+                "matches": [],
+                "truncated": False,
+                "exit_code": None,
+                "timed_out": True,
+                "duration_ms": 30000,
+                "process_state": "terminated",
+                "stderr": "",
+            }
+        },
+    )
+    assert cli.main(["search", "needle"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (
+        captured.err
+        == "ERROR [TIMEOUT]: Search timed out after 30000ms (process_state=terminated)\n"
+    )
+
+    # JSON mode keeps stderr empty and prints structured result to stdout.
+    assert cli.main(["search", "needle", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out)["timed_out"] is True
+
+    # Non-timeout failure with empty stderr prints ERROR [SEARCH_FAILED].
+    fake.results["search"] = {
+        "matches": [],
+        "truncated": False,
+        "exit_code": 2,
+        "timed_out": False,
+        "stderr": "",
+    }
+    assert cli.main(["search", "needle"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "ERROR [SEARCH_FAILED]: Search exited with code 2\n"

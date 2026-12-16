@@ -105,7 +105,12 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
     ),
     "exec": (
         "ssh_exec",
-        {"command": ((str,), _REQUIRED), "cwd": ((str,), "."), "timeout": ((int,), 30)},
+        {
+            "command": ((str,), _REQUIRED),
+            "cwd": ((str,), "."),
+            "timeout": ((int,), 30),
+            "max_output_chars": ((int, _NONE), None),
+        },
     ),
     "output": (
         "ssh_output",

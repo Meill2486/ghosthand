@@ -118,6 +118,13 @@ class GhosthandMCP(FastMCP):
                 raise ValidationError.from_exception_data(
                     name, [{"type": "list_type", "loc": ("edits",), "input": None}]
                 )
+            if name == "ssh_exec" and isinstance(
+                arguments.get("max_output_chars"), str
+            ):
+                raise ValidationError.from_exception_data(
+                    name,
+                    [{"type": "int_type", "loc": ("max_output_chars",), "input": None}],
+                )
             result = await super().call_tool(name, arguments)
         except (ToolError, ValidationError) as exc:
             # Convert GhosthandError and Pydantic ValidationError into structured MCP errors without leaking raw inputs or tracebacks.

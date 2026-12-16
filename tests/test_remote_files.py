@@ -784,3 +784,79 @@ async def test_readonly_roots_ls_read_missing_root_and_symlink_escape(
             await write_op
         assert err.value.error_code == "PATH_OUTSIDE_ROOT"
     sftp.open.assert_not_called()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+async def test_read_then_patch_utf8_bom_file_roundtrip(
+    remote, monkeypatch, mock_files, chunk_size
+):
+    project, _, _, sftp = remote
+    if chunk_size is not None:
+        monkeypatch.setattr("ghosthand.remote_files._SFTP_READ_SIZE", chunk_size)
+
+    original = b"\xef\xbb\xbf" + "第一行\r\n第二行\r\n".encode()
+    mock_files(sftp, original)
+
+    read_res = await project.ssh_read_file("bom.txt")
+    assert read_res["content"] == "第一行\r\n第二行\r\n"
+    assert not read_res["content"].startswith("\ufeff")
+    assert read_res["sha256"] == sha256(original).hexdigest()
+    assert read_res["eol"] == "crlf"
+    assert read_res["total_lines"] == 2
+
+    _, writer = mock_files(sftp, original)
+    patch_res = await project.ssh_patch_file(
+        "bom.txt",
+        [{"old_text": "第一行", "new_text": "新第一行"}],
+        read_res["sha256"],
+    )
+    expected = b"\xef\xbb\xbf" + "新第一行\r\n第二行\r\n".encode()
+    writer.write.assert_awaited_once_with(expected)
+    assert expected.count(b"\xef\xbb\xbf") == 1
+    assert patch_res["sha256"] == sha256(expected).hexdigest()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("truncated_bom", [b"\xef", b"\xef\xbb"])
+async def test_read_rejects_truncated_utf8_bom_prefix(
+    remote, monkeypatch, mock_files, chunk_size, truncated_bom
+):
+    project, _, _, sftp = remote
+    if chunk_size is not None:
+        monkeypatch.setattr("ghosthand.remote_files._SFTP_READ_SIZE", chunk_size)
+
+    mock_files(sftp, truncated_bom)
+    with pytest.raises(GhosthandError) as exc_info:
+        await project.ssh_read_file("bad_bom.txt")
+    assert exc_info.value.error_code == "NON_UTF8_FILE"
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize(
+    ("raw", "expected_content", "expected_lines", "expected_eol"),
+    [
+        (b"\xef\xbb\xbf", "", 0, "none"),
+        (b"\xef\xbb\xbfline1\n", "line1\n", 1, "lf"),
+        (b"\xef\xbb\xbf\xef\xbb\xbfline1\n", "\ufeffline1\n", 1, "lf"),
+    ],
+)
+async def test_read_strips_only_single_leading_utf8_bom(
+    remote,
+    monkeypatch,
+    mock_files,
+    chunk_size,
+    raw,
+    expected_content,
+    expected_lines,
+    expected_eol,
+):
+    project, _, _, sftp = remote
+    if chunk_size is not None:
+        monkeypatch.setattr("ghosthand.remote_files._SFTP_READ_SIZE", chunk_size)
+
+    mock_files(sftp, raw)
+    res = await project.ssh_read_file("bom_edge.txt")
+    assert res["content"] == expected_content
+    assert res["total_lines"] == expected_lines
+    assert res["eol"] == expected_eol
+    assert res["sha256"] == sha256(raw).hexdigest()

@@ -141,10 +141,11 @@ async def _read_file_range(
     file: RemoteFile, start_line: int, end_line: int, limit: int
 ) -> dict[str, Any]:
     digest = sha256()
-    # Carry incomplete UTF-8 and CRLF across reads, preserving the original line endings.
+    # Carry incomplete UTF-8 and CRLF across reads; strip a single leading UTF-8 BOM once to match _apply_patch.
     decoder = io.IncrementalNewlineDecoder(
         codecs.getincrementaldecoder("utf-8")("strict"), translate=False
     )
+    strip_bom = True
     content = io.StringIO()
     truncated = False
     complete_lines = 0
@@ -171,6 +172,9 @@ async def _read_file_range(
             text = decoder.decode(chunk, final=not chunk)
         except UnicodeDecodeError:
             raise GhosthandError("NON_UTF8_FILE", "File is not valid UTF-8") from None
+        if strip_bom and text:
+            text = text.removeprefix("\ufeff")
+            strip_bom = False
         for fragment in io.StringIO(text, newline=""):
             current_line = complete_lines + 1
             if start_line <= current_line <= end_line and not truncated:
@@ -675,6 +679,7 @@ async def download_file(
     path = parse_read_path(rel_path, readonly_roots)
     if path == PurePosixPath(".") or not path.name:
         raise GhosthandError("INVALID_ARGUMENT", "rel_path must name a file")
+    details["path"] = str(path if path.is_absolute() else project.settings.root / path)
     if not local_path or "\0" in local_path or not Path(local_path).is_absolute():
         raise GhosthandError(
             "INVALID_ARGUMENT", "local_path must be an absolute local path"
@@ -880,6 +885,7 @@ async def upload_file(
     path = relative_path(rel_path)
     if path == PurePosixPath("."):
         raise GhosthandError("INVALID_ARGUMENT", "rel_path must name a file")
+    details["path"] = str(project.settings.root / path)
     if create_only and expected_sha256 is not None:
         raise GhosthandError(
             "INVALID_ARGUMENT",

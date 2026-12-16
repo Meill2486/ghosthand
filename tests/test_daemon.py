@@ -192,6 +192,9 @@ async def test_auth_and_argument_validation(daemon_env, monkeypatch):
             project_request(project, "push", local_path="/tmp/a.bin"),
             project_request(project, "push", local_path="/tmp/a.bin", rel_path="a.bin", create_only=1),
             project_request(project, "push", local_path="/tmp/a.bin", rel_path="a.bin", expected_sha256=123),
+            project_request(project, "exec", command="ls", max_output_chars=True),
+            project_request(project, "exec", command="ls", max_output_chars="500"),
+            project_request(project, "exec", command="ls", max_output_chars=12.5),
         ]
         for message in bad_requests:
             reply = await send(state, message)
@@ -206,12 +209,28 @@ async def test_session_pool_reuse_and_rebuild_on_env_edit(daemon_env, monkeypatc
     monkeypatch.setenv("SSH_HOST", "caller-env.example")
     async with running_daemon() as (_, state, _task):
         await send(state, project_request(project, "exec", command="true"))
-        await send(state, project_request(project / "sub", "exec", command="ls", cwd="src", timeout=5))
+        await send(
+            state,
+            project_request(
+                project / "sub",
+                "exec",
+                command="ls",
+                cwd="src",
+                timeout=5,
+                max_output_chars=4000,
+            ),
+        )
         (first,) = FakeProject.instances
         assert first.settings.host == "file.example"
         assert first.calls == [
-            ("ssh_exec", {"command": "true", "cwd": ".", "timeout": 30}),
-            ("ssh_exec", {"command": "ls", "cwd": "src", "timeout": 5}),
+            (
+                "ssh_exec",
+                {"command": "true", "cwd": ".", "timeout": 30, "max_output_chars": None},
+            ),
+            (
+                "ssh_exec",
+                {"command": "ls", "cwd": "src", "timeout": 5, "max_output_chars": 4000},
+            ),
         ]
         (project / ".ghosthand.env").write_text(
             ENV_TEXT.replace("file.example", "edited.example"), encoding="utf-8"
