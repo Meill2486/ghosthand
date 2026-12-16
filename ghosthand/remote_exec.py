@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shlex
 from contextlib import suppress
 from pathlib import PurePosixPath
@@ -16,7 +17,12 @@ from asyncssh.constants import FILEXFER_TYPE_DIRECTORY, FILEXFER_TYPE_REGULAR
 from .backend import ProjectContext, RemoteConnection, RemoteFileSystem
 from .errors import GhosthandError
 from .exec_output import OutputBuffer, PagedOutputBuffer, collect_streams
-from .remote_files import relative_path, resolve_path
+from .remote_files import (
+    parse_read_path,
+    relative_path,
+    resolve_path,
+    resolve_read_path,
+)
 
 _SEARCH_BACKEND_UNAVAILABLE = 69  # EX_UNAVAILABLE
 _MAX_MATCH_TEXT = 500
@@ -27,7 +33,8 @@ _TRUNCATED_SUFFIX = " ...[truncated]"
 _SEARCH_AWK_WINDOW = shlex.quote(
     " ".join(
         (
-            'BEGIN { nul = "\\0"; pat = ENVIRON["GHOSTHAND_PATTERN"]; plen = length(pat);',
+            'BEGIN { nul = "\\0"; icase = (ENVIRON["GHOSTHAND_ICASE"] == "1");',
+            'pat = ENVIRON["GHOSTHAND_PATTERN"]; lpat = icase ? tolower(pat) : pat; plen = length(pat);',
             f'max = {_MAX_MATCH_TEXT}; pre = "{_TRUNCATED_PREFIX}"; suf = "{_TRUNCATED_SUFFIX}" }}',
             "{ p1 = index($0, nul); if (!p1) { print; next }",
             'rest = substr($0, p1 + 1); pn = index(rest, nul); pc = index(rest, ":");',
@@ -35,7 +42,7 @@ _SEARCH_AWK_WINDOW = shlex.quote(
             "hdr = substr($0, 1, p1 + p2); txt = substr(rest, p2 + 1); n = length(txt);",
             'if (n > 0 && substr(txt, n, 1) == "\\r") { txt = substr(txt, 1, n - 1); n-- }',
             'if (n <= max) { printf "%s%s\\n", hdr, txt; next }',
-            "pos = (plen > 0) ? index(txt, pat) : 0;",
+            "pos = (plen > 0) ? (icase ? index(tolower(txt), lpat) : index(txt, pat)) : 0;",
             "if (!pos) start = 1;",
             "else if (plen >= max) start = pos;",
             "else { start = pos - int((max - plen) / 2);",
@@ -206,6 +213,7 @@ async def run_command(
                 omitted = stream_buf.omitted_range()
                 if omitted is not None:
                     result[f"{name}_omitted_offset"] = omitted[0]
+                    result[f"{name}_omitted_end"] = omitted[1]
     return result
 
 
@@ -242,17 +250,210 @@ async def execute(
     return with_exec_details(result, details)
 
 
-def _wrap_search_window(producer: str, needle: str) -> str:
+def _wrap_search_window(
+    producer: str,
+    needle: str,
+    *,
+    regex: bool = False,
+    ignore_case: bool = False,
+) -> str:
     # Truncate long matching lines around the match on the remote host while preserving
     # the producer's POSIX exit status (0/1/2) without bash pipefail.
+    awk_pat = "''" if regex else needle
+    icase_env = "GHOSTHAND_ICASE=1 " if (not regex and ignore_case) else ""
     return (
         f"exec 3>&1; rc=$( ({{ {producer}; echo $? >&4; }} | "
-        f"GHOSTHAND_PATTERN={needle} awk {_SEARCH_AWK_WINDOW} >&3) 4>&1 ); "
+        f"{icase_env}GHOSTHAND_PATTERN={awk_pat} awk {_SEARCH_AWK_WINDOW} >&3) 4>&1 ); "
         'exit "$rc"'
     )
 
 
-def _truncate_match_text(text: str, pattern: str, *, partial_eof: bool = False) -> str:
+def _escape_git_glob(text: str) -> str:
+    return "".join(f"\\{ch}" if ch in "\\*?[]" else ch for ch in text)
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    out: list[str] = [r"\A"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < n:
+                out.append(re.escape(pattern[i + 1]))
+                i += 2
+            else:
+                out.append(r"\\")
+                i += 1
+        elif ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                if pattern[j] == "\\" and j + 1 < n:
+                    j += 2
+                else:
+                    j += 1
+            if j >= n:
+                out.append(r"\[")
+                i += 1
+            else:
+                body = pattern[i + 1 : j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                if body.startswith("^"):
+                    out.append(f"[{body}/]")
+                else:
+                    out.append(f"[{body}]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append(r"\Z")
+    return re.compile("".join(out))
+
+
+def _glob_match(pattern: str, text: str) -> bool:
+    try:
+        return _glob_to_regex(pattern).match(text) is not None
+    except re.error:
+        return False
+
+
+def _normalize_glob(raw: str) -> tuple[str, bool, bool]:
+    """Return (cleaned_pattern, anchored, dir_only) for a glob body without leading '!'."""
+    rooted = raw.startswith("/")
+    pat = raw.lstrip("/")
+    dir_only = pat.endswith("/")
+    pat_clean = pat.rstrip("/")
+    anchored = rooted or ("/" in pat_clean)
+    return pat_clean, anchored, dir_only
+
+
+def _glob_matches_file(rel: PurePosixPath, raw: str) -> bool:
+    pat_clean, anchored, dir_only = _normalize_glob(raw)
+    if not pat_clean:
+        return False
+    if dir_only:
+        effective = f"{pat_clean}/**" if anchored else f"**/{pat_clean}/**"
+    else:
+        effective = pat_clean if anchored else f"**/{pat_clean}"
+    return _glob_match(effective, rel.as_posix())
+
+
+def _git_grep_pathspecs(
+    rel: PurePosixPath,
+    is_file: bool,
+    effective_hidden: bool,
+    globs: list[str],
+) -> list[str]:
+    positive_raw = [g for g in globs if not g.startswith("!")]
+    negative_raw = [g[1:] for g in globs if g.startswith("!")]
+    rel_str = str(rel)
+    excludes: list[str] = (
+        []
+        if effective_hidden
+        else [":(glob,exclude)**/.*", ":(glob,exclude)**/.*/**"]
+    )
+    for body in negative_raw:
+        pat_clean, anchored, dir_only = _normalize_glob(body)
+        if not pat_clean:
+            continue
+        base = pat_clean if anchored else f"**/{pat_clean}"
+        if dir_only:
+            excludes.append(f":(glob,exclude){base}/**")
+        elif base.endswith("/**"):
+            excludes.append(f":(glob,exclude){base}")
+        else:
+            excludes.append(f":(glob,exclude){base}")
+            excludes.append(f":(glob,exclude){base}/**")
+
+    if not positive_raw:
+        # :(literal) prevents git pathspec metacharacters in sub_path from acting as globs.
+        return [f":(literal){rel_str}", *excludes]
+
+    if rel == PurePosixPath("."):
+        positives: list[str] = []
+        for raw in positive_raw:
+            pat_clean, anchored, dir_only = _normalize_glob(raw)
+            if not pat_clean:
+                continue
+            base = pat_clean if anchored else f"**/{pat_clean}"
+            if dir_only:
+                positives.append(f":(glob){base}/**")
+            else:
+                positives.append(f":(glob){base}")
+        if not positives:
+            return [f":(literal){rel_str}", f":(literal,exclude){rel_str}"]
+        return [*positives, *excludes]
+
+    if is_file:
+        if any(_glob_matches_file(rel, raw) for raw in positive_raw):
+            return [f":(literal){rel_str}", *excludes]
+        return [f":(literal){rel_str}", f":(literal,exclude){rel_str}"]
+
+    # rel is a subdirectory: scope every positive glob beneath escaped rel.
+    esc_rel = _escape_git_glob(rel_str)
+    rel_prefix = f"{rel_str}/"
+    positives = []
+    for raw in positive_raw:
+        rooted = raw.startswith("/")
+        pat_clean, anchored, dir_only = _normalize_glob(raw)
+        if not pat_clean:
+            continue
+        if not anchored:
+            if dir_only:
+                if any(_glob_match(pat_clean, part) for part in rel.parts):
+                    positives.append(f":(glob){esc_rel}/**")
+                else:
+                    positives.append(f":(glob){esc_rel}/**/{pat_clean}/**")
+            else:
+                positives.append(f":(glob){esc_rel}/**/{pat_clean}")
+        elif pat_clean == rel_str:
+            positives.append(f":(glob){esc_rel}/**")
+        elif pat_clean.startswith(rel_prefix):
+            suffix = pat_clean[len(rel_prefix) :]
+            if dir_only:
+                positives.append(f":(glob){esc_rel}/{suffix}/**")
+            else:
+                positives.append(f":(glob){esc_rel}/{suffix}")
+        elif rooted:
+            continue
+        else:
+            if dir_only:
+                positives.append(f":(glob){esc_rel}/{pat_clean}/**")
+            else:
+                positives.append(f":(glob){esc_rel}/{pat_clean}")
+
+    if not positives:
+        return [f":(literal){rel_str}", f":(literal,exclude){rel_str}"]
+    return [*positives, *excludes]
+
+
+def _truncate_match_text(
+    text: str,
+    pattern: str,
+    *,
+    partial_eof: bool = False,
+    regex: bool = False,
+    ignore_case: bool = False,
+) -> str:
     text = text.removesuffix("\r")
     has_left = text.startswith(_TRUNCATED_PREFIX)
     if has_left:
@@ -262,13 +463,29 @@ def _truncate_match_text(text: str, pattern: str, *, partial_eof: bool = False) 
         text = text[: -len(_TRUNCATED_SUFFIX)]
     if len(text) > _MAX_MATCH_TEXT:
         n = len(text)
-        idx = text.find(pattern) if pattern else -1
+        idx = -1
+        match_len = len(pattern)
+        if pattern:
+            if regex:
+                try:
+                    found = re.search(
+                        pattern, text, re.IGNORECASE if ignore_case else 0
+                    )
+                except re.error:
+                    found = None
+                if found is not None:
+                    idx = found.start()
+                    match_len = found.end() - found.start()
+            elif ignore_case:
+                idx = text.lower().find(pattern.lower())
+            else:
+                idx = text.find(pattern)
         if idx < 0:
             start = 0
-        elif len(pattern) >= _MAX_MATCH_TEXT:
+        elif match_len >= _MAX_MATCH_TEXT:
             start = idx
         else:
-            start = idx - (_MAX_MATCH_TEXT - len(pattern)) // 2
+            start = idx - (_MAX_MATCH_TEXT - match_len) // 2
             start = max(0, min(start, n - _MAX_MATCH_TEXT))
         end = start + _MAX_MATCH_TEXT
         has_left = has_left or start > 0
@@ -288,22 +505,52 @@ async def search(
     sub_path: str,
     max_results: int,
     include_hidden: bool,
+    *,
+    regex: bool = False,
+    ignore_case: bool = False,
+    globs: list[str] | None = None,
 ) -> dict[str, Any]:
-    path = relative_path(sub_path)
+    readonly_roots = project.settings.readonly_roots
+    parsed = parse_read_path(sub_path, readonly_roots)
     if not pattern or "\0" in pattern or "\n" in pattern or max_results < 1:
         raise GhosthandError(
             "INVALID_ARGUMENT",
             "Provide a nonempty single-line pattern and a positive max_results",
         )
+    active_globs: list[str] = []
+    if globs is not None:
+        raw_globs: object = globs
+        if not isinstance(raw_globs, list):
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "globs must be a list of nonempty single-line glob strings",
+                fields=["globs"],
+            )
+        for item in raw_globs:
+            if (
+                not isinstance(item, str)
+                or not item
+                or item == "!"
+                or "\0" in item
+                or "\n" in item
+            ):
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    "Each glob must be a nonempty single-line pattern and not '!' alone",
+                    fields=["globs"],
+                )
+            active_globs.append(item)
     needle = shlex.quote(pattern)
 
     async def _op(
         connection: RemoteConnection,
         sftp: RemoteFileSystem,
         root: PurePosixPath,
-    ) -> dict[str, Any]:
-        details["path"] = str(root / path)
-        resolved = await resolve_path(sftp, root, path)
+    ) -> tuple[dict[str, Any], PurePosixPath, bool, int]:
+        details["path"] = str(parsed if parsed.is_absolute() else root / parsed)
+        resolved, is_readonly = await resolve_read_path(
+            sftp, root, readonly_roots, sub_path
+        )
         details["path"] = str(resolved)
         kind = (await sftp.stat(str(resolved))).type
         if kind not in (FILEXFER_TYPE_REGULAR, FILEXFER_TYPE_DIRECTORY):
@@ -311,42 +558,81 @@ async def search(
                 "INVALID_ARGUMENT",
                 "sub_path must be a regular file or directory",
             )
-        rel = resolved.relative_to(root)
-        effective_hidden = include_hidden or any(
-            part.startswith(".") and part not in (".", "..") for part in rel.parts
-        )
-        hidden = " --hidden" if effective_hidden else ""
-        rg_opts = f"--no-require-git{hidden}"
-        rg = "rg --no-config --color=never --null -n -H -F"
-        if rel == PurePosixPath("."):
-            rg_producer = f"{rg} {rg_opts} -- {needle} ."
+        fixed = "" if regex else " -F"
+        icase = " -i" if ignore_case else ""
+        glob_opts = "".join(f" -g {shlex.quote(g)}" for g in active_globs)
+        rg = f"rg --no-config --color=never --null -n -H{fixed}{icase}"
+        if not is_readonly:
+            rel = resolved.relative_to(root)
+            effective_hidden = include_hidden or any(
+                part.startswith(".") and part not in (".", "..") for part in rel.parts
+            )
+            hidden = " --hidden" if effective_hidden else ""
+            rg_opts = f"--no-require-git{hidden}{glob_opts}"
+            if rel == PurePosixPath("."):
+                rg_producer = f"{rg} {rg_opts} -- {needle} ."
+            else:
+                # Explicit rg paths bypass ignore rules. Filter root's eligible file list first.
+                scope = shlex.quote(f"./{rel}")
+                select = shlex.quote(
+                    r'BEGIN { RS = ORS = "\0"; scope = ENVIRON["GHOSTHAND_SCOPE"] } '
+                    '$0 == scope || index($0, scope "/") == 1'
+                )
+                batch = shlex.quote(
+                    f'pattern=$1; shift; {rg} -- "$pattern" "$@"; [ "$?" -le 1 ]'
+                )
+                rg_producer = (
+                    f"rg --no-config {rg_opts} --files -0 . | GHOSTHAND_SCOPE={scope} awk {select} | "
+                    f"xargs -0 -r sh -c {batch} sh {needle}"
+                )
+            git_rel = rel
+            search_cwd = root
         else:
-            # Explicit rg paths bypass ignore rules. Filter root's eligible file list first.
-            scope = shlex.quote(f"./{rel}")
-            select = shlex.quote(
-                r'BEGIN { RS = ORS = "\0"; scope = ENVIRON["GHOSTHAND_SCOPE"] } '
-                '$0 == scope || index($0, scope "/") == 1'
+            effective_hidden = include_hidden or any(
+                part.startswith(".") and part not in (".", "..")
+                for part in resolved.parts
             )
-            batch = shlex.quote(
-                f'pattern=$1; shift; {rg} -- "$pattern" "$@"; [ "$?" -le 1 ]'
-            )
-            rg_producer = (
-                f"rg --no-config {rg_opts} --files -0 . | GHOSTHAND_SCOPE={scope} awk {select} | "
-                f"xargs -0 -r sh -c {batch} sh {needle}"
-            )
-        rg_command = _wrap_search_window(rg_producer, needle)
-        exclusions = (
-            ""
-            if effective_hidden
-            else " ':(glob,exclude)**/.*' ':(glob,exclude)**/.*/**'"
+            hidden = " --hidden" if effective_hidden else ""
+            rg_opts = f"--no-require-git{hidden}{glob_opts}"
+            if kind == FILEXFER_TYPE_DIRECTORY:
+                rg_producer = f"{rg} {rg_opts} -- {needle} ."
+                git_rel = PurePosixPath(".")
+                search_cwd = resolved
+            else:
+                target_file = shlex.quote(f"./{resolved.name}")
+                git_rel = PurePosixPath(resolved.name)
+                search_cwd = resolved.parent
+                pos_globs = [g for g in active_globs if not g.startswith("!")]
+                neg_globs = [g[1:] for g in active_globs if g.startswith("!")]
+                file_excluded = (
+                    bool(pos_globs)
+                    and not any(_glob_matches_file(git_rel, g) for g in pos_globs)
+                ) or any(_glob_matches_file(git_rel, g) for g in neg_globs)
+                if file_excluded:
+                    rg_producer = "false"
+                else:
+                    rg_producer = f"{rg} {rg_opts} -- {needle} {target_file}"
+        rg_command = _wrap_search_window(
+            rg_producer, needle, regex=regex, ignore_case=ignore_case
         )
-        # :(literal) prevents git pathspec metacharacters in sub_path from acting as globs.
-        literal_target = shlex.quote(":(literal)" + str(rel))
+        git_mode = "-E" if regex else "-F"
+        git_icase = " -i" if ignore_case else ""
+        git_pathspecs = " ".join(
+            shlex.quote(spec)
+            for spec in _git_grep_pathspecs(
+                git_rel,
+                is_file=(kind == FILEXFER_TYPE_REGULAR),
+                effective_hidden=effective_hidden,
+                globs=active_globs,
+            )
+        )
         git_grep = (
             "git grep --no-index --exclude-standard --no-color --no-column "
-            f"--null -n -F -I -e {needle} -- {literal_target}{exclusions}"
+            f"--null -n {git_mode}{git_icase} -I -e {needle} -- {git_pathspecs}"
         )
-        git = _wrap_search_window(git_grep, needle)
+        git = _wrap_search_window(
+            git_grep, needle, regex=regex, ignore_case=ignore_case
+        )
         # Prefer Linux rg/git on WSL rather than Windows binaries on DrvFs PATH.
         clean_path = getattr(connection, "clean_path", None)
         path_setup = f"export PATH={shlex.quote(clean_path)}; " if clean_path else ""
@@ -356,11 +642,16 @@ async def search(
             f"elif command -v git >/dev/null 2>&1; then {git}; "
             f"else exit {_SEARCH_BACKEND_UNAVAILABLE}; fi"
         )
-        return await run_command(
-            project, connection, command, root, timeout=30, search=True
+        return (
+            await run_command(
+                project, connection, command, search_cwd, timeout=30, search=True
+            ),
+            resolved,
+            is_readonly,
+            kind,
         )
 
-    result = await project._run_idempotent(_op)
+    result, resolved, is_readonly, kind = await project._run_idempotent(_op)
     if result["exit_code"] == _SEARCH_BACKEND_UNAVAILABLE:
         raise GhosthandError(
             "SEARCH_BACKEND_MISSING",
@@ -386,15 +677,32 @@ async def search(
             and "\\" not in filename
             and "\ufffd" not in filename
         ):
-            matches.append(
-                {
-                    "path": str(PurePosixPath(filename)),
-                    "line": int(line),
-                    "text": _truncate_match_text(
-                        text, pattern, partial_eof=partial_eof
-                    ),
-                }
-            )
+            if not is_readonly:
+                match_path: str | None = str(PurePosixPath(filename))
+            elif kind == FILEXFER_TYPE_REGULAR:
+                match_path = str(resolved)
+            else:
+                rel_match = PurePosixPath(filename)
+                if ".." in rel_match.parts or (
+                    rel_match.is_absolute() and not rel_match.is_relative_to(resolved)
+                ):
+                    match_path = None
+                else:
+                    match_path = str(resolved / rel_match)
+            if match_path is not None:
+                matches.append(
+                    {
+                        "path": match_path,
+                        "line": int(line),
+                        "text": _truncate_match_text(
+                            text,
+                            pattern,
+                            partial_eof=partial_eof,
+                            regex=regex,
+                            ignore_case=ignore_case,
+                        ),
+                    }
+                )
         if partial_eof:
             break
     if not matches and not truncated and result["exit_code"] == 0:

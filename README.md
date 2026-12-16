@@ -124,24 +124,26 @@ Run from the project folder (or pass `-C <dir>`); `-C` and `--json` work before 
 
 ```powershell
 ghosthand ls src
-ghosthand search "TODO" src --max-results 20
+ghosthand search "TODO|FIXME" src -E -i -g "*.py" -g "!tests/**" --max-results 20
 ghosthand read src/app.py -n --start-line 1                   # defaults to 200-line window; shows sha256, total_lines, eol
 ghosthand patch src/app.py --sha256 <sha> --old "DEBUG = True" --new "DEBUG = False"
 ghosthand patch src/app.py --sha256 <sha> --old "obsolete" --delete
 ghosthand patch src/app.py --sha256 <sha> --edits-file .\edits.json   # [{"old_text": ..., "new_text": ...}]
 ghosthand write notes.md --create-only --from-file .\notes.md
-'cd build && make 2>&1 | tail -n 50' | ghosthand exec --stdin --timeout 300
+ghosthand pull dist/app.tar.gz .\downloads\                   # binary/large file download; --force to overwrite
+ghosthand push .\assets\logo.png public/logo.png --create-only
+ghosthand exec --from-file .\scripts\build.sh --timeout 300   # or --script-file; strips UTF-8 BOM & normalizes CRLF->LF
 ghosthand exec --cwd src -- ls -la                            # options go before the command
 ghosthand exec --argv -- python3 -c "import sys; print(sys.argv[1:])" "a b" "c;d"
-ghosthand output <output_id> --stream stderr --offset 8000
+ghosthand output <output_id> --stream stderr --omitted-only --length 16000
 ghosthand job start -- make test; ghosthand job list; ghosthand job status <job_id> --tail-lines 50; ghosthand job kill <job_id>; ghosthand job prune
 ghosthand sudo --timeout 60 -- /usr/bin/systemctl restart nginx
 ghosthand daemon status | reload | stop
 ```
 
-- Output: compact text by default (key fields such as `sha256`, `total_lines`, `output_id`, `job_id`, `exit_code`, truncation/resume notices); `--json` prints unescaped UTF-8 structured JSON (safely escaping only characters unrepresentable on legacy console code pages). Errors go to stderr as `ERROR [<error_code>]: <message>` with safe contextual details (or a JSON error object with `--json`) and a non-zero exit code; `exec`/`sudo` exit with the remote exit code.
-- File reads, search & patches: `read` defaults to a 200-line window (`--end-line` optional), reports `eol=crlf`/`mixed` when non-LF, and strictly requires UTF-8 text up to 32 MiB (`FILE_TOO_LARGE`, `BINARY_FILE`, `NON_UTF8_FILE`, `IS_A_DIRECTORY`). `search` auto-includes hidden targets when `sub_path` is hidden (e.g. `.github/`) and truncates ultra-long lines. `patch` rejects binary/oversized files, reports exact match counts (and EOL mismatches) on `PATCH_MATCH_FAILED`, and `--old`/`--new`/`--content` accept leading `-` values directly.
-- PowerShell: use `--argv -- ...` to POSIX-quote individual arguments for `exec` / `job start`, or pass multi-line, quoted, or non-ASCII content with `--from-file`, `--edits-file`, or `--stdin`. Windows PowerShell 5.1 pipes text as ASCII by default and appends a newline; set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` for non-ASCII stdin (a leading UTF-8 BOM is stripped).
+- Output & exit codes: compact text by default (key fields such as `sha256`, `total_lines`, `output_id`, `job_id`, `exit_code`, truncation/resume notices); `--json` prints unescaped UTF-8 structured JSON (safely escaping only characters unrepresentable on legacy console code pages). Truncated `exec` output and `output` / `job status` pages align to line boundaries (falling back to character offsets only when a single line exceeds the budget). Truncated `exec` responses include `stdout_omitted_offset..stdout_omitted_end` (and `stderr_*`) and print a `ghosthand output <output_id> [--stream stderr] --omitted-only` hint; `--omitted-only` pages strictly through the omitted middle range without repeating the displayed head/tail, and `--length` defaults to `8000` (accepting up to `SSH_MAX_OUTPUT_CHARS`, default `20000`). Errors go to stderr as `ERROR [<error_code>]: <message>` with safe contextual details (or a JSON error object with `--json`) and a non-zero exit code; `exec`/`sudo` propagate the remote exit code—scripts needing unambiguous separation between remote exit code and ghosthand errors should use `--json` (or MCP `server.py`).
+- File reads, search, transfer & patches: `read` defaults to a 200-line window (`--end-line` optional), reports `eol=crlf`/`mixed` when non-LF, and strictly requires UTF-8 text up to 32 MiB (`FILE_TOO_LARGE`, `BINARY_FILE`, `NON_UTF8_FILE`, `IS_A_DIRECTORY`). `search` defaults to literal case-sensitive matching and supports `-E`/`--regex` (works with both `rg` and `git grep -E` fallback), `-i`/`--ignore-case`, and repeatable `-g`/`--glob` filters (`!` to exclude, e.g. `-g "*.py" -g "!tests/**"`, honoring ignore rules on both `rg` and `git grep`); it auto-includes hidden targets when `sub_path` is hidden (e.g. `.github/`) and truncates ultra-long lines. `pull` and `push` stream arbitrary binary/large files across both SSH (SFTP) and WSL (`wsl_fs.py`) backends with SHA-256 verification and atomic writes (`pull` saves using the remote basename when `local_path` is omitted or a directory and refuses to overwrite existing local files without `--force`; `push` stays under `REMOTE_PROJECT_ROOT` with `--sha256` / `--create-only` guards; CLI/daemon-only). `patch` rejects binary/oversized files, reports exact match counts (and EOL mismatches) on `PATCH_MATCH_FAILED`, and `--old`/`--new`/`--content` accept leading `-` values directly.
+- PowerShell: use `--argv -- ...` to POSIX-quote individual arguments for `exec` / `job start`, or pass multi-line, quoted, or non-ASCII content with `--from-file`, `--edits-file`, or `--stdin`. For multiline or non-ASCII shell scripts on Windows PowerShell 5.1, prefer `ghosthand exec --from-file <local_path>` / `ghosthand job start --from-file <local_path>` (alias `--script-file`), which reads UTF-8, strips a leading UTF-8 BOM, and normalizes CRLF to LF instead of piping via `--stdin`. Windows PowerShell 5.1 pipes text as ASCII by default and appends a newline; set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` when using `--stdin` with non-ASCII text.
 
 ### Local Daemon & `config.toml`
 
@@ -202,7 +204,8 @@ Static client-level `env` can also be added directly if you only target a single
 | `SSH_KEEPALIVE_INTERVAL` | No | `30` | SSH keepalive seconds (ignored in WSL mode) |
 | `SSH_MAX_CONCURRENT_EXEC` | No | `4` | Max concurrent foreground commands |
 | `SSH_COMMAND_BLACKLIST` | No | `[]` | JSON array of Python regexes blocking matching `ssh_exec`/`ssh_job_start` commands (`COMMAND_BLOCKED`; guardrail, not a sandbox) |
-| `SSH_MAX_OUTPUT_CHARS` | No | `20000` | Per-stream preview limit for `ssh_exec` and content cap for `ssh_read_file` |
+| `SSH_READONLY_ROOTS` | No | `[]` | Optional JSON array of absolute POSIX paths without `..` (e.g. `'["/var/log", "/etc/nginx"]'`). When set, read-only tools (`ls`, `read`, `search`, and CLI `pull`) may access paths inside canonicalized allowlisted roots (symlink escapes outside still fail with `PATH_OUTSIDE_ROOT`; `ls`/`search` return absolute paths directly usable with `read`/`pull`). Mutating/execution tools (`write`, `patch`, `push`, `exec --cwd`, `job start --cwd`, `sudo --cwd`) remain strictly confined to `REMOTE_PROJECT_ROOT` |
+| `SSH_MAX_OUTPUT_CHARS` | No | `20000` | Per-stream preview limit for `ssh_exec`, max `--length` for `output`, and content cap for `ssh_read_file`; if an agent host truncates tool outputs below 20KB, lowering this (e.g. `12000`) in `.ghosthand.env` avoids double truncation |
 | `SSH_TARGET_NAME` | No | Auto | Display label in tool responses (never overrides the `ssh_sudo_exec` approval window) |
 | `SSH_MCP_COMPAT_FULL_CONTENT` | No | `true` | Echo full JSON in text `content` alongside `structuredContent` for clients that ignore `structuredContent`; set `0`/`false` for a compact single-line summary |
 | `SSH_MCP_LOG_LEVEL` | No | `INFO` | Log level to `stderr` (`DEBUG` logs full commands and search patterns) |
@@ -210,13 +213,13 @@ Static client-level `env` can also be added directly if you only target a single
 
 ## MCP Tools
 
-All tool names stay `ssh_*` in both SSH and WSL modes (CLI commands map 1:1: `ls`, `search`, `read`, `write`, `patch`, `exec`, `output`, `job start|status|kill|list|prune`, `sudo`). Responses return full data in `structuredContent` and echo full JSON in `content` by default (set `SSH_MCP_COMPAT_FULL_CONTENT=0` for a compact summary), echoing `request_id` and `target`.
+All tool names stay `ssh_*` in both SSH and WSL modes (remote CLI commands map 1:1: `ls`, `search`, `read`, `write`, `patch`, `exec`, `output`, `job start|status|kill|list|prune`, `sudo`; `pull`/`push` are CLI/daemon-only so MCP stays strictly remote-only). Responses return full data in `structuredContent` and echo full JSON in `content` by default (set `SSH_MCP_COMPAT_FULL_CONTENT=0` for a compact summary), echoing `request_id` and `target`.
 
 | Tool | Signature | Purpose |
 | --- | --- | --- |
 | `ssh_exec` | `(command, cwd=".", timeout=30)` | Run non-interactive command in an isolated `setsid` process group with `TERM`/`KILL` cleanup |
-| `ssh_output` | `(output_id, stream="stdout", offset=0, length=8000)` | Page through cached truncated `ssh_exec` output (up to 200k chars/stream, last 8 runs) |
-| `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False)` | Literal search via `rg` (fallback `git grep`), honoring ignore rules (auto-includes hidden `sub_path`, truncates ultra-long lines) |
+| `ssh_output` | `(output_id, stream="stdout", offset=0, length=8000, omitted_only=False)` | Line-aligned paging through cached truncated `ssh_exec` output (up to 200k chars/stream, last 8 runs; `omitted_only=True` reads only the omitted middle range; `length` up to `SSH_MAX_OUTPUT_CHARS`) |
+| `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False, regex=False, ignore_case=False, globs=None)` | Literal (default) or regex search via `rg` (fallback `git grep`), with optional `ignore_case` and `globs` while honoring ignore rules (auto-includes hidden `sub_path`, truncates ultra-long lines) |
 | `ssh_ls` | `(rel_path=".", max_entries=100)` | List immediate directory entries sorted directories-first (1–500) with types, sizes, and `skipped_entries` count |
 | `ssh_read_file` | `(rel_path, start_line=1, end_line=None)` | Stream-read strict UTF-8 line range (default `start_line + 199`, 32 MiB cap) with `end_line`, `eol`, `total_lines`, and full-file `sha256` |
 | `ssh_write_file` | `(rel_path, content, expected_sha256=None, create_only=False)` | Atomic UTF-8 write via `0o600` sibling temp file with optional SHA-256 or `create_only` guard |

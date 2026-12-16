@@ -342,3 +342,78 @@ async def test_job_status_tail_lines_validation_and_reconnect(remote, mock_files
     assert capped["offset"] == len(log_data) - 10
     assert capped["next_offset"] == len(log_data)
     assert capped["log_truncated"] is True
+
+
+async def test_job_status_line_aligned_paging_and_flexible_length(remote):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from ghosthand.settings import OUTPUT_LIMIT
+
+    project, _, connection, sftp = remote
+    job_id = "c" * 32
+    multiline = "".join(f"job-line-{i:04d} ok\n" for i in range(1_600))  # 17 chars/line = 27,200
+    raw = multiline.encode()
+
+    async def read_offset(size=-1, offset=None):
+        start = 0 if offset is None else offset
+        return raw[start:] if size < 0 else raw[start : start + size]
+
+    @asynccontextmanager
+    async def open_log(_path, _mode, **_kwargs):
+        yield SimpleNamespace(read=read_offset)
+
+    sftp.open.side_effect = open_log
+    ok_reply = SimpleNamespace(
+        exit_status=0,
+        stdout=json.dumps(
+            {
+                "state": "exited",
+                "exit_code": 0,
+                "duration_ms": 5,
+                "log_path": f"/logs/{job_id}/log",
+                "log_size": len(raw),
+            }
+        ),
+    )
+    connection.run = AsyncMock(return_value=ok_reply)
+
+    # Default page size (8,000) aligns cleanly to line boundaries across all pages.
+    collected: list[str] = []
+    offset = 0
+    while offset < len(multiline):
+        page = await project.ssh_job_status(job_id, offset=offset)
+        assert len(page["content"]) <= 8_000
+        if page["next_offset"] < page["available_chars"]:
+            assert page["content"].endswith("\n")
+        collected.append(page["content"])
+        offset = page["next_offset"]
+    assert "".join(collected) == multiline
+
+    # Explicit length > 8,000 up to output_limit is honored and line-aligned.
+    medium = await project.ssh_job_status(job_id, offset=0, length=15_000)
+    assert 8_000 < len(medium["content"]) <= 15_000
+    assert medium["content"].endswith("\n")
+    capped = await project.ssh_job_status(job_id, offset=0, length=50_000)
+    assert 15_000 < len(capped["content"]) <= OUTPUT_LIMIT
+    assert capped["content"].endswith("\n")
+
+    # Single line longer than page size falls back to raw slice for forward progress.
+    long_job = "d" * 32
+    raw = b"x" * 25_000
+    connection.run = AsyncMock(
+        return_value=SimpleNamespace(
+            exit_status=0,
+            stdout=json.dumps(
+                {
+                    "state": "exited",
+                    "exit_code": 0,
+                    "duration_ms": 5,
+                    "log_path": f"/logs/{long_job}/log",
+                    "log_size": len(raw),
+                }
+            ),
+        )
+    )
+    fallback = await project.ssh_job_status(long_job, offset=0, length=12_000)
+    assert len(fallback["content"]) == 12_000 and fallback["next_offset"] == 12_000

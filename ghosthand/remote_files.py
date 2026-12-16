@@ -6,12 +6,13 @@ import codecs
 import difflib
 import inspect
 import io
+import os
 import re
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from hashlib import sha256
-from pathlib import PurePosixPath
-from stat import S_IMODE
+from pathlib import Path, PurePosixPath
+from stat import S_IMODE, S_ISREG
 from typing import Annotated, Any, cast
 from uuid import uuid4
 
@@ -27,6 +28,7 @@ from typing_extensions import TypedDict
 
 from .backend import (
     DirEntry,
+    FileAttrs,
     ProjectContext,
     RemoteConnection,
     RemoteFile,
@@ -85,6 +87,54 @@ async def resolve_path(
             "PATH_OUTSIDE_ROOT", "Path resolves outside REMOTE_PROJECT_ROOT"
         )
     return resolved
+
+
+def parse_read_path(
+    raw_path: str,
+    readonly_roots: tuple[PurePosixPath, ...],
+) -> PurePosixPath:
+    if not raw_path or "\0" in raw_path or "\\" in raw_path:
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "Expected a relative POSIX path within REMOTE_PROJECT_ROOT without '..'",
+        )
+    parsed = PurePosixPath(raw_path)
+    if ".." in parsed.parts or (parsed.is_absolute() and not readonly_roots):
+        raise GhosthandError(
+            "PATH_OUTSIDE_ROOT",
+            "Expected a relative POSIX path within REMOTE_PROJECT_ROOT without '..'",
+        )
+    return parsed
+
+
+async def resolve_read_path(
+    sftp: RemoteFileSystem,
+    root: PurePosixPath,
+    readonly_roots: tuple[PurePosixPath, ...],
+    raw_path: str,
+) -> tuple[PurePosixPath, bool]:
+    """Resolve a project-relative path under root, or an allowlisted absolute path under readonly_roots."""
+    parsed = parse_read_path(raw_path, readonly_roots)
+    if not parsed.is_absolute():
+        return await resolve_path(sftp, root, parsed), False
+    canonical_allowed: list[PurePosixPath] = []
+    for readonly_root in readonly_roots:
+        # Skip temporarily absent optional directories so remaining allowlisted roots stay usable.
+        with suppress(*MISSING_PATH):
+            candidate = PurePosixPath(await sftp.realpath(str(readonly_root)))
+            if candidate.is_absolute() and ".." not in candidate.parts:
+                canonical_allowed.append(candidate)
+    resolved = PurePosixPath(await sftp.realpath(str(parsed)))
+    if (
+        not resolved.is_absolute()
+        or ".." in resolved.parts
+        or not any(resolved.is_relative_to(allowed) for allowed in canonical_allowed)
+    ):
+        raise GhosthandError(
+            "PATH_OUTSIDE_ROOT",
+            "Path resolves outside REMOTE_PROJECT_ROOT and SSH_READONLY_ROOTS",
+        )
+    return resolved, True
 
 
 async def _read_file_range(
@@ -209,7 +259,8 @@ async def list_directory(
     rel_path: str,
     max_entries: int,
 ) -> dict[str, Any]:
-    path = relative_path(rel_path)
+    readonly_roots = project.settings.readonly_roots
+    parsed = parse_read_path(rel_path, readonly_roots)
     if not 1 <= max_entries <= 500:
         raise GhosthandError("INVALID_ARGUMENT", "Expected 1 <= max_entries <= 500")
 
@@ -218,10 +269,12 @@ async def list_directory(
         sftp: RemoteFileSystem,
         root: PurePosixPath,
     ) -> dict[str, Any]:
-        details["path"] = str(root / path)
-        resolved = await resolve_path(sftp, root, path)
+        details["path"] = str(parsed if parsed.is_absolute() else root / parsed)
+        resolved, is_readonly = await resolve_read_path(
+            sftp, root, readonly_roots, rel_path
+        )
         details["path"] = str(resolved)
-        parent = resolved.relative_to(root)
+        parent = resolved if is_readonly else resolved.relative_to(root)
         scan_cap = max(max_entries, _LS_SCAN_MIN)
         entries: list[dict[str, Any]] = []
         skipped_entries = 0
@@ -300,7 +353,8 @@ async def read_file(
     start_line: int,
     end_line: int | None = None,
 ) -> dict[str, Any]:
-    path = relative_path(rel_path)
+    readonly_roots = project.settings.readonly_roots
+    parsed = parse_read_path(rel_path, readonly_roots)
     resolved_end_line = start_line + 199 if end_line is None else end_line
     if start_line < 1 or resolved_end_line < start_line:
         raise GhosthandError("INVALID_ARGUMENT", "Expected 1 <= start_line <= end_line")
@@ -310,8 +364,9 @@ async def read_file(
         sftp: RemoteFileSystem,
         root: PurePosixPath,
     ) -> dict[str, Any]:
-        details["path"] = str(root / path)
-        resolved = str(await resolve_path(sftp, root, path))
+        details["path"] = str(parsed if parsed.is_absolute() else root / parsed)
+        resolved_path, _ = await resolve_read_path(sftp, root, readonly_roots, rel_path)
+        resolved = str(resolved_path)
         details["path"] = resolved
         attrs = await sftp.stat(resolved)
         if attrs.type == FILEXFER_TYPE_DIRECTORY:
@@ -527,46 +582,13 @@ async def update_file(
                 created = True
                 if await file.write(data) != len(data):
                     raise GhosthandError("IO_ERROR", "Incomplete SFTP write")
-            if existing is not None and existing.permissions is not None:
-                # Preserve existing file mode where supported; DrvFs and restricted SFTP servers may refuse chmod.
-                with suppress(*UNSUPPORTED_ERRORS):
-                    await sftp.chmod(temporary, S_IMODE(existing.permissions))
-            try:
-                # Atomic commit ladder: create_only prefers hardlink (atomic no-clobber) then SFTP v3 rename; overwrites use posix_rename.
-                if create_only:
-                    try:
-                        await sftp.link(temporary, destination)
-                        atomic_method = "hardlink"
-                    except UNSUPPORTED_ERRORS:
-                        await sftp.rename(temporary, destination)
-                        atomic_method = "rename"
-                elif existing is None:
-                    # New-file writes also use non-overwriting rename so an external concurrent create is not silently clobbered.
-                    await sftp.rename(temporary, destination)
-                    atomic_method = "rename"
-                else:
-                    await sftp.posix_rename(temporary, destination)
-                    atomic_method = "posix_rename"
-            except EXISTS_ERRORS as exc:
-                if existing is not None:
-                    raise
-                raise GhosthandError(
-                    "TARGET_EXISTS", "Destination already exists"
-                ) from exc
-            except asyncssh.SFTPFailure as exc:
-                # Some SFTP servers return generic FX_FAILURE instead of FX_FILE_ALREADY_EXISTS when rename/link collides.
-                if existing is None:
-                    with suppress(*MISSING_PATH):
-                        await sftp.lstat(destination)
-                        raise GhosthandError(
-                            "TARGET_EXISTS", "Destination already exists"
-                        ) from exc
-                raise
-            except UNSUPPORTED_ERRORS as exc:
-                raise GhosthandError(
-                    "ATOMIC_UNSUPPORTED",
-                    "Server does not support the required atomic write operation",
-                ) from exc
+            atomic_method = await _commit_staged_file(
+                sftp,
+                temporary,
+                destination,
+                existing=existing,
+                create_only=create_only,
+            )
             # Hardlink leaves the temp path behind; rename and posix_rename already moved it away.
             created = atomic_method == "hardlink"
         finally:
@@ -581,4 +603,423 @@ async def update_file(
         "atomic_method": atomic_method,
         **preview,
         **details,
+    }
+
+
+async def _commit_staged_file(
+    sftp: RemoteFileSystem,
+    temporary: str,
+    destination: str,
+    *,
+    existing: FileAttrs | None,
+    create_only: bool,
+) -> str:
+    if existing is not None and existing.permissions is not None:
+        # Preserve existing file mode where supported; DrvFs and restricted SFTP servers may refuse chmod.
+        with suppress(*UNSUPPORTED_ERRORS):
+            await sftp.chmod(temporary, S_IMODE(existing.permissions))
+    try:
+        # Atomic commit ladder: create_only prefers hardlink (atomic no-clobber) then SFTP v3 rename; overwrites use posix_rename.
+        if create_only:
+            try:
+                await sftp.link(temporary, destination)
+                return "hardlink"
+            except UNSUPPORTED_ERRORS:
+                await sftp.rename(temporary, destination)
+                return "rename"
+        if existing is None:
+            # New-file writes also use non-overwriting rename so an external concurrent create is not silently clobbered.
+            await sftp.rename(temporary, destination)
+            return "rename"
+        await sftp.posix_rename(temporary, destination)
+        return "posix_rename"
+    except EXISTS_ERRORS as exc:
+        if existing is not None:
+            raise
+        raise GhosthandError("TARGET_EXISTS", "Destination already exists") from exc
+    except asyncssh.SFTPFailure as exc:
+        # Some SFTP servers return generic FX_FAILURE instead of FX_FILE_ALREADY_EXISTS when rename/link collides.
+        if existing is None:
+            with suppress(*MISSING_PATH):
+                await sftp.lstat(destination)
+                raise GhosthandError(
+                    "TARGET_EXISTS", "Destination already exists"
+                ) from exc
+        raise
+    except UNSUPPORTED_ERRORS as exc:
+        raise GhosthandError(
+            "ATOMIC_UNSUPPORTED",
+            "Server does not support the required atomic write operation",
+        ) from exc
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        step = os.write(fd, view[written:])
+        if step <= 0:
+            raise OSError("Incomplete local file write")
+        written += step
+
+
+async def download_file(
+    project: ProjectContext,
+    details: dict[str, Any],
+    rel_path: str,
+    local_path: str,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    readonly_roots = project.settings.readonly_roots
+    path = parse_read_path(rel_path, readonly_roots)
+    if path == PurePosixPath(".") or not path.name:
+        raise GhosthandError("INVALID_ARGUMENT", "rel_path must name a file")
+    if not local_path or "\0" in local_path or not Path(local_path).is_absolute():
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "local_path must be an absolute local path"
+        )
+
+    dest = Path(local_path)
+    if dest.is_symlink():
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "Local destination must not be a symlink"
+        )
+    if dest.exists() and dest.is_dir():
+        dest = dest / path.name
+    if dest.is_symlink():
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "Local destination must not be a symlink"
+        )
+    if dest.exists():
+        if not dest.is_file():
+            raise GhosthandError(
+                "INVALID_ARGUMENT", "Local destination must be a regular file"
+            )
+        if not force:
+            raise GhosthandError(
+                "TARGET_EXISTS",
+                f"Local destination already exists: {dest} (pass --force to overwrite)",
+            )
+    for ancestor in dest.parents:
+        if ancestor.exists() or ancestor.is_symlink():
+            if not ancestor.is_dir():
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    f"Local destination parent is not a directory: {ancestor}",
+                )
+            break
+
+    binary_flag = getattr(os, "O_BINARY", 0)
+
+    async def _op(
+        _connection: RemoteConnection,
+        sftp: RemoteFileSystem,
+        root: PurePosixPath,
+    ) -> dict[str, Any]:
+        details["path"] = str(path if path.is_absolute() else root / path)
+        resolved_path, _ = await resolve_read_path(sftp, root, readonly_roots, rel_path)
+        resolved = str(resolved_path)
+        details["path"] = resolved
+        attrs = await sftp.stat(resolved)
+        if attrs.type == FILEXFER_TYPE_DIRECTORY:
+            raise GhosthandError(
+                "IS_A_DIRECTORY", "Path is a directory, not a regular file"
+            )
+        if attrs.type != FILEXFER_TYPE_REGULAR:
+            raise GhosthandError("PATH_NOT_FOUND", "Path must be a regular file")
+
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except PermissionError as exc:
+            raise GhosthandError(
+                "PERMISSION_DENIED",
+                f"Local directory access denied: {dest.parent}",
+            ) from exc
+        except OSError as exc:
+            raise GhosthandError(
+                "INVALID_ARGUMENT" if not dest.parent.is_dir() else "IO_ERROR",
+                f"Cannot create local destination directory {dest.parent}: {exc}",
+            ) from exc
+        if not dest.parent.is_dir():
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                f"Local destination parent is not a directory: {dest.parent}",
+            )
+
+        temp_path = dest.with_name(f".ghosthand-pull-{uuid4().hex}.tmp")
+        fd: int | None = None
+        temp_exists = False
+        digest = sha256()
+        total_bytes = 0
+        try:
+            try:
+                fd = os.open(
+                    temp_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary_flag,
+                    0o600,
+                )
+                temp_exists = True
+            except PermissionError as exc:
+                raise GhosthandError(
+                    "PERMISSION_DENIED",
+                    f"Local file access denied: {temp_path}",
+                ) from exc
+            except OSError as exc:
+                raise GhosthandError(
+                    "IO_ERROR",
+                    f"Cannot create local temporary file {temp_path}: {exc}",
+                ) from exc
+
+            async with sftp.open(resolved, "rb") as remote_file:
+                while chunk := await remote_file.read(_SFTP_READ_SIZE):
+                    raw = bytes(chunk)
+                    try:
+                        _write_all_fd(fd, raw)
+                    except PermissionError as exc:
+                        raise GhosthandError(
+                            "PERMISSION_DENIED",
+                            f"Local file access denied: {temp_path}",
+                        ) from exc
+                    except OSError as exc:
+                        raise GhosthandError(
+                            "IO_ERROR",
+                            f"Failed writing local temporary file {temp_path}: {exc}",
+                        ) from exc
+                    digest.update(raw)
+                    total_bytes += len(raw)
+
+            try:
+                os.close(fd)
+            except OSError as exc:
+                fd = None
+                raise GhosthandError(
+                    "IO_ERROR",
+                    f"Failed closing local temporary file {temp_path}: {exc}",
+                ) from exc
+            fd = None
+
+            if dest.is_symlink():
+                raise GhosthandError(
+                    "INVALID_ARGUMENT", "Local destination must not be a symlink"
+                )
+            if dest.exists() and not dest.is_file():
+                raise GhosthandError(
+                    "INVALID_ARGUMENT", "Local destination must be a regular file"
+                )
+
+            if not force:
+                # Publish atomically without clobbering; fall back to existence check + os.replace where hardlinks are unsupported.
+                try:
+                    os.link(temp_path, dest)
+                except FileExistsError as exc:
+                    raise GhosthandError(
+                        "TARGET_EXISTS",
+                        f"Local destination already exists: {dest} (pass --force to overwrite)",
+                    ) from exc
+                except (OSError, NotImplementedError):
+                    if dest.exists() or dest.is_symlink():
+                        raise GhosthandError(
+                            "TARGET_EXISTS",
+                            f"Local destination already exists: {dest} (pass --force to overwrite)",
+                        ) from None
+                    try:
+                        os.replace(temp_path, dest)
+                    except PermissionError as exc:
+                        raise GhosthandError(
+                            "PERMISSION_DENIED",
+                            f"Local file access denied: {dest}",
+                        ) from exc
+                    except OSError as exc:
+                        raise GhosthandError(
+                            "IO_ERROR",
+                            f"Failed committing local file {dest}: {exc}",
+                        ) from exc
+                    temp_exists = False
+            else:
+                try:
+                    os.replace(temp_path, dest)
+                except PermissionError as exc:
+                    raise GhosthandError(
+                        "PERMISSION_DENIED",
+                        f"Local file access denied: {dest}",
+                    ) from exc
+                except OSError as exc:
+                    raise GhosthandError(
+                        "IO_ERROR",
+                        f"Failed committing local file {dest}: {exc}",
+                    ) from exc
+                temp_exists = False
+        finally:
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+            if temp_exists:
+                with suppress(OSError):
+                    temp_path.unlink()
+
+        return {
+            "path": resolved,
+            "local_path": str(dest),
+            "bytes_transferred": total_bytes,
+            "sha256": digest.hexdigest(),
+        }
+
+    result = await project._run_idempotent(_op)
+    return {**details, **result}
+
+
+async def upload_file(
+    project: ProjectContext,
+    details: dict[str, Any],
+    local_path: str,
+    rel_path: str,
+    expected_sha256: str | None = None,
+    create_only: bool = False,
+) -> dict[str, Any]:
+    path = relative_path(rel_path)
+    if path == PurePosixPath("."):
+        raise GhosthandError("INVALID_ARGUMENT", "rel_path must name a file")
+    if create_only and expected_sha256 is not None:
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "create_only and expected_sha256 are mutually exclusive",
+        )
+    if expected_sha256 is not None and not re.fullmatch(
+        r"[0-9a-fA-F]{64}", expected_sha256
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "expected_sha256 must be a 64-digit hexadecimal hash",
+        )
+    if not local_path or "\0" in local_path or not Path(local_path).is_absolute():
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "local_path must be an absolute local path"
+        )
+
+    src = Path(local_path)
+    try:
+        src_stat = src.stat()
+    except FileNotFoundError as exc:
+        raise GhosthandError(
+            "PATH_NOT_FOUND", f"Local source file does not exist: {src}"
+        ) from exc
+    except PermissionError as exc:
+        raise GhosthandError(
+            "PERMISSION_DENIED", f"Local file access denied: {src}"
+        ) from exc
+    except OSError as exc:
+        raise GhosthandError(
+            "IO_ERROR", f"Cannot access local source file {src}: {exc}"
+        ) from exc
+    if not S_ISREG(src_stat.st_mode):
+        raise GhosthandError(
+            "INVALID_ARGUMENT", f"Local source must be a regular file: {src}"
+        )
+
+    async with project._write_lock, project._session() as (_, sftp, root):
+        details["path"] = str(root / path)
+        if expected_sha256 is None:
+            parent = await _ensure_parent_dir(sftp, root, path.parent)
+        else:
+            # Optimistic-locked writes target an existing file; never create parent directories on a missing path.
+            try:
+                parent = await resolve_path(sftp, root, path.parent)
+            except MISSING_PATH:
+                raise GhosthandError(
+                    "SHA256_CONFLICT",
+                    "SHA-256 conflict: destination has changed or is missing",
+                    current_sha256=None,
+                ) from None
+        destination = str(parent / path.name)
+        details["path"] = destination
+        existing = None
+        with suppress(*MISSING_PATH):
+            existing = await sftp.lstat(destination)
+
+        if create_only and existing is not None:
+            raise GhosthandError("TARGET_EXISTS", "Destination already exists")
+        if existing is not None and existing.type != FILEXFER_TYPE_REGULAR:
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "Existing destination must be a regular file",
+            )
+        if expected_sha256 is not None:
+            current_sha256 = None
+            if existing is not None:
+                current_digest = sha256()
+                async with sftp.open(destination, "rb") as remote_existing:
+                    while chunk := await remote_existing.read(_SFTP_READ_SIZE):
+                        current_digest.update(bytes(chunk))
+                current_sha256 = current_digest.hexdigest()
+            if current_sha256 != expected_sha256.lower():
+                raise GhosthandError(
+                    "SHA256_CONFLICT",
+                    "SHA-256 conflict: destination has changed or is missing",
+                    current_sha256=current_sha256,
+                )
+
+        try:
+            local_file = await anyio.open_file(src, "rb")
+        except FileNotFoundError as exc:
+            raise GhosthandError(
+                "PATH_NOT_FOUND", f"Local source file does not exist: {src}"
+            ) from exc
+        except PermissionError as exc:
+            raise GhosthandError(
+                "PERMISSION_DENIED", f"Local file access denied: {src}"
+            ) from exc
+        except OSError as exc:
+            raise GhosthandError(
+                "IO_ERROR", f"Cannot open local source file {src}: {exc}"
+            ) from exc
+
+        temporary = str(parent / f".ssh-mcp-{uuid4().hex}.tmp")
+        created = False
+        digest = sha256()
+        total_bytes = 0
+        try:
+            try:
+                async with sftp.open(
+                    temporary, "xb", attrs=asyncssh.SFTPAttrs(permissions=0o600)
+                ) as remote_file:
+                    created = True
+                    while True:
+                        try:
+                            chunk = await local_file.read(_SFTP_READ_SIZE)
+                        except OSError as exc:
+                            raise GhosthandError(
+                                "IO_ERROR",
+                                f"Failed reading local source file {src}: {exc}",
+                            ) from exc
+                        if not chunk:
+                            break
+                        if await remote_file.write(chunk) != len(chunk):
+                            raise GhosthandError("IO_ERROR", "Incomplete SFTP write")
+                        digest.update(chunk)
+                        total_bytes += len(chunk)
+            finally:
+                with anyio.move_on_after(3, shield=True), suppress(OSError):
+                    await local_file.aclose()
+            atomic_method = await _commit_staged_file(
+                sftp,
+                temporary,
+                destination,
+                existing=existing,
+                create_only=create_only,
+            )
+            created = atomic_method == "hardlink"
+        finally:
+            if created:
+                # Shield temp cleanup so task cancellation after staging does not orphan remote .tmp files.
+                with anyio.move_on_after(3, shield=True), suppress(*FS_ERRORS):
+                    await sftp.remove(temporary)
+
+    return {
+        **details,
+        "path": destination,
+        "local_path": str(src),
+        "bytes_transferred": total_bytes,
+        "sha256": digest.hexdigest(),
+        "atomic_method": atomic_method,
     }

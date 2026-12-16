@@ -447,3 +447,174 @@ async def test_compact_summary_exec_job_fields_and_lifespan_close(remote, monkey
     async with server._mcp_server.lifespan(server._mcp_server):
         pass
     close_spy.assert_awaited_once()
+
+
+async def test_mcp_ssh_output_omitted_only_and_flexible_length(remote, process):
+    project, _, connection, _ = remote
+    lines = "".join(f"entry-{i:04d} ok\n" for i in range(2_500))  # 35,000 chars
+    connection.create_process.side_effect = [process(lines)]
+    server = create_server(project)
+
+    exec_reply = await server.call_tool("ssh_exec", {"command": "dump"})
+    assert isinstance(exec_reply, CallToolResult) and not exec_reply.isError
+    exec_payload = exec_reply.structuredContent
+    assert exec_payload is not None
+    oid = exec_payload["output_id"]
+    omitted_start = exec_payload["stdout_omitted_offset"]
+    omitted_end = exec_payload["stdout_omitted_end"]
+    assert omitted_start < omitted_end
+
+    # Invalid omitted_only type rejected by MCP schema validation.
+    invalid = await server.call_tool(
+        "ssh_output", {"output_id": oid, "omitted_only": ["bad"]}
+    )
+    assert isinstance(invalid, CallToolResult) and invalid.isError
+    assert invalid.structuredContent is not None
+    assert invalid.structuredContent["error_code"] == "INVALID_ARGUMENT"
+
+    # omitted_only=True with explicit length > 8,000 reads only the omitted middle cleanly.
+    page = await server.call_tool(
+        "ssh_output",
+        {"output_id": oid, "omitted_only": True, "length": 15_000},
+    )
+    assert isinstance(page, CallToolResult) and not page.isError
+    payload = page.structuredContent
+    assert payload is not None
+    assert payload["offset"] == omitted_start
+    assert payload["omitted_start"] == omitted_start
+    assert payload["omitted_end"] == omitted_end
+    assert payload["omitted_only"] is True
+    assert 8_000 < len(payload["content"]) <= 15_000
+    assert payload["content"].endswith("\n")
+
+
+async def test_search_mcp_schema_and_invocation(remote, process):
+    import shlex
+
+    project, connect, connection, _ = remote
+    server = create_server(project)
+    tools = await server.list_tools()
+    search_tool = next(tool for tool in tools if tool.name == "ssh_search")
+    props = search_tool.inputSchema["properties"]
+    assert search_tool.inputSchema["additionalProperties"] is False
+    assert search_tool.inputSchema["required"] == ["pattern"]
+    assert props["regex"]["type"] == "boolean"
+    assert props["regex"]["default"] is False
+    assert props["ignore_case"]["type"] == "boolean"
+    assert props["ignore_case"]["default"] is False
+    assert props["globs"]["default"] is None
+
+    # Invalid globs rejected before touching SSH.
+    for bad_globs in ([123], ["*.py", ""], ["!"]):
+        invalid = await server.call_tool(
+            "ssh_search", {"pattern": "needle", "globs": bad_globs}
+        )
+        assert isinstance(invalid, CallToolResult) and invalid.isError
+        assert invalid.structuredContent is not None
+        assert invalid.structuredContent["error_code"] == "INVALID_ARGUMENT"
+    connect.assert_not_awaited()
+
+    # Valid invocation forwards regex, ignore_case, and globs to remote_exec.search.
+    connection.create_process.side_effect = None
+    connection.create_process.return_value = process("./src/app.py\x004:Foo123\n")
+    result = await server.call_tool(
+        "ssh_search",
+        {
+            "pattern": r"foo\d+",
+            "sub_path": "src",
+            "regex": True,
+            "ignore_case": True,
+            "globs": ["*.py", "!test_*.py"],
+        },
+    )
+    assert isinstance(result, CallToolResult) and not result.isError
+    assert result.structuredContent is not None
+    assert result.structuredContent["matches"] == [
+        {"path": "src/app.py", "line": 4, "text": "Foo123"}
+    ]
+    command = shlex.split(connection.create_process.call_args.args[0])[-1]
+    assert "-g '*.py' -g '!test_*.py'" in command
+    assert "-n -H -i" in command
+    assert "-n -E -i" in command
+
+
+async def test_mcp_readonly_roots_allow_read_tools_and_block_mutating_or_exec_tools(
+    remote, process, mock_files, monkeypatch
+):
+    from pathlib import PurePosixPath
+    from unittest.mock import AsyncMock
+
+    import asyncssh
+    from asyncssh.constants import FILEXFER_TYPE_DIRECTORY, FILEXFER_TYPE_REGULAR
+
+    project, connect, connection, sftp = remote
+    project.sudo_enabled = True
+    project.settings = replace(
+        project.settings,
+        readonly_roots=(PurePosixPath("/var/log"), PurePosixPath("/etc/nginx")),
+    )
+    approve_spy = AsyncMock(side_effect=AssertionError("sudo approval must not run"))
+    monkeypatch.setattr("ghosthand.sudo._approve_sudo", approve_spy)
+    server = create_server(project)
+
+    # All write / patch / exec / job_start / sudo tools MUST reject allowlisted readonly roots before connecting.
+    for tool_name, arguments in (
+        ("ssh_write_file", {"rel_path": "/etc/nginx/nginx.conf", "content": "x"}),
+        (
+            "ssh_patch_file",
+            {
+                "rel_path": "/etc/nginx/nginx.conf",
+                "edits": [{"old_text": "a", "new_text": "b"}],
+                "expected_sha256": "0" * 64,
+            },
+        ),
+        ("ssh_exec", {"command": "id", "cwd": "/var/log"}),
+        ("ssh_job_start", {"command": "id", "cwd": "/var/log"}),
+        ("ssh_sudo_exec", {"argv": ["/usr/bin/id"], "cwd": "/var/log"}),
+    ):
+        res = await server.call_tool(tool_name, arguments)
+        assert isinstance(res, CallToolResult) and res.isError
+        assert res.structuredContent is not None
+        assert res.structuredContent["error_code"] == "PATH_OUTSIDE_ROOT"
+    connect.assert_not_awaited()
+    approve_spy.assert_not_awaited()
+
+    # Read-only tools (ssh_ls, ssh_read_file, ssh_search) succeed on allowlisted readonly roots.
+    async def listing(_path):
+        yield asyncssh.SFTPName(
+            b"nginx.conf",
+            attrs=asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=18),
+        )
+
+    sftp.scandir.side_effect = listing
+    ls_res = await server.call_tool("ssh_ls", {"rel_path": "/etc/nginx"})
+    assert isinstance(ls_res, CallToolResult) and not ls_res.isError
+    assert ls_res.structuredContent is not None
+    assert ls_res.structuredContent["entries"] == [
+        {"path": "/etc/nginx/nginx.conf", "type": "file", "size": 18}
+    ]
+
+    mock_files(sftp, b"worker_processes auto;\n")
+    read_res = await server.call_tool(
+        "ssh_read_file", {"rel_path": "/etc/nginx/nginx.conf"}
+    )
+    assert isinstance(read_res, CallToolResult) and not read_res.isError
+    assert read_res.structuredContent is not None
+    assert read_res.structuredContent["path"] == "/etc/nginx/nginx.conf"
+    assert read_res.structuredContent["content"] == "worker_processes auto;\n"
+
+    sftp.stat.side_effect = None
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+    connection.create_process.side_effect = None
+    connection.create_process.return_value = process(
+        "./access.log\x0012:GET /healthz 200\n"
+    )
+    search_res = await server.call_tool(
+        "ssh_search", {"pattern": "healthz", "sub_path": "/var/log"}
+    )
+    assert isinstance(search_res, CallToolResult) and not search_res.isError
+    assert search_res.structuredContent is not None
+    assert search_res.structuredContent["path"] == "/var/log"
+    assert search_res.structuredContent["matches"] == [
+        {"path": "/var/log/access.log", "line": 12, "text": "GET /healthz 200"}
+    ]

@@ -56,6 +56,9 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
             "sub_path": ((str,), "."),
             "max_results": ((int,), 50),
             "include_hidden": ((bool,), False),
+            "regex": ((bool,), False),
+            "ignore_case": ((bool,), False),
+            "globs": ((list, _NONE), None),
         },
     ),
     "read": (
@@ -83,6 +86,23 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
             "expected_sha256": ((str,), _REQUIRED),
         },
     ),
+    "pull": (
+        "download_file",
+        {
+            "rel_path": ((str,), _REQUIRED),
+            "local_path": ((str,), _REQUIRED),
+            "force": ((bool,), False),
+        },
+    ),
+    "push": (
+        "upload_file",
+        {
+            "local_path": ((str,), _REQUIRED),
+            "rel_path": ((str,), _REQUIRED),
+            "expected_sha256": ((str, _NONE), None),
+            "create_only": ((bool,), False),
+        },
+    ),
     "exec": (
         "ssh_exec",
         {"command": ((str,), _REQUIRED), "cwd": ((str,), "."), "timeout": ((int,), 30)},
@@ -94,6 +114,7 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
             "stream": ((str,), "stdout"),
             "offset": ((int,), 0),
             "length": ((int,), _PAGE),
+            "omitted_only": ((bool,), False),
         },
     ),
     "job_start": ("ssh_job_start", {"command": ((str,), _REQUIRED), "cwd": ((str,), ".")}),
@@ -125,10 +146,10 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
     ),
 }
 # Read-only or abortable actions cancelled if the CLI client disconnects before receiving a reply.
-# Mutating / non-idempotent actions (write, patch, job_start, job_kill, job_prune, daemon.*) stay
+# Mutating / non-idempotent actions (write, patch, push, job_start, job_kill, job_prune, daemon.*) stay
 # excluded so a late disconnect cannot abort them mid-commit.
 _CANCELLABLE_ACTIONS = frozenset(
-    {"ls", "search", "read", "exec", "output", "job_status", "job_list", "sudo"}
+    {"ls", "search", "read", "pull", "exec", "output", "job_status", "job_list", "sudo"}
 )
 _LOCK_RETRY_ATTEMPTS = 13
 _LOCK_RETRY_INTERVAL = 0.02
@@ -248,6 +269,14 @@ def _arguments(action: str, params: object) -> dict[str, Any]:
             "INVALID_ARGUMENT",
             "older_than_days must be finite",
             fields=["older_than_days"],
+        )
+    if (
+        action == "search"
+        and arguments["globs"] is not None
+        and not all(isinstance(item, str) for item in arguments["globs"])
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "globs must be a list of strings", fields=["globs"]
         )
     if action == "sudo" and not all(isinstance(arg, str) for arg in arguments["argv"]):
         raise GhosthandError(

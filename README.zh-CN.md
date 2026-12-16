@@ -124,24 +124,26 @@ WSL 边界注意事项：
 
 ```powershell
 ghosthand ls src
-ghosthand search "TODO" src --max-results 20
+ghosthand search "TODO|FIXME" src -E -i -g "*.py" -g "!tests/**" --max-results 20
 ghosthand read src/app.py -n --start-line 1                   # 默认 200 行窗口；首行输出 sha256、total_lines 与 eol
 ghosthand patch src/app.py --sha256 <sha> --old "DEBUG = True" --new "DEBUG = False"
 ghosthand patch src/app.py --sha256 <sha> --old "obsolete" --delete
 ghosthand patch src/app.py --sha256 <sha> --edits-file .\edits.json   # [{"old_text": ..., "new_text": ...}]
 ghosthand write notes.md --create-only --from-file .\notes.md
-'cd build && make 2>&1 | tail -n 50' | ghosthand exec --stdin --timeout 300
+ghosthand pull dist/app.tar.gz .\downloads\                   # 二进制/大文件下载；--force 允许覆盖
+ghosthand push .\assets\logo.png public/logo.png --create-only
+ghosthand exec --from-file .\scripts\build.sh --timeout 300   # 或 --script-file；自动去 BOM 并转换 CRLF->LF
 ghosthand exec --cwd src -- ls -la                            # 选项须写在命令之前
 ghosthand exec --argv -- python3 -c "import sys; print(sys.argv[1:])" "a b" "c;d"
-ghosthand output <output_id> --stream stderr --offset 8000
+ghosthand output <output_id> --stream stderr --omitted-only --length 16000
 ghosthand job start -- make test; ghosthand job list; ghosthand job status <job_id> --tail-lines 50; ghosthand job kill <job_id>; ghosthand job prune
 ghosthand sudo --timeout 60 -- /usr/bin/systemctl restart nginx
 ghosthand daemon status | reload | stop
 ```
 
-- 输出约定：默认输出清爽文本（突出 `sha256`、`total_lines`、`output_id`、`job_id`、`exit_code` 与截断/续读提示）；`--json` 直接输出未转义的 UTF-8 JSON（在旧式控制台代码页上仅对不可编码字符做合法 JSON 转义）。失败时向 stderr 输出 `ERROR [<error_code>]: <message>` 及安全上下文详情（`--json` 下为 JSON 错误对象）并返回非零退出码；`exec`/`sudo` 透传远端退出码。
-- 文件读取、搜索与补丁：`read` 默认读取 200 行窗口（`--end-line` 可选），非 LF 文件标注 `eol=crlf`/`mixed`，严格要求 32 MiB 以内无 NUL 的 UTF-8 文本（`FILE_TOO_LARGE`、`BINARY_FILE`、`NON_UTF8_FILE`、`IS_A_DIRECTORY`）。`search` 在 `sub_path` 为隐藏路径（如 `.github/`）时自动包含隐藏项并截断超长行。`patch` 拒绝二进制/超大文件，`PATCH_MATCH_FAILED` 报告实际命中次数及行尾不匹配，`--old`/`--new`/`--content` 可直接传递以 `-` 开头的值。
-- PowerShell：`exec` / `job start` 传递含空格或特殊字符的单条命令参数可用 `--argv -- ...` 逐词 POSIX 转义；多行、复杂引号或非 ASCII 内容请用 `--from-file`、`--edits-file` 或 `--stdin`。Windows PowerShell 5.1 管道默认按 ASCII 编码并追加换行，传非 ASCII 内容前先设置 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`（stdin 开头的 UTF-8 BOM 会被去除）。
+- 输出与退出码：默认输出清爽文本（突出 `sha256`、`total_lines`、`output_id`、`job_id`、`exit_code` 与截断/续读提示）；`--json` 直接输出未转义的 UTF-8 JSON（在旧式控制台代码页上仅对不可编码字符做合法 JSON 转义）。截断后的 `exec` 输出与 `output` / `job status` 分页均按行边界对齐（仅当单行超过预算时才回退到字符偏移）。`exec` 截断元数据包含 `stdout_omitted_offset..stdout_omitted_end`（及 `stderr_*`），并直接提示 `ghosthand output <output_id> [--stream stderr] --omitted-only`；`--omitted-only` 仅分页读取中间被省略的区间而不重复已显示的头尾，`--length` 默认 `8000`、最高可显式指定到 `SSH_MAX_OUTPUT_CHARS`（默认 `20000`）。失败时向 stderr 输出 `ERROR [<error_code>]: <message>` 及安全上下文详情（`--json` 下为 JSON 错误对象）并返回非零退出码；`exec`/`sudo` 透传远端退出码，脚本若需无歧义区分远端退出码与 ghosthand 自身报错应使用 `--json`（或 MCP `server.py`）。
+- 文件读取、搜索、传输与补丁：`read` 默认读取 200 行窗口（`--end-line` 可选），非 LF 文件标注 `eol=crlf`/`mixed`，严格要求 32 MiB 以内无 NUL 的 UTF-8 文本（`FILE_TOO_LARGE`、`BINARY_FILE`、`NON_UTF8_FILE`、`IS_A_DIRECTORY`）。`search` 默认精确大小写字面量搜索，支持 `-E`/`--regex`（`rg` 与回退 `git grep -E` 均可用）、`-i`/`--ignore-case` 以及可重复的 `-g`/`--glob` 过滤（`!` 前缀排除，如 `-g "*.py" -g "!tests/**"`，在 `rg` 与 `git grep` 下均遵循忽略规则）；`sub_path` 为隐藏路径（如 `.github/`）时自动包含隐藏项并截断超长行。`pull` 与 `push` 在 SSH（SFTP）和 WSL（`wsl_fs.py`）后端下均以流式传输、SHA-256 校验和原子写入收发任意二进制或大文件（`pull` 省略 `local_path` 或传入目录时按远端文件名保存，未传 `--force` 拒绝覆盖本地已有文件；`push` 严格受限于 `REMOTE_PROJECT_ROOT` 并支持 `--sha256` / `--create-only` 并发保护；仅限 CLI/Daemon，MCP 保持纯远端操作）。`patch` 拒绝二进制/超大文件，`PATCH_MATCH_FAILED` 报告实际命中次数及行尾不匹配，`--old`/`--new`/`--content` 可直接传递以 `-` 开头的值。
+- PowerShell：`exec` / `job start` 传递含空格或特殊字符的单条命令参数可用 `--argv -- ...` 逐词 POSIX 转义；多行、复杂引号或非 ASCII 内容请用 `--from-file`、`--edits-file` 或 `--stdin`。在 Windows PowerShell 5.1 中执行多行或含中文等非 ASCII 内容的 shell 脚本，推荐直接使用 `ghosthand exec --from-file <local_path>` / `ghosthand job start --from-file <local_path>`（别名 `--script-file`），它会自动读取 UTF-8、去除 UTF-8 BOM 并将 CRLF 转为 LF，避免 `--stdin` 管道编码问题。Windows PowerShell 5.1 管道默认按 ASCII 编码并追加换行，若仍用 `--stdin` 传非 ASCII 内容需先设置 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`。
 
 ### 本地 Daemon 与 `config.toml`
 
@@ -202,7 +204,8 @@ args = ["D:/ghosthand/server.py"]
 | `SSH_KEEPALIVE_INTERVAL` | 否 | `30` | SSH 心跳秒数（WSL 模式忽略） |
 | `SSH_MAX_CONCURRENT_EXEC` | 否 | `4` | 最大并发前台执行数 |
 | `SSH_COMMAND_BLACKLIST` | 否 | `[]` | Python 正则 JSON 数组，在打开会话前拦截 `ssh_exec`/`ssh_job_start`（`COMMAND_BLOCKED`；防误操作而非沙箱） |
-| `SSH_MAX_OUTPUT_CHARS` | 否 | `20000` | `ssh_exec` 单流预览和 `ssh_read_file` 正文上限 |
+| `SSH_READONLY_ROOTS` | 否 | `[]` | 可选的无 `..` 绝对 POSIX 路径 JSON 数组（如 `'["/var/log", "/etc/nginx"]'`）。配置后，只读工具（`ls`、`read`、`search` 与 CLI `pull`）可访问规范化白名单根目录内的绝对 POSIX 路径（符号链接逃逸到白名单外仍报 `PATH_OUTSIDE_ROOT`；`ls`/`search` 会直接返回可用于 `read`/`pull` 的绝对路径）。所有写入与执行工具（`write`、`patch`、`push`、`exec --cwd`、`job start --cwd`、`sudo --cwd`）仍严格限制在 `REMOTE_PROJECT_ROOT` 内 |
+| `SSH_MAX_OUTPUT_CHARS` | 否 | `20000` | `ssh_exec` 单流预览、`output --length` 上限及 `ssh_read_file` 正文上限；若 Agent 宿主会在低于 20KB 时二次截断工具输出，可在 `.ghosthand.env` 中调低此值（如 `12000`）以避免双重截断 |
 | `SSH_TARGET_NAME` | 否 | 自动生成 | 常规响应中的目标展示标签（不会覆盖 `ssh_sudo_exec` 审批窗显示的真实目标） |
 | `SSH_MCP_COMPAT_FULL_CONTENT` | 否 | `true` | 默认在 `content` 文本中也输出完整 JSON 以兼容只读取 `content` 的客户端；设为 `0`/`false` 可切回单行摘要 |
 | `SSH_MCP_LOG_LEVEL` | 否 | `INFO` | 写往 `stderr` 的日志级别（`DEBUG` 会记录完整命令与搜索词） |
@@ -210,13 +213,13 @@ args = ["D:/ghosthand/server.py"]
 
 ## MCP 工具一览
 
-SSH 与 WSL 模式共用全部 `ssh_*` 工具名（与 CLI 命令一一对应：`ls`、`search`、`read`、`write`、`patch`、`exec`、`output`、`job start|status|kill|list|prune`、`sudo`）。响应默认在 `structuredContent` 返回完整结构，并在 `content` 同步输出完整 JSON（设为 `SSH_MCP_COMPAT_FULL_CONTENT=0` 可切回简短摘要），同时回显 `request_id` 与 `target`。
+SSH 与 WSL 模式共用全部 `ssh_*` 工具名（与远端 CLI 命令一一对应：`ls`、`search`、`read`、`write`、`patch`、`exec`、`output`、`job start|status|kill|list|prune`、`sudo`；`pull`/`push` 仅限 CLI/Daemon，MCP 保持纯远端操作）。响应默认在 `structuredContent` 返回完整结构，并在 `content` 同步输出完整 JSON（设为 `SSH_MCP_COMPAT_FULL_CONTENT=0` 可切回简短摘要），同时回显 `request_id` 与 `target`。
 
 | 工具 | 签名 | 用途 |
 | --- | --- | --- |
 | `ssh_exec` | `(command, cwd=".", timeout=30)` | 在独立 `setsid` 进程组执行非交互命令，超时/取消发 `TERM`/`KILL` 清理 |
-| `ssh_output` | `(output_id, stream="stdout", offset=0, length=8000)` | 分页读取截断后的 `ssh_exec` 缓存（单流前 200k 字符，保留最近 8 次） |
-| `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False)` | 字面量搜索，优先 `rg`、回退 `git grep`，遵循忽略规则（隐藏 `sub_path` 自动包含隐藏项，截断超长行） |
+| `ssh_output` | `(output_id, stream="stdout", offset=0, length=8000, omitted_only=False)` | 按行边界对齐分页读取截断后的 `ssh_exec` 缓存（单流前 200k 字符，保留最近 8 次；`omitted_only=True` 仅读中间省略段；`length` 最高到 `SSH_MAX_OUTPUT_CHARS`） |
+| `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False, regex=False, ignore_case=False, globs=None)` | 字面量（默认）或正则搜索，优先 `rg`、回退 `git grep`，支持 `ignore_case` 与 `globs` 过滤并遵循忽略规则（隐藏 `sub_path` 自动包含隐藏项，截断超长行） |
 | `ssh_ls` | `(rel_path=".", max_entries=100)` | 列出目录直接子项（目录优先排序，1–500），返回类型、大小与 `skipped_entries` 统计 |
 | `ssh_read_file` | `(rel_path, start_line=1, end_line=None)` | 分块读取严格 UTF-8 文本行区间（默认 `start_line + 199`，32 MiB 上限），返回 `end_line`、`eol`、`total_lines` 与全文件 `sha256` |
 | `ssh_write_file` | `(rel_path, content, expected_sha256=None, create_only=False)` | 经同目录 `0o600` 临时文件原子写入，支持 SHA-256 防并发与 `create_only` |

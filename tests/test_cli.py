@@ -204,6 +204,81 @@ def test_search_no_matches_and_backend_failure(monkeypatch, capsys):
     assert capsys.readouterr().out == "[truncated at output limit; narrow sub_path or pattern]\n"
 
 
+def test_search_regex_ignore_case_and_glob_options(monkeypatch, capsys):
+    fake = FakeRequest(
+        monkeypatch, {"search": {"matches": [], "truncated": False, "exit_code": 1}}
+    )
+    # Default omits globs and sets regex/ignore_case to False.
+    assert cli.main(["search", "needle"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "pattern": "needle",
+        "sub_path": ".",
+        "max_results": 50,
+        "include_hidden": False,
+        "regex": False,
+        "ignore_case": False,
+    }
+
+    # Short flags -E, -i, and repeatable -g.
+    assert (
+        cli.main(
+            [
+                "search",
+                r"foo\d+",
+                "src",
+                "-E",
+                "-i",
+                "-g",
+                "*.py",
+                "-g",
+                "!test_*.py",
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"] == {
+        "pattern": r"foo\d+",
+        "sub_path": "src",
+        "max_results": 50,
+        "include_hidden": False,
+        "regex": True,
+        "ignore_case": True,
+        "globs": ["*.py", "!test_*.py"],
+    }
+
+    # Long flags --regex, --ignore-case, --glob with leading-dash glob values.
+    assert (
+        cli.main(
+            [
+                "search",
+                "pat",
+                "--regex",
+                "--ignore-case",
+                "--glob",
+                "-foo.py",
+                "-g",
+                "-bar.py",
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"]["regex"] is True
+    assert fake.calls[-1]["params"]["ignore_case"] is True
+    assert fake.calls[-1]["params"]["globs"] == ["-foo.py", "-bar.py"]
+
+    # Combined short flags -Ei work.
+    assert cli.main(["search", "-Ei", "pat"]) == 0
+    assert fake.calls[-1]["params"]["regex"] is True
+    assert fake.calls[-1]["params"]["ignore_case"] is True
+
+    # Known option after -g/--glob is not swallowed as a value.
+    calls = len(fake.calls)
+    assert cli.main(["search", "pat", "-g", "-i"]) == 2
+    assert cli.main(["search", "pat", "--glob", "--regex"]) == 2
+    assert len(fake.calls) == calls
+    capsys.readouterr()
+
+
 def test_write_sources_and_powershell_stdin(monkeypatch, capsys, tmp_path):
     written = {"path": "/srv/app/a.txt", "bytes_written": 3, "sha256": SHA, "atomic_method": "rename"}
     fake = FakeRequest(monkeypatch, {"write": written})
@@ -431,7 +506,12 @@ def test_sudo_output_and_jobs(monkeypatch, capsys):
     capsys.readouterr()
 
     assert cli.main(["output", "f" * 32, "--stream", "stderr", "--offset", "10"]) == 0
-    assert fake.calls[-1]["params"] == {"output_id": "f" * 32, "stream": "stderr", "offset": 10}
+    assert fake.calls[-1]["params"] == {
+        "output_id": "f" * 32,
+        "stream": "stderr",
+        "offset": 10,
+        "omitted_only": False,
+    }
     assert capsys.readouterr().out == (
         "page\n[stream=stderr offset=10 next_offset=eof cached_chars=14 total_chars=14]\n"
     )
@@ -731,6 +811,73 @@ def test_exec_omitted_offset_footer_and_stderr_hint(monkeypatch, capsys):
     ) in out
 
 
+def test_exec_omitted_end_hint_and_output_omitted_only_cli(monkeypatch, capsys):
+    oid = "d" * 32
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "exec": {
+                "stdout": "head\n[... 40000 characters omitted ...]\ntail\n",
+                "stderr": "err\n[... 8000 characters omitted ...]\nend\n",
+                "exit_code": 0,
+                "process_state": "exited",
+                "duration_ms": 42,
+                "timed_out": False,
+                "stdout_truncated": True,
+                "stderr_truncated": True,
+                "output_id": oid,
+                "stdout_omitted_offset": 4000,
+                "stdout_omitted_end": 44000,
+                "stdout_cached_chars": 50000,
+                "stdout_total_chars": 60000,
+                "stderr_omitted_offset": 2000,
+                "stderr_omitted_end": 10000,
+                "stderr_cached_chars": 15000,
+                "stderr_total_chars": 15000,
+            },
+            "output": {
+                "stream": "stdout",
+                "offset": 4000,
+                "content": "middle line\n",
+                "next_offset": 12000,
+                "cached_chars": 50000,
+                "total_chars": 60000,
+                "omitted_start": 4000,
+                "omitted_end": 44000,
+                "omitted_only": True,
+            },
+        },
+    )
+    assert cli.main(["exec", "big"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        f"output_id={oid} (cached=50000/60000; omitted=4000..44000; "
+        f"read omitted: ghosthand output {oid} --omitted-only; "
+        f"stderr cached=15000/15000; omitted=2000..10000; "
+        f"read omitted: ghosthand output {oid} --stream stderr --omitted-only)"
+    ) in out
+
+    assert cli.main(["output", oid, "--omitted-only", "--length", "15000"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "output_id": oid,
+        "stream": "stdout",
+        "offset": 0,
+        "length": 15000,
+        "omitted_only": True,
+    }
+    assert capsys.readouterr().out == (
+        "middle line\n"
+        "[stream=stdout offset=4000 next_offset=12000 cached_chars=50000 total_chars=60000 "
+        "omitted=4000..44000 omitted_only=true capture_truncated=true]\n"
+    )
+
+    assert cli.main(["output", oid, "--omitted-only", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["omitted_start"] == 4000
+    assert payload["omitted_end"] == 44000
+    assert payload["omitted_only"] is True
+
+
 def test_job_list_humanized_age_duration_and_size(monkeypatch, capsys):
     now = 1_700_000_000.0
     monkeypatch.setattr(cli.time, "time", lambda: now)
@@ -900,3 +1047,178 @@ def test_real_daemon_spawn_status_and_stop(tmp_path):
             break
         time.sleep(0.05)
     assert ghosthand("daemon", "status").stdout == "daemon not running\n"
+
+
+def test_exec_and_job_start_from_file_and_script_file(monkeypatch, capsys, tmp_path):
+    job_id = "c" * 32
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "exec": {
+                "stdout": "你好\n",
+                "stderr": "",
+                "exit_code": 0,
+                "process_state": "exited",
+                "duration_ms": 4,
+                "timed_out": False,
+            },
+            "job_start": {"job_id": job_id, "state": "running", "cwd": "/srv/app/sub"},
+        },
+    )
+    script = tmp_path / "deploy.sh"
+    # UTF-8 BOM + CRLF + Chinese characters + multiline shell commands (PowerShell 5.1 style).
+    script.write_bytes(
+        "\ufeffset -eu\r\necho '部署开始：中文参数'\r\npython3 -c \"print('完成')\"\r\n".encode(
+            "utf-8"
+        )
+    )
+    expected_cmd = "set -eu\necho '部署开始：中文参数'\npython3 -c \"print('完成')\"\n"
+
+    assert cli.main(["exec", "--from-file", str(script), "--cwd", "sub", "--timeout", "45"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "command": expected_cmd,
+        "cwd": "sub",
+        "timeout": 45,
+    }
+    assert capsys.readouterr().out == "你好\n"
+
+    assert cli.main(["exec", "--script-file", str(script)]) == 0
+    assert fake.calls[-1]["params"] == {
+        "command": expected_cmd,
+        "cwd": ".",
+        "timeout": 30,
+    }
+    capsys.readouterr()
+
+    assert cli.main(["job", "start", "--script-file", str(script), "--cwd", "sub"]) == 0
+    assert fake.calls[-1]["params"] == {"command": expected_cmd, "cwd": "sub"}
+    assert f"job_id={job_id}" in capsys.readouterr().out
+
+    assert cli.main(["job", "start", "--from-file", str(script)]) == 0
+    assert fake.calls[-1]["params"] == {"command": expected_cmd, "cwd": "."}
+    capsys.readouterr()
+
+    calls_before = len(fake.calls)
+    # Conflict with positional words / -- separator.
+    for bad_1 in (
+        ["exec", "--from-file", str(script), "echo", "hi"],
+        ["exec", "--script-file", str(script), "--", "echo", "hi"],
+        ["job", "start", "--script-file", str(script), "make"],
+        ["exec", "--from-file", str(tmp_path / "missing.sh")],
+    ):
+        assert cli.main(bad_1) == 1
+        assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+
+    bad_bin = tmp_path / "bad.bin"
+    bad_bin.write_bytes(b"\xff\xfe\x00not-utf8")
+    assert cli.main(["exec", "--script-file", str(bad_bin)]) == 1
+    assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+
+    # Conflict with --stdin and --argv in argparse mutually exclusive group.
+    for bad_2 in (
+        ["exec", "--from-file", str(script), "--stdin"],
+        ["exec", "--script-file", str(script), "--argv", "--", "ls"],
+        ["job", "start", "--from-file", str(script), "--stdin"],
+        ["job", "start", "--script-file", str(script), "--argv", "--", "ls"],
+    ):
+        assert cli.main(bad_2) == 2
+        capsys.readouterr()
+    assert len(fake.calls) == calls_before
+
+
+def test_pull_and_push_cli(monkeypatch, capsys, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "pull": lambda params: {
+                "path": f"/srv/app/{params['rel_path']}",
+                "local_path": params["local_path"],
+                "bytes_transferred": 4096,
+                "sha256": SHA,
+            },
+            "push": lambda params: {
+                "path": f"/srv/app/{params['rel_path']}",
+                "local_path": params["local_path"],
+                "bytes_transferred": 8192,
+                "sha256": SHA,
+                "atomic_method": "hardlink" if params.get("create_only") else "posix_rename",
+            },
+        },
+    )
+
+    # pull without local_path resolves cwd as absolute local_path.
+    assert cli.main(["pull", "releases/app.tar.gz"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "rel_path": "releases/app.tar.gz",
+        "local_path": str(tmp_path.resolve()),
+        "force": False,
+    }
+    assert capsys.readouterr().out == (
+        f"ok path=/srv/app/releases/app.tar.gz local_path={tmp_path.resolve()} "
+        f"bytes_transferred=4096 sha256={SHA}\n"
+    )
+
+    # pull with relative local_path and --force + --json.
+    out_file = tmp_path / "sub" / "out.bin"
+    assert cli.main(["pull", "data/model.bin", "sub/out.bin", "--force"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "rel_path": "data/model.bin",
+        "local_path": str(out_file.resolve()),
+        "force": True,
+    }
+    assert capsys.readouterr().out == (
+        f"ok path=/srv/app/data/model.bin local_path={out_file.resolve()} "
+        f"bytes_transferred=4096 sha256={SHA}\n"
+    )
+
+    assert cli.main(["pull", "data/model.bin", str(out_file), "--json"]) == 0
+    pulled_json = json.loads(capsys.readouterr().out)
+    assert pulled_json["bytes_transferred"] == 4096
+    assert pulled_json["local_path"] == str(out_file.resolve())
+
+    # push with relative local_path, --sha256, --create-only, and --json.
+    local_src = tmp_path / "build.bin"
+    local_src.write_bytes(b"bin")
+    assert cli.main(["push", "build.bin", "dist/build.bin"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "local_path": str(local_src.resolve()),
+        "rel_path": "dist/build.bin",
+        "create_only": False,
+    }
+    assert capsys.readouterr().out == (
+        f"ok local_path={local_src.resolve()} path=/srv/app/dist/build.bin "
+        f"bytes_transferred=8192 sha256={SHA} atomic_method=posix_rename\n"
+    )
+
+    assert cli.main(["push", str(local_src), "dist/build.bin", "--sha256", SHA]) == 0
+    assert fake.calls[-1]["params"] == {
+        "local_path": str(local_src.resolve()),
+        "rel_path": "dist/build.bin",
+        "expected_sha256": SHA,
+        "create_only": False,
+    }
+    capsys.readouterr()
+
+    assert cli.main(["push", str(local_src), "dist/build.bin", "--create-only", "--json"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "local_path": str(local_src.resolve()),
+        "rel_path": "dist/build.bin",
+        "create_only": True,
+    }
+    pushed_json = json.loads(capsys.readouterr().out)
+    assert pushed_json["atomic_method"] == "hardlink"
+
+    calls_before = len(fake.calls)
+    assert (
+        cli.main(
+            ["push", str(local_src), "dist/build.bin", "--sha256", SHA, "--create-only"]
+        )
+        == 2
+    )
+    capsys.readouterr()
+    assert cli.main(["pull", "data/model.bin", ""]) == 1
+    assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+    assert cli.main(["push", "", "dist/build.bin"]) == 1
+    assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+    assert len(fake.calls) == calls_before

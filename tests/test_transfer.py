@@ -1,0 +1,656 @@
+# pyright: standard
+import asyncio
+import errno
+import os
+import sys
+from contextlib import asynccontextmanager
+from hashlib import sha256
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import anyio
+import asyncssh
+import pytest
+from asyncssh.constants import (
+    FILEXFER_TYPE_DIRECTORY,
+    FILEXFER_TYPE_REGULAR,
+    FILEXFER_TYPE_SYMLINK,
+)
+
+from ghosthand import wsl_fs
+from ghosthand.errors import GhosthandError
+from ghosthand.project import SSHProject
+from ghosthand.settings import Settings
+from ghosthand.wsl_backend import WSLFileClient
+
+
+def _make_binary_payload(size: int = 600 * 1024 + 137) -> bytes:
+    # Includes NUL bytes, non-UTF-8 sequences, CRLF, and Windows EOF marker (0x1a).
+    seed = b"\x00\xff\xfe\x80\r\n\x1a\x00binary-\xe4\xb8\xad\xe6\x96\x87-"
+    repeats = (size // len(seed)) + 1
+    return (seed * repeats)[:size]
+
+
+async def test_download_file_streams_large_binary_without_size_cap(
+    remote, mock_files, remote_root, tmp_path, monkeypatch
+):
+    project, _, _, sftp = remote
+    payload = _make_binary_payload()
+    monkeypatch.setattr("ghosthand.remote_files.MAX_FILE_BYTES", 64)
+    events, _ = mock_files(sftp, payload)
+
+    dest = tmp_path / "nested" / "sub" / "artifact.bin"
+    result = await project.download_file("releases/artifact.bin", str(dest))
+
+    assert result["path"] == f"{remote_root}/releases/artifact.bin"
+    assert result["local_path"] == str(dest)
+    assert result["bytes_transferred"] == len(payload)
+    assert result["sha256"] == sha256(payload).hexdigest()
+    assert result["target"] == "developer@example.com:22"
+    assert dest.read_bytes() == payload
+    assert list(dest.parent.glob(".ghosthand-pull-*.tmp")) == []
+    events.open.assert_called_once_with(f"{remote_root}/releases/artifact.bin", "rb")
+
+
+async def test_download_file_into_existing_directory_and_force_overwrite(
+    remote, mock_files, remote_root, tmp_path
+):
+    project, connect, _, sftp = remote
+    first_payload = b"\x00first\xffpayload"
+    second_payload = b"\x00second\xfepayload-longer"
+    mock_files(sftp, first_payload)
+
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    result = await project.download_file("sub/pkg.tar.gz", str(out_dir))
+    resolved_dest = out_dir / "pkg.tar.gz"
+    assert result["path"] == f"{remote_root}/sub/pkg.tar.gz"
+    assert result["local_path"] == str(resolved_dest)
+    assert resolved_dest.read_bytes() == first_payload
+
+    # Without force=True, existing file (direct or via directory resolution) fails pre-flight.
+    connect.reset_mock()
+    for target in (resolved_dest, out_dir):
+        with pytest.raises(GhosthandError, match="already exists") as exc:
+            await project.download_file("sub/pkg.tar.gz", str(target))
+        assert exc.value.error_code == "TARGET_EXISTS"
+    assert resolved_dest.read_bytes() == first_payload
+
+    # With force=True, existing destination is replaced atomically.
+    mock_files(sftp, second_payload)
+    overwritten = await project.download_file(
+        "sub/pkg.tar.gz", str(resolved_dest), force=True
+    )
+    assert overwritten["bytes_transferred"] == len(second_payload)
+    assert overwritten["sha256"] == sha256(second_payload).hexdigest()
+    assert resolved_dest.read_bytes() == second_payload
+    assert list(out_dir.glob(".ghosthand-pull-*.tmp")) == []
+
+
+@pytest.mark.parametrize("hardlink_supported", [True, False])
+async def test_download_file_commit_race_preserves_existing_and_cleans_temp(
+    remote, remote_root, tmp_path, monkeypatch, hardlink_supported
+):
+    project, _, _, sftp = remote
+    payload = b"incoming-\x00-bytes"
+    dest = tmp_path / "race.bin"
+
+    if not hardlink_supported:
+        monkeypatch.setattr(
+            os,
+            "link",
+            lambda _src, _dst: (_ for _ in ()).throw(
+                OSError(errno.EOPNOTSUPP, "hardlink unsupported")
+            ),
+        )
+
+    @asynccontextmanager
+    async def racing_open(_path, _mode):
+        # Simulate another writer creating dest while remote streaming is in progress.
+        calls = 0
+
+        async def read(_size):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                dest.write_bytes(b"winner")
+                return payload
+            return b""
+
+        yield SimpleNamespace(read=read)
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, size=len(payload)
+    )
+    sftp.open.side_effect = racing_open
+
+    with pytest.raises(GhosthandError) as exc:
+        await project.download_file("race.bin", str(dest), force=False)
+    assert exc.value.error_code == "TARGET_EXISTS"
+    assert dest.read_bytes() == b"winner"
+    assert list(tmp_path.glob(".ghosthand-pull-*.tmp")) == []
+
+
+async def test_download_file_rejects_unsafe_paths_symlinks_and_directories(
+    remote, remote_root, tmp_path, monkeypatch
+):
+    project, connect, _, sftp = remote
+    valid_local = str(tmp_path / "out.bin")
+
+    for bad_rel in (".", "./.", "../outside", "/etc/passwd", "sub\\file", "a\x00b"):
+        with pytest.raises(GhosthandError) as exc:
+            await project.download_file(bad_rel, valid_local)
+        assert exc.value.error_code in ("INVALID_ARGUMENT", "PATH_OUTSIDE_ROOT")
+
+    for bad_local in ("", "relative/out.bin", f"{tmp_path}\x00bad"):
+        with pytest.raises(GhosthandError) as exc:
+            await project.download_file("ok.bin", bad_local)
+        assert exc.value.error_code == "INVALID_ARGUMENT"
+
+    file_as_parent = tmp_path / "not_a_dir"
+    file_as_parent.write_bytes(b"x")
+    with pytest.raises(GhosthandError) as exc:
+        await project.download_file("ok.bin", str(file_as_parent / "child.bin"))
+    assert exc.value.error_code == "INVALID_ARGUMENT"
+    connect.assert_not_called()
+
+    # Local symlink rejection (use real symlink if permitted by OS, otherwise monkeypatch Path.is_symlink).
+    target_file = tmp_path / "real.bin"
+    target_file.write_bytes(b"keep")
+    link_path = tmp_path / "link.bin"
+    symlink_created = False
+    try:
+        link_path.symlink_to(target_file)
+        symlink_created = True
+    except OSError:
+        real_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: self == link_path or real_is_symlink(self),
+        )
+    with pytest.raises(GhosthandError, match="symlink") as exc:
+        await project.download_file("ok.bin", str(link_path), force=True)
+    assert exc.value.error_code == "INVALID_ARGUMENT"
+    if symlink_created:
+        link_path.unlink()
+
+    # Remote symlink escape outside REMOTE_PROJECT_ROOT.
+    sftp.realpath.side_effect = {
+        remote_root: "/canonical/project",
+        "/canonical/project/escape.bin": "/canonical/other/secret.bin",
+    }.__getitem__
+    missing_local_dir = tmp_path / "never_created" / "escape.bin"
+    with pytest.raises(GhosthandError) as exc:
+        await project.download_file("escape.bin", str(missing_local_dir))
+    assert exc.value.error_code == "PATH_OUTSIDE_ROOT"
+    assert not missing_local_dir.parent.exists()
+
+    # Remote directory and special file types.
+    sftp.realpath.side_effect = lambda path: path
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+    with pytest.raises(GhosthandError) as exc:
+        await project.download_file("dir", str(tmp_path / "dir_out"))
+    assert exc.value.error_code == "IS_A_DIRECTORY"
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_SYMLINK)
+    with pytest.raises(GhosthandError) as exc:
+        await project.download_file("special", str(tmp_path / "special_out"))
+    assert exc.value.error_code == "PATH_NOT_FOUND"
+    assert list(tmp_path.glob(".ghosthand-pull-*.tmp")) == []
+
+
+async def test_download_file_cleans_temp_on_cancel_error_and_reconnect(
+    remote, remote_root, tmp_path
+):
+    project, _, _, sftp = remote
+    dest = tmp_path / "cancelled.bin"
+    started = asyncio.Event()
+
+    @asynccontextmanager
+    async def hanging_open(_path, _mode):
+        calls = 0
+
+        async def read(_size):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return b"partial-\x00-chunk"
+            started.set()
+            await asyncio.Future()
+
+        yield SimpleNamespace(read=read)
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=1024)
+    sftp.open.side_effect = hanging_open
+
+    task = asyncio.create_task(project.download_file("big.bin", str(dest)))
+    await asyncio.wait_for(started.wait(), 2)
+    assert len(list(tmp_path.glob(".ghosthand-pull-*.tmp"))) == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not dest.exists()
+    assert list(tmp_path.glob(".ghosthand-pull-*.tmp")) == []
+
+    # Mid-stream connection drop cleans attempt-1 temp file and retries cleanly once.
+    attempts = 0
+    full_payload = b"\x00reconnected-payload\xff"
+
+    @asynccontextmanager
+    async def flaky_open(_path, _mode):
+        nonlocal attempts
+        attempts += 1
+        current = attempts
+        step = 0
+
+        async def read(_size):
+            nonlocal step
+            step += 1
+            if current == 1:
+                if step == 1:
+                    return b"half"
+                raise asyncssh.SFTPConnectionLost("dropped")
+            return full_payload if step == 1 else b""
+
+        yield SimpleNamespace(read=read)
+
+    sftp.open.side_effect = flaky_open
+    recovered = tmp_path / "recovered.bin"
+    result = await project.download_file("big.bin", str(recovered))
+    assert attempts == 2
+    assert recovered.read_bytes() == full_payload
+    assert result["sha256"] == sha256(full_payload).hexdigest()
+    assert list(tmp_path.glob(".ghosthand-pull-*.tmp")) == []
+
+
+async def test_upload_file_streams_chunks_and_preserves_permissions(
+    remote, mock_files, remote_root, tmp_path, monkeypatch
+):
+    project, _, _, sftp = remote
+    old_remote = b"old-binary-\x00"
+    new_payload = _make_binary_payload(600 * 1024 + 99)  # 3 chunks at 256 KiB
+    monkeypatch.setattr("ghosthand.remote_files.MAX_FILE_BYTES", 64)
+    events, writer = mock_files(sftp, old_remote)
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, permissions=0o750
+    )
+
+    src = tmp_path / "local.bin"
+    src.write_bytes(new_payload)
+
+    result = await project.upload_file(
+        str(src),
+        "bin/app.bin",
+        expected_sha256=sha256(old_remote).hexdigest(),
+    )
+    assert result["path"] == f"{remote_root}/bin/app.bin"
+    assert result["local_path"] == str(src)
+    assert result["bytes_transferred"] == len(new_payload)
+    assert result["sha256"] == sha256(new_payload).hexdigest()
+    assert result["atomic_method"] == "posix_rename"
+    assert result["target"] == "developer@example.com:22"
+    assert writer.write.await_count == 3
+    written_bytes = b"".join(call.args[0] for call in writer.write.await_args_list)
+    assert written_bytes == new_payload
+
+    temporary = sftp.posix_rename.call_args.args[0]
+    assert PurePosixPath(temporary).parent == PurePosixPath(f"{remote_root}/bin")
+    assert events.open.call_args.args == (temporary, "xb")
+    assert events.open.call_args.kwargs["attrs"].permissions == 0o600
+    sftp.chmod.assert_awaited_once_with(temporary, 0o750)
+    sftp.posix_rename.assert_awaited_once_with(temporary, f"{remote_root}/bin/app.bin")
+    sftp.remove.assert_not_called()
+
+
+@pytest.mark.parametrize("hardlink_supported", [True, False])
+async def test_upload_file_create_only_and_missing_parent_creation(
+    remote, mock_files, remote_root, tmp_path, hardlink_supported
+):
+    project, _, _, sftp = remote
+    payload = b"\x00new-binary\xff"
+    src = tmp_path / "new.bin"
+    src.write_bytes(payload)
+    events, _ = mock_files(sftp)
+
+    missing_parent = f"{remote_root}/new_dir"
+
+    async def realpath(path):
+        if path == missing_parent and sftp.mkdir.await_count == 0:
+            raise asyncssh.SFTPNoSuchFile("missing")
+        return path
+
+    async def lstat(path):
+        if path == missing_parent and sftp.mkdir.await_count > 0:
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+        raise asyncssh.SFTPNoSuchFile("missing")
+
+    sftp.realpath.side_effect = realpath
+    sftp.stat.side_effect = lstat
+    sftp.lstat.side_effect = lstat
+    if not hardlink_supported:
+        sftp.link.side_effect = asyncssh.SFTPOpUnsupported("no hardlink")
+
+    result = await project.upload_file(
+        str(src), "new_dir/new.bin", create_only=True
+    )
+    sftp.mkdir.assert_awaited_once_with(missing_parent)
+    temporary = events.open.call_args.args[0]
+    if hardlink_supported:
+        assert result["atomic_method"] == "hardlink"
+        sftp.link.assert_awaited_once_with(temporary, f"{missing_parent}/new.bin")
+        sftp.remove.assert_awaited_once_with(temporary)
+    else:
+        assert result["atomic_method"] == "rename"
+        sftp.rename.assert_awaited_once_with(temporary, f"{missing_parent}/new.bin")
+        sftp.remove.assert_not_called()
+
+
+async def test_upload_file_guards_conflicts_and_validation(
+    remote, mock_files, remote_root, tmp_path
+):
+    project, connect, _, sftp = remote
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"payload")
+
+    # Local validation errors happen before connecting.
+    for bad_rel in (".", "../escape", "/abs", "a\\b", "a\x00b"):
+        with pytest.raises(GhosthandError) as exc:
+            await project.upload_file(str(src), bad_rel)
+        assert exc.value.error_code in ("INVALID_ARGUMENT", "PATH_OUTSIDE_ROOT")
+
+    with pytest.raises(GhosthandError) as exc:
+        await project.upload_file(
+            str(src), "a.bin", expected_sha256="a" * 64, create_only=True
+        )
+    assert exc.value.error_code == "INVALID_ARGUMENT"
+
+    with pytest.raises(GhosthandError) as exc:
+        await project.upload_file(str(src), "a.bin", expected_sha256="not-a-hash")
+    assert exc.value.error_code == "INVALID_ARGUMENT"
+
+    with pytest.raises(GhosthandError) as exc:
+        await project.upload_file("relative/src.bin", "a.bin")
+    assert exc.value.error_code == "INVALID_ARGUMENT"
+
+    with pytest.raises(GhosthandError) as exc:
+        await project.upload_file(str(tmp_path / "missing.bin"), "a.bin")
+    assert exc.value.error_code == "PATH_NOT_FOUND"
+
+    with pytest.raises(GhosthandError) as exc:
+        await project.upload_file(str(tmp_path), "a.bin")
+    assert exc.value.error_code == "INVALID_ARGUMENT"
+    connect.assert_not_called()
+
+    # create_only against existing destination.
+    _, writer = mock_files(sftp, b"existing")
+    with pytest.raises(GhosthandError) as exc:
+        await project.upload_file(str(src), "a.bin", create_only=True)
+    assert exc.value.error_code == "TARGET_EXISTS"
+    writer.write.assert_not_called()
+
+    # SHA-256 mismatch reports current_sha256 without staging a temp file.
+    with pytest.raises(GhosthandError) as exc:
+        await project.upload_file(str(src), "a.bin", expected_sha256="0" * 64)
+    assert exc.value.error_code == "SHA256_CONFLICT"
+    assert exc.value.details["current_sha256"] == sha256(b"existing").hexdigest()
+    writer.write.assert_not_called()
+
+    # Missing parent with expected_sha256 raises SHA256_CONFLICT without mkdir.
+    sftp.realpath.side_effect = lambda path: (
+        path
+        if path == remote_root
+        else (_ for _ in ()).throw(asyncssh.SFTPNoSuchFile("missing"))
+    )
+    with pytest.raises(GhosthandError) as exc:
+        await project.upload_file(
+            str(src), "missing_dir/a.bin", expected_sha256="0" * 64
+        )
+    assert exc.value.error_code == "SHA256_CONFLICT"
+    assert exc.value.details["current_sha256"] is None
+    sftp.mkdir.assert_not_called()
+
+
+async def test_upload_file_short_write_and_cancel_shield_temp_cleanup(
+    remote, mock_files, tmp_path
+):
+    project, _, _, sftp = remote
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"0123456789")
+
+    events, writer = mock_files(sftp, b"old")
+    writer.write.side_effect = None
+    writer.write.return_value = 3
+    with pytest.raises(GhosthandError, match="Incomplete SFTP write") as exc:
+        await project.upload_file(str(src), "a.bin")
+    assert exc.value.error_code == "IO_ERROR"
+    sftp.remove.assert_awaited_once_with(events.open.call_args.args[0])
+    sftp.posix_rename.assert_not_called()
+
+    # Cancellation during write shields sftp.remove(temporary) and re-raises CancelledError.
+    events, writer = mock_files(sftp, b"old")
+    blocked = asyncio.Event()
+    removed: list[str] = []
+
+    async def hang_write(_chunk):
+        blocked.set()
+        await asyncio.Future()
+
+    async def track_remove(path: str) -> None:
+        await asyncio.sleep(0)
+        removed.append(path)
+
+    writer.write.side_effect = hang_write
+    sftp.remove.side_effect = track_remove
+
+    scope = anyio.CancelScope()
+    propagated = False
+
+    async def run() -> None:
+        nonlocal propagated
+        with scope:
+            try:
+                await project.upload_file(str(src), "a.bin")
+            except asyncio.CancelledError:
+                propagated = True
+                raise
+
+    task = asyncio.create_task(run())
+    await asyncio.wait_for(blocked.wait(), 2)
+    scope.cancel()
+    await task
+
+    temporary = events.open.call_args.args[0]
+    assert propagated is True
+    assert removed == [temporary]
+
+
+class _PosixMountedFileClient:
+    """Adapter mapping POSIX /root/... paths onto a local directory over real WSLFileClient."""
+
+    def __init__(self, client: WSLFileClient, base: Path):
+        self._client = client
+        self._base = base.resolve()
+
+    def _to_local(self, posix_path: str) -> str:
+        rel = posix_path.removeprefix("/root").lstrip("/")
+        return str(self._base / rel) if rel else str(self._base)
+
+    def _to_posix(self, local_path: str) -> str:
+        resolved = Path(local_path).resolve()
+        try:
+            rel = resolved.relative_to(self._base)
+        except ValueError:
+            return "/outside/" + resolved.name
+        return "/root" if str(rel) == "." else "/root/" + rel.as_posix()
+
+    def is_closed(self) -> bool:
+        return self._client.is_closed()
+
+    async def realpath(self, path: str) -> str:
+        return self._to_posix(await self._client.realpath(self._to_local(path)))
+
+    async def isdir(self, path: str) -> bool:
+        return await self._client.isdir(self._to_local(path))
+
+    async def isfile(self, path: str) -> bool:
+        return await self._client.isfile(self._to_local(path))
+
+    async def stat(self, path: str):
+        return await self._client.stat(self._to_local(path))
+
+    async def lstat(self, path: str):
+        return await self._client.lstat(self._to_local(path))
+
+    async def mkdir(self, path: str) -> None:
+        await self._client.mkdir(self._to_local(path))
+
+    def scandir(self, path: bytes, max_entries: int | None = None):
+        local = self._to_local(path.decode("utf-8")).encode("utf-8")
+        return self._client.scandir(local, max_entries=max_entries)
+
+    def open(self, path: str, mode: str = "rb", *, attrs=None, encoding=None):
+        return self._client.open(
+            self._to_local(path), mode, attrs=attrs, encoding=encoding
+        )
+
+    async def chmod(self, path: str, mode: int) -> None:
+        await self._client.chmod(self._to_local(path), mode)
+
+    async def link(self, oldpath: str, newpath: str) -> None:
+        await self._client.link(self._to_local(oldpath), self._to_local(newpath))
+
+    async def rename(self, oldpath: str, newpath: str) -> None:
+        await self._client.rename(self._to_local(oldpath), self._to_local(newpath))
+
+    async def posix_rename(self, oldpath: str, newpath: str) -> None:
+        await self._client.posix_rename(
+            self._to_local(oldpath), self._to_local(newpath)
+        )
+
+    async def remove(self, path: str) -> None:
+        await self._client.remove(self._to_local(path))
+
+    def exit(self) -> None:
+        self._client.exit()
+
+    async def wait_closed(self) -> None:
+        await self._client.wait_closed()
+
+
+async def test_wsl_fs_binary_upload_and_download_roundtrip(tmp_path, monkeypatch):
+    remote_dir = tmp_path / "wsl_root"
+    local_dir = tmp_path / "win_local"
+    remote_dir.mkdir()
+    local_dir.mkdir()
+
+    script = Path(wsl_fs.__file__).resolve()
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        str(script),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    raw_client = WSLFileClient(proc)
+    await raw_client.hello(str(remote_dir))
+    mounted = _PosixMountedFileClient(raw_client, remote_dir)
+    conn = SimpleNamespace(
+        is_closed=mounted.is_closed,
+        close=mounted.exit,
+        wait_closed=mounted.wait_closed,
+        resolved_distro="Ubuntu-22.04",
+        resolved_user="alice",
+        resolved_uid=1000,
+        clean_path="/usr/bin:/bin",
+        drvfs_mounts=("/mnt/c",),
+    )
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(
+        "ghosthand.project.open_wsl_session",
+        AsyncMock(return_value=(conn, mounted, PurePosixPath("/root"))),
+    )
+
+    project = SSHProject(Settings("", "", PurePosixPath("/root"), "", wsl_distro="*"))
+    try:
+        payload_v1 = _make_binary_payload(550 * 1024 + 73)
+        payload_v2 = _make_binary_payload(300 * 1024 + 19) + b"\x00v2-tail\xff"
+        src_v1 = local_dir / "v1.bin"
+        src_v2 = local_dir / "v2.bin"
+        src_v1.write_bytes(payload_v1)
+        src_v2.write_bytes(payload_v2)
+
+        uploaded = await project.upload_file(
+            str(src_v1), "artifacts/model.bin", create_only=True
+        )
+        assert uploaded["target"] == "wsl:alice@Ubuntu-22.04"
+        assert uploaded["path"] == "/root/artifacts/model.bin"
+        assert uploaded["bytes_transferred"] == len(payload_v1)
+        assert uploaded["sha256"] == sha256(payload_v1).hexdigest()
+        assert (remote_dir / "artifacts" / "model.bin").read_bytes() == payload_v1
+
+        pulled_dir = local_dir / "pulled"
+        pulled_dir.mkdir()
+        downloaded_v1 = await project.download_file(
+            "artifacts/model.bin", str(pulled_dir)
+        )
+        pulled_file = pulled_dir / "model.bin"
+        assert downloaded_v1["local_path"] == str(pulled_file)
+        assert downloaded_v1["sha256"] == uploaded["sha256"]
+        assert pulled_file.read_bytes() == payload_v1
+
+        updated = await project.upload_file(
+            str(src_v2),
+            "artifacts/model.bin",
+            expected_sha256=uploaded["sha256"],
+        )
+        assert updated["atomic_method"] == "posix_rename"
+        assert updated["sha256"] == sha256(payload_v2).hexdigest()
+
+        downloaded_v2 = await project.download_file(
+            "artifacts/model.bin", str(pulled_file), force=True
+        )
+        assert downloaded_v2["bytes_transferred"] == len(payload_v2)
+        assert downloaded_v2["sha256"] == updated["sha256"]
+        assert pulled_file.read_bytes() == payload_v2
+    finally:
+        await project.close()
+        assert proc.returncode is not None
+
+
+async def test_download_allows_readonly_roots_while_upload_stays_confined(
+    remote, mock_files, tmp_path
+):
+    from dataclasses import replace
+
+    project, connect, _, sftp = remote
+    project.settings = replace(
+        project.settings, readonly_roots=(PurePosixPath("/var/log"),)
+    )
+    payload = b"\x00\x01binary-log-dump\xff\n"
+    mock_files(sftp, payload)
+    sftp.realpath.side_effect = lambda p: p
+
+    # pull succeeds on an allowlisted readonly root.
+    dest = tmp_path / "dump.bin"
+    res = await project.download_file("/var/log/app.bin", str(dest))
+    assert res["path"] == "/var/log/app.bin"
+    assert res["bytes_transferred"] == len(payload)
+    assert res["sha256"] == sha256(payload).hexdigest()
+    assert dest.read_bytes() == payload
+
+    # pull rejects paths outside allowlisted readonly roots.
+    with pytest.raises(GhosthandError) as outside_err:
+        await project.download_file("/etc/shadow", str(tmp_path / "shadow"))
+    assert outside_err.value.error_code == "PATH_OUTSIDE_ROOT"
+
+    # push MUST always reject readonly roots before connecting.
+    connect.reset_mock()
+    src = tmp_path / "upload.bin"
+    src.write_bytes(b"nope")
+    with pytest.raises(GhosthandError) as push_err:
+        await project.upload_file(str(src), "/var/log/new.bin")
+    assert push_err.value.error_code == "PATH_OUTSIDE_ROOT"
+    connect.assert_not_awaited()

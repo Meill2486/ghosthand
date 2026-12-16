@@ -39,17 +39,51 @@ class OutputBuffer:
         self.head += chunk[:remaining]
         self.tail = (self.tail + chunk)[-self.limit :]
 
+    def _align_head(self, budget: int) -> int:
+        if budget <= 0:
+            return 0
+        idx = self.head.rfind("\n", 0, budget)
+        return idx + 1 if idx >= 0 else budget
+
+    def _align_tail(self, budget: int) -> int:
+        if budget <= 0:
+            return 0
+        if budget < len(self.tail) and self.tail[-budget - 1] == "\n":
+            return budget
+        tail_slice = self.tail[-budget:]
+        idx = tail_slice.find("\n")
+        if idx >= 0 and idx + 1 < len(tail_slice):
+            return len(tail_slice) - (idx + 1)
+        return budget
+
     def _split(self) -> tuple[int, int, str, int]:
         omitted = self.total - self.limit
         # Iterate to a fixed point because formatting the omitted digit count changes marker length.
         while True:
             marker = f"\n[... {omitted} characters omitted ...]\n"
-            kept = self.limit - len(marker)
+            kept = max(0, self.limit - len(marker))
             if omitted == self.total - kept:
                 break
             omitted = self.total - kept
-        head_size = kept * 2 // 5
-        tail_size = kept - head_size
+        head_budget = kept * 2 // 5
+        tail_budget = kept - head_budget
+        head_size = self._align_head(head_budget)
+        tail_size = self._align_tail(tail_budget)
+        omitted = self.total - head_size - tail_size
+        marker = f"\n[... {omitted} characters omitted ...]\n"
+        while head_size + len(marker) + tail_size > self.limit and (
+            head_size or tail_size
+        ):
+            overflow = head_size + len(marker) + tail_size - self.limit
+            if tail_size >= overflow:
+                tail_size = self._align_tail(tail_size - overflow)
+            elif head_size >= overflow:
+                head_size = self._align_head(head_size - overflow)
+            else:
+                head_size = 0
+                tail_size = 0
+            omitted = self.total - head_size - tail_size
+            marker = f"\n[... {omitted} characters omitted ...]\n"
         return head_size, omitted, marker, tail_size
 
     def omitted_range(self) -> tuple[int, int] | None:
@@ -62,7 +96,8 @@ class OutputBuffer:
         if self.total <= self.limit:
             return self.head
         head_size, _, marker, tail_size = self._split()
-        return self.head[:head_size] + marker + self.tail[-tail_size:]
+        tail_text = self.tail[-tail_size:] if tail_size else ""
+        return self.head[:head_size] + marker + tail_text
 
 
 class RedactedOutputBuffer(OutputBuffer):
@@ -264,7 +299,9 @@ class OutputCache:
     """In-memory FIFO cache of recent oversized ssh_exec outputs for paginated ssh_output reads."""
 
     def __init__(self):
-        self._entries: dict[str, dict[str, tuple[str, int]]] = {}
+        self._entries: dict[
+            str, dict[str, tuple[str, int, tuple[int, int] | None]]
+        ] = {}
 
     def store(self, streams: dict[str, PagedOutputBuffer]) -> str:
         # shortcut: fixed 8-entry in-memory FIFO cache, switch to LRU or disk-backed storage if long-lived sessions need deeper history.
@@ -272,7 +309,7 @@ class OutputCache:
             del self._entries[next(iter(self._entries))]
         output_id = uuid4().hex
         self._entries[output_id] = {
-            name: (stream.capture.getvalue(), stream.total)
+            name: (stream.capture.getvalue(), stream.total, stream.omitted_range())
             for name, stream in streams.items()
         }
         return output_id
@@ -284,6 +321,8 @@ class OutputCache:
         offset: int,
         length: int,
         limit: int,
+        *,
+        omitted_only: bool = False,
     ) -> dict[str, Any]:
         if offset < 0 or length < 1:
             raise GhosthandError(
@@ -294,13 +333,50 @@ class OutputCache:
             raise GhosthandError(
                 "OUTPUT_NOT_FOUND", "Output ID is unknown or no longer cached"
             )
-        content, total = entry[stream]
-        end = offset + min(length, OUTPUT_PAGE_CHARS, limit)
-        return {
+        content, total, omitted_range = entry[stream]
+        if omitted_only:
+            if omitted_range is None:
+                return {
+                    "stream": stream,
+                    "offset": offset,
+                    "content": "",
+                    "next_offset": None,
+                    "cached_chars": len(content),
+                    "total_chars": total,
+                    "omitted_only": True,
+                }
+            omitted_start, omitted_end = omitted_range
+            start = max(offset, omitted_start)
+            stop = min(len(content), omitted_end)
+        else:
+            start = offset
+            stop = len(content)
+
+        page_chars = min(length, limit)
+        if start >= stop:
+            chunk = ""
+            next_offset: int | None = None
+        else:
+            raw_end = min(start + page_chars, stop)
+            if raw_end < stop:
+                last_nl = content.rfind("\n", start, raw_end)
+                end = last_nl + 1 if last_nl >= start else raw_end
+            else:
+                end = raw_end
+            chunk = content[start:end]
+            next_offset = end if end < stop else None
+
+        payload: dict[str, Any] = {
             "stream": stream,
-            "offset": offset,
-            "content": content[offset:end],
-            "next_offset": end if end < len(content) else None,
+            "offset": start,
+            "content": chunk,
+            "next_offset": next_offset,
             "cached_chars": len(content),
             "total_chars": total,
         }
+        if omitted_range is not None:
+            payload["omitted_start"] = omitted_range[0]
+            payload["omitted_end"] = omitted_range[1]
+        if omitted_only:
+            payload["omitted_only"] = True
+        return payload

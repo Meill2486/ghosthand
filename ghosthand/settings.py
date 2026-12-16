@@ -68,6 +68,7 @@ class Settings:
     jumps: tuple[Endpoint, ...] = ()
     identity_files: tuple[str, ...] | None = None
     command_blacklist: tuple[re.Pattern[str], ...] = ()
+    readonly_roots: tuple[PurePosixPath, ...] = ()
     wsl_distro: str | None = None
     wsl_user: str | None = None
 
@@ -234,6 +235,29 @@ class Settings:
                 "SSH_COMMAND_BLACKLIST must be a JSON array of nonempty valid regex strings",
             ) from None
 
+        readonly_roots: list[PurePosixPath] = []
+        try:
+            raw_roots: object = json.loads(get("SSH_READONLY_ROOTS").strip() or "[]")
+            if not isinstance(raw_roots, list):
+                raise TypeError
+            for item in raw_roots:
+                if (
+                    not isinstance(item, str)
+                    or not item.startswith("/")
+                    or "\0" in item
+                    or "\\" in item
+                ):
+                    raise ValueError
+                parsed_root = PurePosixPath(item)
+                if ".." in parsed_root.parts:
+                    raise ValueError
+                readonly_roots.append(parsed_root)
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            raise GhosthandError(
+                "CONFIG_INVALID",
+                "SSH_READONLY_ROOTS must be a JSON array of absolute POSIX paths without '..'",
+            ) from None
+
         target_name = get("SSH_TARGET_NAME").strip() or None
         if not compat_raw or compat_raw in ("1", "true", "yes", "on"):
             compat_full_content = True
@@ -256,6 +280,7 @@ class Settings:
                 target_name=target_name,
                 compat_full_content=compat_full_content,
                 command_blacklist=tuple(command_blacklist),
+                readonly_roots=tuple(readonly_roots),
                 wsl_distro=wsl_distro,
                 wsl_user=wsl_user or None,
             )
@@ -287,6 +312,7 @@ class Settings:
 
         return cls(
             command_blacklist=tuple(command_blacklist),
+            readonly_roots=tuple(readonly_roots),
             jumps=jumps,
             identity_files=identity_files,
             host=host,

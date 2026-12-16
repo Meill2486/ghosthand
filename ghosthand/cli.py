@@ -22,6 +22,26 @@ _TARGET_ERROR_CODES = frozenset(
     {"CONNECTION_FAILED", "AUTH_FAILED", "HOST_KEY_FAILED", "TIMEOUT"}
 )
 _VALUE_OPTIONS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "search": (
+        frozenset({"-g", "--glob"}),
+        frozenset(
+            {
+                "-h",
+                "--help",
+                "-C",
+                "--project-dir",
+                "--json",
+                "--max-results",
+                "--include-hidden",
+                "-E",
+                "--regex",
+                "-i",
+                "--ignore-case",
+                "-g",
+                "--glob",
+            }
+        ),
+    ),
     "write": (
         frozenset({"--content"}),
         frozenset(
@@ -138,14 +158,18 @@ def _command_text(args: argparse.Namespace) -> str:
     words = list(args.command)
     if words[:1] == ["--"]:
         words = words[1:]
-    if args.stdin == bool(words):
+    from_file = getattr(args, "from_file", None)
+    has_source = bool(args.stdin or from_file is not None)
+    if has_source == bool(words):
         raise ClientError(
             "INVALID_ARGUMENT",
-            "Provide the shell command either as arguments or via --stdin",
+            "Provide the shell command either as arguments, via --stdin, or via --from-file/--script-file",
         )
     if args.stdin:
         # PowerShell terminates piped lines with CRLF; a trailing CR breaks POSIX shell parsing.
         return _read_stdin_text().replace("\r\n", "\n")
+    if from_file is not None:
+        return _read_local_text(from_file, strip_bom=True).replace("\r\n", "\n")
     if getattr(args, "argv", False):
         return shlex.join(words)
     # Words are joined with spaces like ssh does; quote the command, use --argv, or use --stdin.
@@ -180,17 +204,25 @@ def _print_exec(result: dict[str, Any]) -> None:
             if not result.get(f"{stream}_truncated"):
                 continue
             omitted = result.get(f"{stream}_omitted_offset")
+            omitted_end = result.get(f"{stream}_omitted_end")
             cached = result.get(f"{stream}_cached_chars")
             total = result.get(f"{stream}_total_chars")
             stream_flag = " --stream stderr" if stream == "stderr" else ""
             if omitted is not None:
                 parts: list[str] = []
+                prefix = "stderr " if stream == "stderr" else ""
                 if cached is not None and total is not None:
-                    prefix = "stderr " if stream == "stderr" else ""
                     parts.append(f"{prefix}cached={cached}/{total}")
-                parts.append(
-                    f"read omitted: ghosthand output {oid}{stream_flag} --offset {omitted}"
-                )
+                    prefix = ""
+                if omitted_end is not None:
+                    parts.append(f"{prefix}omitted={omitted}..{omitted_end}")
+                    parts.append(
+                        f"read omitted: ghosthand output {oid}{stream_flag} --omitted-only"
+                    )
+                else:
+                    parts.append(
+                        f"read omitted: ghosthand output {oid}{stream_flag} --offset {omitted}"
+                    )
                 hints.append("; ".join(parts))
             else:
                 hints.append(f"read all: ghosthand output {oid}{stream_flag}")
@@ -234,6 +266,9 @@ def _cmd_search(args: argparse.Namespace) -> int:
         sub_path=args.sub_path,
         max_results=args.max_results,
         include_hidden=args.include_hidden,
+        regex=args.regex,
+        ignore_case=args.ignore_case,
+        globs=args.globs,
     )
     if _wants_json(args):
         _print_json(result)
@@ -397,6 +432,58 @@ def _cmd_patch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_pull(args: argparse.Namespace) -> int:
+    if args.local_path is None:
+        local_path = str(Path.cwd().resolve())
+    else:
+        if not args.local_path or "\0" in args.local_path:
+            raise ClientError("INVALID_ARGUMENT", "local_path must not be empty")
+        candidate = Path(args.local_path)
+        local_path = (
+            str(candidate.parent.resolve() / candidate.name)
+            if candidate.is_symlink()
+            else str(candidate.resolve())
+        )
+    result = _call(
+        args,
+        "pull",
+        rel_path=args.remote_path,
+        local_path=local_path,
+        force=args.force,
+    )
+    if _wants_json(args):
+        _print_json(result)
+    else:
+        print(
+            f"ok path={result['path']} local_path={result['local_path']} "
+            f"bytes_transferred={result['bytes_transferred']} sha256={result['sha256']}"
+        )
+    return 0
+
+
+def _cmd_push(args: argparse.Namespace) -> int:
+    if not args.local_path or "\0" in args.local_path:
+        raise ClientError("INVALID_ARGUMENT", "local_path must not be empty")
+    local_path = str(Path(args.local_path).resolve())
+    result = _call(
+        args,
+        "push",
+        local_path=local_path,
+        rel_path=args.remote_path,
+        expected_sha256=args.sha256,
+        create_only=args.create_only,
+    )
+    if _wants_json(args):
+        _print_json(result)
+    else:
+        print(
+            f"ok local_path={result['local_path']} path={result['path']} "
+            f"bytes_transferred={result['bytes_transferred']} sha256={result['sha256']} "
+            f"atomic_method={result['atomic_method']}"
+        )
+    return 0
+
+
 def _cmd_exec(args: argparse.Namespace) -> int:
     result = _call(
         args, "exec", command=_command_text(args), cwd=args.cwd, timeout=args.timeout
@@ -432,20 +519,24 @@ def _cmd_output(args: argparse.Namespace) -> int:
         stream=args.stream,
         offset=args.offset,
         length=args.length,
+        omitted_only=args.omitted_only,
     )
     if _wants_json(args):
         _print_json(result)
         return 0
     _write_text(result["content"])
     next_offset = "eof" if result["next_offset"] is None else result["next_offset"]
-    capture_truncated = (
-        " capture_truncated=true"
-        if result["cached_chars"] < result["total_chars"]
-        else ""
-    )
+    extras: list[str] = []
+    if "omitted_start" in result and "omitted_end" in result:
+        extras.append(f"omitted={result['omitted_start']}..{result['omitted_end']}")
+    if args.omitted_only or result.get("omitted_only"):
+        extras.append("omitted_only=true")
+    if result["cached_chars"] < result["total_chars"]:
+        extras.append("capture_truncated=true")
+    suffix = "".join(f" {item}" for item in extras)
     print(
         f"[stream={result['stream']} offset={result['offset']} next_offset={next_offset} "
-        f"cached_chars={result['cached_chars']} total_chars={result['total_chars']}{capture_truncated}]"
+        f"cached_chars={result['cached_chars']} total_chars={result['total_chars']}{suffix}]"
     )
     return 0
 
@@ -753,6 +844,13 @@ def build_parser() -> argparse.ArgumentParser:
             "--stdin", action="store_true", help="read the shell command from stdin"
         )
         mode.add_argument(
+            "--from-file",
+            "--script-file",
+            dest="from_file",
+            metavar="LOCAL_PATH",
+            help="read the shell command/script from a local UTF-8 file",
+        )
+        mode.add_argument(
             "--argv",
             action="store_true",
             help="treat trailing words as an argv vector and POSIX-quote each word",
@@ -799,8 +897,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum entries to return, 1-500 (default: 100)",
     )
 
-    sub = add(commands, "search", "Search literal text with rg / git grep", _cmd_search)
-    sub.add_argument("pattern", help="literal text to search for")
+    sub = add(commands, "search", "Search text with rg / git grep", _cmd_search)
+    sub.add_argument("pattern", help="literal text (or regex with -E/--regex) to search for")
     sub.add_argument(
         "sub_path",
         nargs="?",
@@ -814,6 +912,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-hidden",
         action="store_true",
         help="include hidden files and directories (auto-enabled when sub_path is hidden)",
+    )
+    sub.add_argument(
+        "-E",
+        "--regex",
+        action="store_true",
+        help="interpret pattern as a regular expression",
+    )
+    sub.add_argument(
+        "-i",
+        "--ignore-case",
+        action="store_true",
+        help="case-insensitive search",
+    )
+    sub.add_argument(
+        "-g",
+        "--glob",
+        dest="globs",
+        action="append",
+        metavar="GLOB",
+        help="filter files by glob pattern; repeatable, prefix with ! to exclude",
     )
 
     sub = add(commands, "read", "Read a line range with full-file sha256", _cmd_read)
@@ -859,6 +977,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="single edit: delete --old text (equivalent to --new '')",
     )
 
+    sub = add(
+        commands,
+        "pull",
+        "Download a remote file atomically to local disk",
+        _cmd_pull,
+    )
+    sub.add_argument("remote_path", help="remote file path relative to project root")
+    sub.add_argument(
+        "local_path",
+        nargs="?",
+        default=None,
+        help="local file or directory destination (default: current directory)",
+    )
+    sub.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing local destination file",
+    )
+
+    sub = add(
+        commands,
+        "push",
+        "Upload a local file atomically to the remote project",
+        _cmd_push,
+    )
+    sub.add_argument("local_path", help="local source file path")
+    sub.add_argument("remote_path", help="remote file path relative to project root")
+    push_guard = sub.add_mutually_exclusive_group()
+    push_guard.add_argument("--sha256", help="expected current sha256 (optimistic lock)")
+    push_guard.add_argument(
+        "--create-only", action="store_true", help="fail if the file exists"
+    )
+
     sub = add(commands, "exec", "Run a non-interactive shell command", _cmd_exec)
     sub.add_argument("--timeout", type=int, default=30, help="seconds (default: 30)")
     add_command_input(sub)
@@ -877,7 +1028,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument(
         "--length",
         type=int,
-        help="maximum characters to return per page (default: 8000)",
+        help="maximum characters to return per page (default: 8000, up to SSH_MAX_OUTPUT_CHARS, default: 20000)",
+    )
+    sub.add_argument(
+        "--omitted-only",
+        action="store_true",
+        help="read only the omitted middle range without repeating the displayed head/tail",
     )
 
     job = add(commands, "job", "Manage persistent background jobs")

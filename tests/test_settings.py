@@ -336,3 +336,68 @@ def test_config_fingerprint_tracks_dotenv_edits(project_env):
     assert file_fingerprint(env_file) == (stat.st_mtime_ns + 1_000_000_000, stat.st_size)
     (project_env / ".env").write_text("X=1\n")
     assert config_fingerprint(project_env)[1] is not None
+
+
+def test_readonly_roots_ssh_and_wsl_precedence(project_env, monkeypatch):
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    assert Settings.from_env().readonly_roots == ()
+
+    (project_env / ".env").write_text(
+        'SSH_READONLY_ROOTS=\'["/var/log", "/etc/nginx/"]\'\n',
+        encoding="utf-8",
+    )
+    assert Settings.from_env().readonly_roots == (
+        PurePosixPath("/var/log"),
+        PurePosixPath("/etc/nginx"),
+    )
+
+    (project_env / ".ghosthand.env").write_text(
+        "SSH_READONLY_ROOTS=\n",
+        encoding="utf-8",
+    )
+    assert Settings.from_env().readonly_roots == ()
+
+    monkeypatch.setenv("SSH_READONLY_ROOTS", '["/opt/logs"]')
+    assert Settings.from_env().readonly_roots == (PurePosixPath("/opt/logs"),)
+
+    monkeypatch.delenv("SSH_HOST")
+    monkeypatch.delenv("SSH_USER")
+    monkeypatch.setenv("WSL_DISTRO", "Ubuntu-22.04")
+    monkeypatch.setenv("SSH_READONLY_ROOTS", '["/var/log", "/etc/systemd"]')
+    wsl_settings = Settings.from_env()
+    assert wsl_settings.is_wsl
+    assert wsl_settings.readonly_roots == (
+        PurePosixPath("/var/log"),
+        PurePosixPath("/etc/systemd"),
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not-json[",
+        '"/private/log"',
+        '{"root": "/private/log"}',
+        '["/var/log", 123]',
+        '[""]',
+        '[" /var/log"]',
+        '["private/relative"]',
+        '["./private"]',
+        '["/var/log/../private"]',
+        '["/private/.."]',
+        '["/private\\\\log"]',
+        '["/private\\u0000log"]',
+    ],
+)
+def test_invalid_readonly_roots_rejected(project_env, monkeypatch, raw):
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    monkeypatch.setenv("SSH_READONLY_ROOTS", raw)
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"
+    assert "SSH_READONLY_ROOTS" in str(error.value)
+    assert "private" not in json.dumps(error.value.payload())

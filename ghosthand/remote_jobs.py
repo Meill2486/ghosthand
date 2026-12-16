@@ -154,14 +154,18 @@ async def perform(
                     raise GhosthandError(
                         "INVALID_ARGUMENT", "Offset exceeds available log"
                     )
-                page = content[
-                    offset : offset
-                    + min(length, OUTPUT_PAGE_CHARS, settings.output_limit)
-                ]
+                page_chars = min(length, settings.output_limit)
+                raw_end = min(offset + page_chars, len(content))
+                if raw_end < len(content):
+                    last_nl = content.rfind("\n", offset, raw_end)
+                    end = last_nl + 1 if last_nl >= offset else raw_end
+                else:
+                    end = raw_end
+                page = content[offset:end]
                 result.update(
                     content=page,
                     offset=offset,
-                    next_offset=offset + len(page),
+                    next_offset=end,
                     available_chars=len(content),
                     log_truncated=truncated,
                 )

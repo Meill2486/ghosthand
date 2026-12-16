@@ -39,7 +39,7 @@ class FakeProject:
         return self.settings.target
 
     def __getattr__(self, name):
-        if not name.startswith("ssh_"):
+        if not (name.startswith("ssh_") or name in ("download_file", "upload_file")):
             raise AttributeError(name)
 
         async def method(**kwargs):
@@ -167,7 +167,16 @@ async def test_auth_and_argument_validation(daemon_env, monkeypatch):
             project_request(project, "patch", rel_path="a", expected_sha256="0" * 64, edits=["x"]),
             project_request(project, "sudo", argv=["/bin/id", 1]),
             project_request(project, "output", output_id="x", stream="both"),
+            project_request(project, "output", output_id="x", omitted_only="yes"),
+            project_request(project, "output", output_id="x", omitted_only=1),
             project_request(project, "search", pattern="x", include_hidden="yes"),
+            project_request(project, "search", pattern="x", regex="yes"),
+            project_request(project, "search", pattern="x", regex=1),
+            project_request(project, "search", pattern="x", ignore_case="yes"),
+            project_request(project, "search", pattern="x", globs="*.py"),
+            project_request(project, "search", pattern="x", globs=123),
+            project_request(project, "search", pattern="x", globs=[1]),
+            project_request(project, "search", pattern="x", globs=["*.py", None]),
             project_request(project, "job_list", state="unknown"),
             project_request(project, "job_list", max_results=True),
             project_request(project, "job_prune", keep=True),
@@ -175,6 +184,14 @@ async def test_auth_and_argument_validation(daemon_env, monkeypatch):
             project_request(project, "job_prune", older_than_days=False),
             project_request(project, "job_prune", older_than_days="7"),
             project_request(project, "job_prune", prune_all="yes"),
+            project_request(project, "pull", rel_path="a.bin"),
+            project_request(project, "pull", local_path="/tmp/a.bin"),
+            project_request(project, "pull", rel_path="a.bin", local_path="/tmp/a.bin", force="yes"),
+            project_request(project, "pull", rel_path="a.bin", local_path="/tmp/a.bin", extra=1),
+            project_request(project, "push", rel_path="a.bin"),
+            project_request(project, "push", local_path="/tmp/a.bin"),
+            project_request(project, "push", local_path="/tmp/a.bin", rel_path="a.bin", create_only=1),
+            project_request(project, "push", local_path="/tmp/a.bin", rel_path="a.bin", expected_sha256=123),
         ]
         for message in bad_requests:
             reply = await send(state, message)
@@ -209,6 +226,50 @@ async def test_session_pool_reuse_and_rebuild_on_env_edit(daemon_env, monkeypatc
         assert reply["error"]["error_code"] == "CONFIG_MISSING"
 
 
+async def test_search_dispatch_forwards_regex_ignore_case_and_globs(daemon_env):
+    project, _ = daemon_env
+    async with running_daemon() as (_, state, _task):
+        default_reply = await send(state, project_request(project, "search", pattern="x"))
+        assert default_reply == {
+            "ok": True,
+            "result": {
+                "method": "ssh_search",
+                "pattern": "x",
+                "sub_path": ".",
+                "max_results": 50,
+                "include_hidden": False,
+                "regex": False,
+                "ignore_case": False,
+                "globs": None,
+            },
+        }
+        enhanced_reply = await send(
+            state,
+            project_request(
+                project,
+                "search",
+                pattern=r"foo\d+",
+                sub_path="src",
+                regex=True,
+                ignore_case=True,
+                globs=["*.py", "!test_*.py"],
+            ),
+        )
+        assert enhanced_reply == {
+            "ok": True,
+            "result": {
+                "method": "ssh_search",
+                "pattern": r"foo\d+",
+                "sub_path": "src",
+                "max_results": 50,
+                "include_hidden": False,
+                "regex": True,
+                "ignore_case": True,
+                "globs": ["*.py", "!test_*.py"],
+            },
+        }
+
+
 async def test_job_list_and_prune_dispatch(daemon_env):
     project, _ = daemon_env
     async with running_daemon() as (_, state, _task):
@@ -241,6 +302,63 @@ async def test_job_list_and_prune_dispatch(daemon_env):
                 "keep": None,
                 "older_than_days": None,
                 "prune_all": True,
+            },
+        }
+        paged = await send(
+            state,
+            project_request(
+                project, "output", output_id="abc", omitted_only=True, length=12000
+            ),
+        )
+        assert paged == {
+            "ok": True,
+            "result": {
+                "method": "ssh_output",
+                "output_id": "abc",
+                "stream": "stdout",
+                "offset": 0,
+                "length": 12000,
+                "omitted_only": True,
+            },
+        }
+
+
+async def test_pull_and_push_dispatch(daemon_env, tmp_path):
+    project, _ = daemon_env
+    local_target = str(tmp_path / "out.bin")
+    async with running_daemon() as (_, state, _task):
+        pulled = await send(
+            state,
+            project_request(project, "pull", rel_path="dist/a.bin", local_path=local_target),
+        )
+        assert pulled == {
+            "ok": True,
+            "result": {
+                "method": "download_file",
+                "rel_path": "dist/a.bin",
+                "local_path": local_target,
+                "force": False,
+            },
+        }
+        pushed = await send(
+            state,
+            project_request(
+                project,
+                "push",
+                local_path=local_target,
+                rel_path="dist/a.bin",
+                expected_sha256="a" * 64,
+                create_only=False,
+            ),
+        )
+        assert pushed == {
+            "ok": True,
+            "result": {
+                "method": "upload_file",
+                "local_path": local_target,
+                "rel_path": "dist/a.bin",
+                "expected_sha256": "a" * 64,
+                "create_only": False,
             },
         }
 
@@ -646,6 +764,7 @@ def test_write_state_retries_permission_error_and_cleans_temp(daemon_env, monkey
     [
         ("sudo", "ssh_sudo_exec", {"argv": ["/usr/bin/id"]}),
         ("exec", "ssh_exec", {"command": "sleep 60"}),
+        ("pull", "download_file", {"rel_path": "big.bin", "local_path": "/tmp/big.bin"}),
     ],
 )
 async def test_client_disconnect_cancels_inflight_cancellable_request(
@@ -684,6 +803,7 @@ async def test_client_disconnect_cancels_inflight_cancellable_request(
     ("action", "method_name", "params"),
     [
         ("write", "ssh_write_file", {"rel_path": "a.txt", "content": "hi"}),
+        ("push", "upload_file", {"local_path": "/tmp/a.bin", "rel_path": "a.bin"}),
         ("job_start", "ssh_job_start", {"command": "long-job"}),
     ],
 )
@@ -691,7 +811,7 @@ async def test_client_disconnect_does_not_cancel_mutating_actions(
     daemon_env, action, method_name, params
 ):
     project, _ = daemon_env
-    assert {"write", "patch", "job_start", "job_kill", "job_prune"}.isdisjoint(
+    assert {"write", "patch", "push", "job_start", "job_kill", "job_prune"}.isdisjoint(
         daemon_module._CANCELLABLE_ACTIONS
     )
     started = asyncio.Event()

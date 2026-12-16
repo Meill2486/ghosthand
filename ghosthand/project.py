@@ -456,11 +456,17 @@ class SSHProject:
         stream: Literal["stdout", "stderr"] = "stdout",
         offset: int = 0,
         length: int = OUTPUT_PAGE_CHARS,
+        omitted_only: bool = False,
     ) -> dict[str, Any]:
         """Read cached ssh_exec output by stream and character offset; follow next_offset."""
         async with self._request("output_id", output_id) as details:
             page = self.outputs.page(
-                output_id, stream, offset, length, self.settings.output_limit
+                output_id,
+                stream,
+                offset,
+                length,
+                self.settings.output_limit,
+                omitted_only=omitted_only,
             )
             return self._with_target({**details, **page})
 
@@ -478,12 +484,23 @@ class SSHProject:
         sub_path: str = ".",
         max_results: int = 50,
         include_hidden: bool = False,
+        regex: bool = False,
+        ignore_case: bool = False,
+        globs: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Search literal text. Include hidden files on request while honoring ignore rules."""
+        """Search literal or regex text with optional case-insensitive matching and glob filters while honoring ignore rules."""
         async with self._request("path", sub_path) as details:
             return self._with_target(
                 await remote_exec.search(
-                    self, details, pattern, sub_path, max_results, include_hidden
+                    self,
+                    details,
+                    pattern,
+                    sub_path,
+                    max_results,
+                    include_hidden,
+                    regex=regex,
+                    ignore_case=ignore_case,
+                    globs=globs,
                 )
             )
 
@@ -538,5 +555,31 @@ class SSHProject:
             return self._with_target(
                 await remote_files.update_file(
                     self, details, rel_path, edits, expected_sha256, False
+                )
+            )
+
+    async def download_file(
+        self, rel_path: str, local_path: str, force: bool = False
+    ) -> dict[str, Any]:
+        """Stream a remote regular file atomically to a local path with SHA-256 verification."""
+        async with self._request("path", rel_path) as details:
+            return self._with_target(
+                await remote_files.download_file(
+                    self, details, rel_path, local_path, force=force
+                )
+            )
+
+    async def upload_file(
+        self,
+        local_path: str,
+        rel_path: str,
+        expected_sha256: str | None = None,
+        create_only: bool = False,
+    ) -> dict[str, Any]:
+        """Stream a local regular file atomically to a remote path with optional SHA-256 or create-only guard."""
+        async with self._request("path", rel_path) as details:
+            return self._with_target(
+                await remote_files.upload_file(
+                    self, details, local_path, rel_path, expected_sha256, create_only
                 )
             )

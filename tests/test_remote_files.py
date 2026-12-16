@@ -668,3 +668,119 @@ async def test_patch_size_guard_and_crlf_mismatch_hint(remote, mock_files, monke
             sha256(original).hexdigest(),
         )
     assert read_size_err.value.error_code == "FILE_TOO_LARGE"
+
+
+async def test_readonly_roots_ls_read_missing_root_and_symlink_escape(
+    remote, mock_files, remote_root
+):
+    from dataclasses import replace
+
+    from ghosthand.remote_files import resolve_read_path
+
+    project, connect, _, sftp = remote
+    project.settings = replace(
+        project.settings,
+        readonly_roots=(
+            PurePosixPath("/opt/missing-logs"),
+            PurePosixPath("/var/log"),
+            PurePosixPath("/etc/nginx"),
+        ),
+    )
+
+    realpaths = {
+        remote_root: remote_root,
+        f"{remote_root}/README.md": f"{remote_root}/README.md",
+        "/var/log": "/mnt/logs",
+        "/var/log/app": "/mnt/logs/app",
+        "/mnt/logs/app": "/mnt/logs/app",
+        "/mnt/logs/app/error.log": "/mnt/logs/app/error.log",
+        "/var/log/escape.log": "/etc/shadow",
+        "/mnt/logs-other/secret.log": "/mnt/logs-other/secret.log",
+        "/etc/nginx": "/etc/nginx",
+        "/etc/nginx/nginx.conf": "/etc/nginx/nginx.conf",
+        "/etc/passwd": "/etc/passwd",
+    }
+
+    async def fake_realpath(path: str) -> str:
+        if path == "/opt/missing-logs":
+            raise asyncssh.SFTPNoSuchFile("missing optional root")
+        if path in realpaths:
+            return realpaths[path]
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    sftp.realpath.side_effect = fake_realpath
+
+    rel_resolved, is_ro = await resolve_read_path(
+        sftp,
+        PurePosixPath(remote_root),
+        project.settings.readonly_roots,
+        "README.md",
+    )
+    assert (rel_resolved, is_ro) == (PurePosixPath(f"{remote_root}/README.md"), False)
+
+    ro_resolved, is_ro = await resolve_read_path(
+        sftp,
+        PurePosixPath(remote_root),
+        project.settings.readonly_roots,
+        "/var/log/app",
+    )
+    assert (ro_resolved, is_ro) == (PurePosixPath("/mnt/logs/app"), True)
+
+    async def ro_listing(_path):
+        for name, kind, size in (
+            (b"error.log", FILEXFER_TYPE_REGULAR, 14),
+            (b"archive", FILEXFER_TYPE_DIRECTORY, None),
+        ):
+            yield asyncssh.SFTPName(
+                name, attrs=asyncssh.SFTPAttrs(type=kind, size=size)
+            )
+
+    sftp.scandir.side_effect = ro_listing
+    ls_res = await project.ssh_ls("/var/log/app")
+    assert ls_res["path"] == "/mnt/logs/app"
+    assert ls_res["entries"] == [
+        {"path": "/mnt/logs/app/archive", "type": "directory", "size": None},
+        {"path": "/mnt/logs/app/error.log", "type": "file", "size": 14},
+    ]
+
+    log_bytes = b"2026-12-16 ERROR failed\n"
+    events, _ = mock_files(sftp, log_bytes)
+    read_res = await project.ssh_read_file(ls_res["entries"][1]["path"])
+    assert read_res["path"] == "/mnt/logs/app/error.log"
+    assert read_res["content"] == "2026-12-16 ERROR failed\n"
+    assert read_res["sha256"] == sha256(log_bytes).hexdigest()
+    events.open.assert_called_once_with("/mnt/logs/app/error.log", "rb")
+
+    # Outside allowlist, prefix-collision sibling, and symlink escape must fail with PATH_OUTSIDE_ROOT.
+    for forbidden in (
+        "/etc/passwd",
+        "/mnt/logs-other/secret.log",
+        "/var/log/escape.log",
+        "/var/log/../etc/passwd",
+    ):
+        for op in (project.ssh_ls(forbidden), project.ssh_read_file(forbidden)):
+            with pytest.raises(GhosthandError) as err:
+                await op
+            assert err.value.error_code == "PATH_OUTSIDE_ROOT"
+
+    for invalid in ("", "/var/log\\error.log", "/var/log/\x00bad"):
+        for op in (project.ssh_ls(invalid), project.ssh_read_file(invalid)):
+            with pytest.raises(GhosthandError) as err:
+                await op
+            assert err.value.error_code == "INVALID_ARGUMENT"
+
+    # Write and patch MUST still reject allowlisted readonly roots before opening any SFTP file.
+    connect.reset_mock()
+    sftp.open.reset_mock()
+    for write_op in (
+        project.ssh_write_file("/etc/nginx/nginx.conf", "hacked"),
+        project.ssh_patch_file(
+            "/etc/nginx/nginx.conf",
+            [{"old_text": "user", "new_text": "root"}],
+            "0" * 64,
+        ),
+    ):
+        with pytest.raises(GhosthandError) as err:
+            await write_op
+        assert err.value.error_code == "PATH_OUTSIDE_ROOT"
+    sftp.open.assert_not_called()
