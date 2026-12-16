@@ -60,10 +60,10 @@ py -m venv .venv
 ghosthand skill install                 # global: ~/.agents/skills/ghosthand/SKILL.md (default, same as -g)
 ghosthand skill install --project .     # project: ./.agents/skills/ghosthand/SKILL.md
 ghosthand skill install --dir .claude/skills   # custom: <dir>/ghosthand/SKILL.md
-ghosthand skill status                  # not_installed / up_to_date / outdated_or_modified
+ghosthand skill status                  # not_installed / up_to_date / outdated / modified
 ```
 
-Skills are copied (no symlinks); unchanged installs are idempotent, modified copies are only overwritten with `--force`, and symlinked targets are refused. `ghosthand skill uninstall` removes `ghosthand/SKILL.md` and the folder when empty.
+Skills are copied (no symlinks) with a trailing self-verification comment (`<!-- ghosthand-managed: sha256=... -->`, leaving YAML frontmatter untouched): unchanged installs are idempotent, unmodified `outdated` copies auto-update without `--force` (including during `ghosthand update`), locally `modified` copies are only overwritten with `--force`, and symlinked or conflicting targets are refused. `ghosthand skill uninstall` removes `ghosthand/SKILL.md` and the folder when empty.
 
 ### 2. Initialize a Project Folder from Templates
 
@@ -140,6 +140,8 @@ ghosthand output <output_id> --stream stderr --omitted-only --length 16000
 ghosthand job start -- make test; ghosthand job list; ghosthand job status <job_id> --tail-lines 50; ghosthand job kill <job_id>; ghosthand job prune
 ghosthand sudo --timeout 60 -- /usr/bin/systemctl restart nginx
 ghosthand daemon status | reload | stop
+ghosthand --version | version [--json]
+ghosthand update [--check] [--with-skill | --no-skill] [--force] [--json]
 ```
 
 - Output & exit codes: compact text by default (key fields such as `sha256`, `total_lines`, `output_id`, `job_id`, `exit_code`, truncation/resume notices); `--json` prints unescaped UTF-8 structured JSON (safely escaping only characters unrepresentable on legacy console code pages). Truncated `exec` output and `output` / `job status` pages align to line boundaries (falling back to character offsets only when a single line exceeds the budget). Truncated `exec` responses include `stdout_omitted_offset..stdout_omitted_end` (and `stderr_*`) and print a `ghosthand output <output_id> [--stream stderr] --omitted-only` hint; `--omitted-only` pages strictly through the omitted middle range without repeating the displayed head/tail, and `--length` defaults to `8000` (accepting up to `SSH_MAX_OUTPUT_CHARS`, default `20000`). Pass `exec --max-output-chars N` (`>= 100`, capped at `SSH_MAX_OUTPUT_CHARS`) per command to avoid double truncation in agent hosts with smaller output limits while still caching up to 200k chars for `output --omitted-only`. Errors go to stderr as `ERROR [<error_code>]: <message>` with safe contextual details (or a JSON error object with `--json`) and a non-zero exit code; `exec`/`sudo` propagate the remote exit code—scripts needing unambiguous separation between remote exit code and ghosthand errors should use `--json` (or MCP `server.py`).
@@ -148,7 +150,7 @@ ghosthand daemon status | reload | stop
 
 ### Local Daemon & `config.toml`
 
-The first CLI call starts `python -m ghosthand.daemon` in the background (no console window; Windows keeps the interactive desktop for the sudo dialog). It listens on `127.0.0.1` with a random port and per-run token stored in `%LOCALAPPDATA%\ghosthand\daemon.json` (POSIX: `$XDG_RUNTIME_DIR/ghosthand/` or `~/.cache/ghosthand/`; override with `GHOSTHAND_STATE_DIR`), guarded by a single-instance lock. Sessions are pooled per project root and rebuilt automatically when `.ghosthand.env`/`.env`, `config.toml`, or `~/.ssh/config` change. `ghosthand daemon status` shows uptime, idle time, per-session connection state, and any `config.toml` parse/validation error; `daemon reload` validates `config.toml` before closing sessions. The daemon exits after 20 idle minutes (never during a request). Run `ghosthand daemon stop` after upgrading ghosthand so the next call starts the new code.
+The first CLI call starts `python -m ghosthand.daemon` in the background (no console window; Windows keeps the interactive desktop for the sudo dialog). It listens on `127.0.0.1` with a random port and per-run token stored in `%LOCALAPPDATA%\ghosthand\daemon.json` (POSIX: `$XDG_RUNTIME_DIR/ghosthand/` or `~/.cache/ghosthand/`; override with `GHOSTHAND_STATE_DIR`), guarded by a single-instance lock. Sessions are pooled per project root and rebuilt automatically when `.ghosthand.env`/`.env`, `config.toml`, or `~/.ssh/config` change. `ghosthand daemon status` shows uptime, idle time, version, per-session connection state, any `config.toml` parse/validation error, and warns if the running daemon's version/commit differs from the installed code; `daemon reload` validates `config.toml` before closing sessions. The daemon exits after 20 idle minutes (never during a request). Run `ghosthand daemon stop` after manually upgrading ghosthand so the next call starts the new code.
 
 User-level policy lives in `%APPDATA%\ghosthand\config.toml` (POSIX: `$XDG_CONFIG_HOME/ghosthand/config.toml` or `~/.config/ghosthand/config.toml`):
 
@@ -159,6 +161,21 @@ idle_timeout_seconds = 1200
 ```
 
 Sudo is enabled for a project only if `enable_sudo = true` or its root matches `sudo_projects`. CLI flags, caller environment variables (including `SSH_MCP_ENABLE_SUDO`), and project `.ghosthand.env` can never enable it, and every call still requires approval in the Windows desktop dialog. Unknown keys or invalid values are reported as `CONFIG_INVALID`.
+
+### Version & Updates
+
+- Fast version check: `ghosthand -V` / `ghosthand --version` (supports `--json`, zero subprocesses/Git/IPC/daemon startup).
+- Detailed diagnostics: `ghosthand version [--json]` reports the package version, installation mode, installer, source directory, Git commit (pure-Python `.git` read), Python/launcher paths, and running daemon status (warning when the running daemon's version/commit does not match).
+- Self-update (`ghosthand update`):
+  - `--check` performs a read-only `git ls-remote origin refs/heads/main` check (`up_to_date` / `behind` / `local_ahead` / `diverged` / `remote_changed`) without fetching, stopping the daemon, or touching Skills.
+  - Applying an update fast-forwards a clean `main` checkout from the official `Meill2486/ghosthand` origin, blocks before mutating if `MANIFEST.in` or packaging/dependency metadata in `pyproject.toml` changed (printing the exact `uv` / `pip` reinstall command), atomically stops an idle daemon via `daemon.stop_if_idle` while holding `daemon.lock` (refusing if requests are in flight), runs a `--version` smoke test without destructive resets on failure, and syncs an installed unmodified global Skill automatically (locally modified Skills are kept with a warning unless `--force` is passed; `--with-skill` installs if missing, `--no-skill` skips).
+
+| Install mode | `ghosthand update` support | Upgrade method |
+| --- | --- | --- |
+| `editable` (Git checkout in dedicated venv) | Supported in-place | `ghosthand update` |
+| `uv_tool` | Reports `UPDATE_UNSUPPORTED` | `uv tool upgrade ghosthand` |
+| `pipx` | Reports `UPDATE_UNSUPPORTED` | `pipx upgrade ghosthand` |
+| `vcs` / `pypi` / `system` / `local_non_git` / `source_uninstalled` | Reports `UPDATE_UNSUPPORTED` | Follow the suggested `uv` / `pip` command in the error output |
 
 ## MCP Server (Compatible Mode)
 

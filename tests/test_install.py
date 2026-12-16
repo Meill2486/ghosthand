@@ -170,12 +170,16 @@ def test_install_with_skill_and_uninstall(fake_home, monkeypatch, broadcasts, ca
 
     assert cli.main(["install", "--with-skill"]) == 0
     skill_file = home / ".agents" / "skills" / "ghosthand" / "SKILL.md"
-    assert skill_file.read_text(encoding="utf-8") == skill.template()
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
     skill_file.write_text("custom", encoding="utf-8")
     assert cli.main(["install", "--with-skill"]) == 1
     assert "SKILL_CONFLICT" in capsys.readouterr().err
     assert cli.main(["install", "--with-skill", "--force"]) == 0
-    assert skill_file.read_text(encoding="utf-8") == skill.template()
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+    # Outdated managed Skill auto-updates without --force.
+    skill_file.write_text(skill.render_managed("old managed skill\n"), encoding="utf-8")
+    assert cli.main(["install", "--with-skill"]) == 0
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
 
     monkeypatch.setattr(installer, "request", fake_request)
     assert cli.main(["uninstall"]) == 0

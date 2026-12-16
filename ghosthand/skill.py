@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from contextlib import suppress
 from importlib import resources
 from pathlib import Path
@@ -11,6 +13,7 @@ from .ipc import ClientError
 
 SKILL_NAME = "ghosthand"
 SKILL_FILE = "SKILL.md"
+_MANAGED_MARKER_RE = re.compile(r"^<!-- ghosthand-managed: sha256=([0-9a-f]{64}) -->$")
 
 
 def global_skills_dir() -> Path:
@@ -27,6 +30,42 @@ def template() -> str:
         .joinpath("templates", "skill", SKILL_FILE)
         .read_text(encoding="utf-8")
     )
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _normalize_body(text: str) -> str:
+    return _normalize_newlines(text).rstrip("\n")
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _split_managed(text: str) -> tuple[str, str | None]:
+    """Return (normalized_body, recorded_sha256) stripping an optional trailing managed marker."""
+    trimmed = _normalize_newlines(text).rstrip("\n")
+    if not trimmed:
+        return "", None
+    lines = trimmed.split("\n")
+    match = _MANAGED_MARKER_RE.fullmatch(lines[-1])
+    if match is None:
+        return trimmed, None
+    body = "\n".join(lines[:-1]).rstrip("\n")
+    return body, match.group(1)
+
+
+def render_managed(body: str | None = None) -> str:
+    """Render SKILL.md with a trailing self-verification comment (YAML frontmatter untouched)."""
+    normalized = _normalize_body(template() if body is None else body)
+    digest = _sha256_text(normalized)
+    return f"{normalized}\n\n<!-- ghosthand-managed: sha256={digest} -->\n"
+
+
+def templates_differ(old_template: str, new_template: str) -> bool:
+    return _normalize_body(old_template) != _normalize_body(new_template)
 
 
 def _paths(skills_dir: Path) -> tuple[Path, Path]:
@@ -56,8 +95,19 @@ def _refuse_type_conflicts(skills_dir: Path) -> None:
         raise ClientError("SKILL_CONFLICT", conflict)
 
 
-def status(skills_dir: Path) -> dict[str, Any]:
-    """Compare the installed SKILL.md with the packaged template (line endings normalized)."""
+def preflight_writable(skills_dir: Path) -> None:
+    """Reject symlinks and non-file/non-directory path conflicts before mutating anything."""
+    try:
+        _refuse_symlinks(skills_dir)
+        _refuse_type_conflicts(skills_dir)
+    except OSError as exc:
+        raise ClientError(
+            "SKILL_IO_ERROR", f"Cannot inspect Skill under {skills_dir}: {exc}"
+        ) from exc
+
+
+def status(skills_dir: Path, *, legacy_template: str | None = None) -> dict[str, Any]:
+    """Compare the installed SKILL.md with the packaged template using the self-verification marker."""
     skill_dir, skill_file = _paths(skills_dir)
     try:
         if skill_dir.is_symlink() or skill_file.is_symlink():
@@ -69,12 +119,31 @@ def status(skills_dir: Path) -> dict[str, Any]:
         elif not skill_file.is_file():
             state = "not_installed"
             message = f"Skill not installed: {skill_file}"
-        elif skill_file.read_text(encoding="utf-8", errors="replace") == template():
-            state = "up_to_date"
-            message = f"Skill up to date: {skill_file}"
         else:
-            state = "outdated_or_modified"
-            message = f"Skill outdated or modified: {skill_file} (reinstall with --force)"
+            raw = skill_file.read_text(encoding="utf-8-sig", errors="replace")
+            body, recorded_sha256 = _split_managed(raw)
+            actual_sha256 = _sha256_text(body)
+            current_body = _normalize_body(template())
+            current_sha256 = _sha256_text(current_body)
+            if recorded_sha256 is not None:
+                if actual_sha256 != recorded_sha256:
+                    state = "modified"
+                    message = f"Skill modified: {skill_file} (reinstall with --force)"
+                elif actual_sha256 == current_sha256:
+                    state = "up_to_date"
+                    message = f"Skill up to date: {skill_file}"
+                else:
+                    state = "outdated"
+                    message = f"Skill outdated: {skill_file} (run `ghosthand skill install` to update)"
+            elif body == current_body:
+                state = "up_to_date"
+                message = f"Skill up to date: {skill_file}"
+            elif legacy_template is not None and body == _normalize_body(legacy_template):
+                state = "outdated"
+                message = f"Skill outdated: {skill_file} (run `ghosthand skill install` to update)"
+            else:
+                state = "modified"
+                message = f"Skill modified: {skill_file} (reinstall with --force)"
     except OSError as exc:
         raise ClientError(
             "SKILL_IO_ERROR", f"Cannot inspect Skill at {skill_file}: {exc}"
@@ -82,35 +151,45 @@ def status(skills_dir: Path) -> dict[str, Any]:
     return {"path": str(skill_file), "status": state, "message": message}
 
 
-def preflight_install(skills_dir: Path, *, force: bool = False) -> str:
+def preflight_install(
+    skills_dir: Path,
+    *,
+    force: bool = False,
+    legacy_template: str | None = None,
+) -> str:
     """Raise the same errors install() would, without writing; returns the current status."""
-    try:
-        _refuse_symlinks(skills_dir)
-        _refuse_type_conflicts(skills_dir)
-    except OSError as exc:
-        raise ClientError(
-            "SKILL_IO_ERROR", f"Cannot inspect Skill under {skills_dir}: {exc}"
-        ) from exc
-    current = status(skills_dir)
-    if current["status"] == "outdated_or_modified" and not force:
+    preflight_writable(skills_dir)
+    current = status(skills_dir, legacy_template=legacy_template)
+    if current["status"] == "modified" and not force:
         raise ClientError(
             "SKILL_CONFLICT",
-            f"{current['path']} differs from the packaged Skill; pass --force to overwrite",
+            f"{current['path']} was modified locally; pass --force to overwrite",
         )
     return current["status"]
 
 
-def install(skills_dir: Path, *, force: bool = False) -> dict[str, Any]:
-    """Copy the packaged SKILL.md into <skills_dir>/ghosthand/; idempotent when unchanged."""
-    current = preflight_install(skills_dir, force=force)
+def install(
+    skills_dir: Path,
+    *,
+    force: bool = False,
+    legacy_template: str | None = None,
+) -> dict[str, Any]:
+    """Copy the packaged SKILL.md into <skills_dir>/ghosthand/; auto-updates unmanaged outdated copies."""
+    current = preflight_install(
+        skills_dir, force=force, legacy_template=legacy_template
+    )
     skill_dir, skill_file = _paths(skills_dir)
     try:
         if current == "up_to_date":
+            # Backfill the self-verification marker on legacy unmarked copies that already match.
+            raw = skill_file.read_text(encoding="utf-8-sig", errors="replace")
+            if _split_managed(raw)[1] is None:
+                skill_file.write_text(render_managed(), encoding="utf-8", newline="\n")
             state = "up_to_date"
         else:
             skill_dir.mkdir(parents=True, exist_ok=True)
-            skill_file.write_text(template(), encoding="utf-8", newline="\n")
-            state = "updated" if current == "outdated_or_modified" else "installed"
+            skill_file.write_text(render_managed(), encoding="utf-8", newline="\n")
+            state = "updated" if current in ("outdated", "modified") else "installed"
     except OSError as exc:
         raise ClientError(
             "SKILL_IO_ERROR", f"Cannot write Skill at {skill_file}: {exc}"

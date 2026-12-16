@@ -55,7 +55,7 @@ def serve():
 threading.Thread(target=serve, daemon=True).start()
 from ghosthand.cli import main
 code = main(["ls", "-C", str(state)])
-heavy = sorted(m for m in ("asyncssh", "pydantic", "mcp", "dotenv", "anyio", "ghosthand.daemon", "ghosthand.project", "ghosthand.settings", "ghosthand.errors", "ghosthand.install", "ghosthand.skill") if m in sys.modules)
+heavy = sorted(m for m in ("asyncssh", "pydantic", "mcp", "dotenv", "anyio", "ghosthand.daemon", "ghosthand.project", "ghosthand.settings", "ghosthand.errors", "ghosthand.install", "ghosthand.skill", "ghosthand.update", "ghosthand._git") if m in sys.modules)
 print(json.dumps({"code": code, "heavy": heavy, "request": seen[0]}))
 """
     state = tmp_path / "state"
@@ -1321,3 +1321,193 @@ def test_search_cli_timeout_and_empty_stderr_messages(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == "ERROR [SEARCH_FAILED]: Search exited with code 2\n"
+
+
+def test_version_flag_fast_path_imports_only_stdlib_and_version_module(tmp_path):
+    script = r"""
+import json, subprocess as sp, sys
+calls = []
+orig_popen = sp.Popen
+def fail_popen(*a, **k):
+    calls.append((a, k))
+    raise AssertionError("must not spawn subprocess")
+sp.Popen = fail_popen
+from ghosthand.cli import main
+code = main(["--version"])
+banned = sorted(
+    m
+    for m in (
+        "asyncssh", "pydantic", "mcp", "dotenv", "anyio",
+        "ghosthand.daemon", "ghosthand.project", "ghosthand.settings",
+        "ghosthand.errors", "ghosthand.install", "ghosthand.skill",
+        "ghosthand.update", "ghosthand._git",
+    )
+    if m in sys.modules
+)
+print(json.dumps({"code": code, "banned": banned, "has_version": "ghosthand._version" in sys.modules, "spawns": len(calls)}))
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.strip().splitlines()
+    assert lines[0].startswith("ghosthand ")
+    report = json.loads(lines[-1])
+    assert report == {"code": 0, "banned": [], "has_version": True, "spawns": 0}
+
+
+def test_version_flags_argument_handling_and_passthrough(monkeypatch, capsys, tmp_path):
+    from ghosthand._version import __version__
+
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "exec": {
+                "stdout": "Python 3.13\n",
+                "stderr": "",
+                "exit_code": 0,
+                "process_state": "exited",
+                "duration_ms": 1,
+                "timed_out": False,
+            }
+        },
+    )
+
+    for argv in (["-V"], ["--version"]):
+        assert cli.main(argv) == 0
+        assert capsys.readouterr().out == f"ghosthand {__version__}\n"
+
+    for argv in (
+        ["--version", "--json"],
+        ["--json", "--version"],
+        ["-V", "--json"],
+        ["--json", "-V"],
+    ):
+        assert cli.main(argv) == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "name": "ghosthand",
+            "version": __version__,
+        }
+
+    # Reject -C/--project-dir and extra arguments/subcommands after -V/--version.
+    for bad in (
+        ["-C", str(tmp_path), "--version"],
+        [f"--project-dir={tmp_path}", "-V"],
+        ["--version", "-C", str(tmp_path)],
+        ["--version", "ls"],
+        ["--version", "init"],
+        ["-V", "foo"],
+        ["--version", "--json", "extra"],
+    ):
+        assert cli.main(bad) == 1
+        err = capsys.readouterr().err
+        assert "INVALID_ARGUMENT" in err
+
+    # JSON error output when --json is combined with rejected -V arguments.
+    assert cli.main(["--json", "-V", "ls"]) == 1
+    assert json.loads(capsys.readouterr().err)["error_code"] == "INVALID_ARGUMENT"
+
+    # Empty argv and `ls --version` still fail with exit code 2.
+    assert cli.main([]) == 2
+    capsys.readouterr()
+    assert cli.main(["ls", "--version"]) == 2
+    capsys.readouterr()
+
+    # Root --help lists -V / --version.
+    assert cli.main(["--help"]) == 0
+    help_text = capsys.readouterr().out
+    assert "-V, --version" in help_text
+
+    # `exec -- python --version` passes --version straight to the remote command.
+    assert cli.main(["exec", "--", "python", "--version"]) == 0
+    assert fake.calls[-1]["params"]["command"] == "python --version"
+    assert capsys.readouterr().out == "Python 3.13\n"
+
+
+def test_version_subcommand_and_daemon_mismatch_warning(monkeypatch, capsys, tmp_path):
+    from ghosthand import update
+    from ghosthand._version import __version__
+
+    # Reject -C with version and update.
+    for bad in (
+        ["-C", str(tmp_path), "version"],
+        ["-C", str(tmp_path), "update", "--check"],
+    ):
+        assert cli.main(bad) == 1
+        assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+    for bad_after in (
+        ["version", "-C", str(tmp_path)],
+        ["update", "-C", str(tmp_path)],
+    ):
+        assert cli.main(bad_after) == 2
+        capsys.readouterr()
+
+    # Mismatched running daemon warns in both `ghosthand version` and `ghosthand daemon status`.
+    sample_info = {
+        "name": "ghosthand",
+        "version": __version__,
+        "code_version": __version__,
+        "installed_version": __version__,
+        "install_mode": "editable",
+        "installer": "uv",
+        "source_dir": str(tmp_path),
+        "git_commit": "a" * 40,
+        "python": "3.13.14",
+        "executable": sys.executable,
+        "launcher": None,
+        "daemon": {
+            "running": True,
+            "pid": 999,
+            "version": "0.0.9",
+            "git_commit": "b" * 40,
+            "mismatch": True,
+        },
+    }
+    monkeypatch.setattr(update, "version_info", lambda: sample_info)
+    assert cli.main(["version"]) == 0
+    out = capsys.readouterr().out
+    assert f"ghosthand {__version__}" in out
+    assert "install_mode: editable (installer: uv)" in out
+    assert "run 'ghosthand daemon stop'" in out
+
+    assert cli.main(["version", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == sample_info
+
+    # `daemon status` warns when daemon commit differs, and stays quiet when matching.
+    from ghosthand import _git
+
+    monkeypatch.setattr(_git, "read_git_commit", lambda repo_dir=None: "a" * 40)
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "daemon.status": {
+                "pid": 42,
+                "port": 5555,
+                "uptime_seconds": 10,
+                "idle_seconds": 2,
+                "idle_timeout_seconds": 1200,
+                "config_path": "C:/cfg/config.toml",
+                "version": __version__,
+                "git_commit": "b" * 40,
+                "sessions": [],
+            }
+        },
+    )
+    assert cli.main(["daemon", "status"]) == 0
+    assert "run 'ghosthand daemon stop'" in capsys.readouterr().out
+
+    fake.results["daemon.status"]["git_commit"] = "a" * 40
+    assert cli.main(["daemon", "status"]) == 0
+    assert "run 'ghosthand daemon stop'" not in capsys.readouterr().out
+
+
+def test_update_cli_option_validation(capsys):
+    assert cli.main(["update", "--with-skill", "--no-skill"]) == 2
+    capsys.readouterr()
+    for bad in (["update", "--check", "--force"], ["update", "--no-skill", "--force"]):
+        assert cli.main(bad) == 1
+        assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err

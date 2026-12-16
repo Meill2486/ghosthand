@@ -1,7 +1,7 @@
 """Thin stdlib-only `ghosthand` CLI: forwards project commands to the local daemon and formats results.
 
 Only the standard library and `ghosthand.ipc` are imported on the client hot path;
-other modules (`daemon`, `init`, `install`, `skill`) are imported lazily by their own subcommands.
+other modules (`daemon`, `init`, `install`, `skill`, `update`) are imported lazily by their own subcommands.
 """
 
 from __future__ import annotations
@@ -738,9 +738,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             if "idle_seconds" in result
             else ""
         )
+        version_part = f" version={result['version']}" if result.get("version") else ""
         print(
             f"running pid={result['pid']} port={result['port']} uptime={result['uptime_seconds']}s"
-            f"{idle_part} idle_timeout={result['idle_timeout_seconds']}s config={result['config_path']}"
+            f"{idle_part} idle_timeout={result['idle_timeout_seconds']}s config={result['config_path']}{version_part}"
         )
         if result.get("config_error"):
             print(f"WARNING: config_error={result['config_error']}")
@@ -753,6 +754,21 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             )
             print(
                 f"  {session['project_dir']}  target={session['target']}  sudo={sudo}{conn_part}"
+            )
+        from ._git import read_git_commit
+        from ._version import __version__
+
+        has_version = isinstance(result.get("version"), str)
+        daemon_ver = result.get("version") if has_version else None
+        daemon_commit = (
+            result.get("git_commit")
+            if isinstance(result.get("git_commit"), str)
+            else None
+        )
+        if (not has_version) or ((daemon_ver, daemon_commit) != (__version__, read_git_commit())):
+            print(
+                "WARNING: running daemon version/commit differs from installed code; "
+                "run 'ghosthand daemon stop'"
             )
     elif args.daemon_command == "stop":
         print("daemon stopped")
@@ -810,6 +826,96 @@ def _cmd_skill(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_version(args: argparse.Namespace) -> int:
+    from . import update
+
+    info = update.version_info()
+    if _wants_json(args):
+        _print_json(info)
+        return 0
+    print(f"{info['name']} {info['version']}")
+    installer = f" (installer: {info['installer']})" if info.get("installer") else ""
+    print(f"install_mode: {info['install_mode']}{installer}")
+    if info.get("installed_version") is not None:
+        print(f"installed_version: {info['installed_version']}")
+    if info.get("source_dir"):
+        print(f"source_dir: {info['source_dir']}")
+    if info.get("git_commit"):
+        print(f"git_commit: {info['git_commit']}")
+    print(f"python: {info['python']} ({info['executable']})")
+    if info.get("launcher"):
+        print(f"launcher: {info['launcher']}")
+    daemon = info["daemon"]
+    if daemon.get("running"):
+        ver = daemon.get("version") or "unknown"
+        commit = daemon.get("git_commit")
+        commit_part = f", git_commit={commit[:8]}" if isinstance(commit, str) else ""
+        print(f"daemon: running (pid={daemon.get('pid')}, version={ver}{commit_part})")
+        if daemon.get("mismatch"):
+            print(
+                "WARNING: running daemon version/commit differs from installed code; "
+                "run 'ghosthand daemon stop'"
+            )
+    else:
+        print("daemon: not running")
+    return 0
+
+
+def _cmd_update(args: argparse.Namespace) -> int:
+    if args.force and (args.check or args.no_skill):
+        raise ClientError(
+            "INVALID_ARGUMENT",
+            "--force cannot be combined with --check or --no-skill",
+        )
+    from . import update
+
+    result = update.run_update(
+        check=args.check,
+        with_skill=args.with_skill,
+        no_skill=args.no_skill,
+        force=args.force,
+    )
+    if _wants_json(args):
+        _print_json(result)
+        return 0
+    if result.get("check"):
+        print(
+            f"status={result['status']} ancestry={result['ancestry']} "
+            f"branch={result['branch'] or 'detached'} dirty={str(result['dirty']).lower()}"
+        )
+        print(f"current_sha={result['current_sha']}")
+        print(f"target_sha={result['target_sha']}")
+        if result.get("blockers"):
+            print(f"blockers={','.join(result['blockers'])}")
+        return 0
+    if result["status"] == "up_to_date":
+        print(
+            f"ghosthand {result['new_version']} is already up to date "
+            f"({result['new_commit'][:8]})"
+        )
+    else:
+        print(
+            f"Updated ghosthand: {result['old_version']} ({result['old_commit'][:8]}) "
+            f"-> {result['new_version']} ({result['new_commit'][:8]})"
+        )
+        if result.get("daemon_stopped"):
+            print(
+                "Stopped background daemon (it will restart automatically on the next command)."
+            )
+    skill_info = result.get("skill")
+    if isinstance(skill_info, dict):
+        if skill_info.get("warning"):
+            print(f"WARNING: {skill_info['warning']}")
+        elif skill_info.get("status") not in (None, "not_installed"):
+            print(skill_info["message"])
+    if result.get("template_changed"):
+        print(
+            "Note: SKILL.md template changed; sync project-level Skills with "
+            "`ghosthand skill install --project .` in each project directory."
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Shared options with SUPPRESS defaults so they work before or after the subcommand
     # without a subparser resetting a value given earlier.
@@ -834,6 +940,13 @@ def build_parser() -> argparse.ArgumentParser:
         description="Operate a remote SSH / local WSL project configured by .ghosthand.env "
         "through a background session daemon.",
         epilog="Run `ghosthand <command> --help` for command options.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="print ghosthand version and exit",
     )
     commands = parser.add_subparsers(dest="subcommand", required=True, metavar="<command>")
 
@@ -1204,6 +1317,42 @@ def build_parser() -> argparse.ArgumentParser:
         project=False,
     )
     add_skill_scope(skill_uninstall)
+
+    add(
+        commands,
+        "version",
+        "Show version, installation details, and daemon status",
+        _cmd_version,
+        project=False,
+    )
+    update_parser = add(
+        commands,
+        "update",
+        "Check for or apply a fast-forward update (editable Git install)",
+        _cmd_update,
+        project=False,
+    )
+    update_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="read-only check against origin/main without fetching or modifying files",
+    )
+    update_skill_mode = update_parser.add_mutually_exclusive_group()
+    update_skill_mode.add_argument(
+        "--with-skill",
+        action="store_true",
+        help="install the global Skill if missing (and sync if already installed)",
+    )
+    update_skill_mode.add_argument(
+        "--no-skill",
+        action="store_true",
+        help="skip global Skill synchronization after update",
+    )
+    update_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite a locally modified global Skill (cannot combine with --check or --no-skill)",
+    )
     return parser
 
 
@@ -1284,6 +1433,9 @@ def _format_error_details(exc: ClientError) -> list[str]:
         if isinstance(text, str) and text:
             lines.append(f"--- partial {stream_name} ---")
             lines.append(text.rstrip("\r\n"))
+    recovery = details.get("recovery")
+    if isinstance(recovery, str) and recovery and recovery not in message:
+        lines.append(f"Recovery: {recovery}")
     return lines
 
 
@@ -1305,6 +1457,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace")
     rest = _skip_global_options(arguments)
+    if rest[:1] in (["-V"], ["--version"]):
+        prefix = arguments[: len(arguments) - len(rest)]
+        trailing = rest[1:]
+        wants_json = "--json" in prefix or "--json" in trailing
+        json_ns = argparse.Namespace(json=wants_json)
+        if any(tok != "--json" for tok in prefix) or any(
+            tok in ("-C", "--project-dir")
+            or tok.startswith("--project-dir=")
+            or (tok.startswith("-C") and len(tok) > 2)
+            for tok in trailing
+        ):
+            return _fail(
+                json_ns,
+                ClientError(
+                    "INVALID_ARGUMENT",
+                    "-C/--project-dir is not supported with `-V/--version`",
+                ),
+            )
+        extras = [tok for tok in trailing if tok != "--json"]
+        if extras:
+            return _fail(
+                json_ns,
+                ClientError(
+                    "INVALID_ARGUMENT",
+                    f"Unexpected argument(s) after `{rest[0]}`: {' '.join(extras)}",
+                ),
+            )
+        from ._version import __version__
+
+        if wants_json:
+            _print_json({"name": "ghosthand", "version": __version__})
+        else:
+            print(f"ghosthand {__version__}")
+        return 0
     if rest[:1] == ["init"]:
         if arguments[:1] != ["init"]:
             # init has its own target_dir; silently ignoring -C would write into cwd.

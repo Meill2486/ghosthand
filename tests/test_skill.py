@@ -45,7 +45,7 @@ def test_scopes_install_status_uninstall(home, tmp_path, capsys, scope, relative
     assert cli.main(["skill", "status", *args, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "not_installed"
     assert cli.main(["skill", "install", *args]) == 0
-    assert skill_file.read_text(encoding="utf-8") == skill.template()
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
     assert "Skill installed" in capsys.readouterr().out
     assert cli.main(["skill", "install", *args]) == 0
     assert "Skill up to date" in capsys.readouterr().out
@@ -75,16 +75,92 @@ def test_modified_skill_requires_force_and_crlf_counts_as_same(home, capsys):
     skills_dir = skill.global_skills_dir()
     skill_file = skills_dir / "ghosthand" / "SKILL.md"
     skill.install(skills_dir)
+    # Legacy unmanaged file with CRLF still counts as up_to_date when body matches template.
     skill_file.write_bytes(skill.template().replace("\n", "\r\n").encode())
     assert skill.status(skills_dir)["status"] == "up_to_date"
+    # Managed file with CRLF, UTF-8 BOM, and extra trailing blank lines still counts as up_to_date.
+    managed = skill.render_managed()
+    skill_file.write_bytes(b"\xef\xbb\xbf" + (managed + "\n\n").replace("\n", "\r\n").encode())
+    assert skill.status(skills_dir)["status"] == "up_to_date"
+
     skill_file.write_text("old content\n", encoding="utf-8")
-    assert skill.status(skills_dir)["status"] == "outdated_or_modified"
+    assert skill.status(skills_dir)["status"] == "modified"
     assert cli.main(["skill", "install"]) == 1
     assert "ERROR [SKILL_CONFLICT]" in capsys.readouterr().err
     assert skill_file.read_text(encoding="utf-8") == "old content\n"
     assert cli.main(["skill", "install", "--force"]) == 0
     assert "Skill updated" in capsys.readouterr().out
-    assert skill_file.read_text(encoding="utf-8") == skill.template()
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+
+
+def test_outdated_managed_skill_auto_updates_without_force(home, capsys):
+    skills_dir = skill.global_skills_dir()
+    skill_file = skills_dir / "ghosthand" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+
+    # Managed file from an older ghosthand version (even after editor CRLF + BOM + blank lines).
+    old_managed = skill.render_managed("---\nname: ghosthand\n---\nold v1 body\n")
+    skill_file.write_bytes(b"\xef\xbb\xbf" + (old_managed + "\n\n").replace("\n", "\r\n").encode())
+
+    # YAML frontmatter is untouched and marker sits on the last line.
+    assert old_managed.startswith("---\nname: ghosthand\n---\n")
+    assert old_managed.strip().splitlines()[-1].startswith("<!-- ghosthand-managed: sha256=")
+
+    assert skill.status(skills_dir)["status"] == "outdated"
+    assert cli.main(["skill", "install"]) == 0
+    assert "Skill updated" in capsys.readouterr().out
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+    assert skill.status(skills_dir)["status"] == "up_to_date"
+
+    # Tampering with body while keeping the old marker hash is detected as modified.
+    tampered = old_managed.replace("old v1 body", "user edited body")
+    skill_file.write_text(tampered, encoding="utf-8")
+    assert skill.status(skills_dir)["status"] == "modified"
+    assert cli.main(["skill", "install"]) == 1
+    assert "ERROR [SKILL_CONFLICT]" in capsys.readouterr().err
+
+
+def test_legacy_template_transitions_unmarked_official_skill(home):
+    skills_dir = skill.global_skills_dir()
+    skill_file = skills_dir / "ghosthand" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+    legacy_tpl = "---\nname: ghosthand\n---\nlegacy official content\n"
+
+    # Without legacy_template an unmarked old copy looks modified; with legacy_template it is outdated.
+    skill_file.write_bytes(b"\xef\xbb\xbf" + legacy_tpl.replace("\n", "\r\n").encode())
+    assert skill.status(skills_dir)["status"] == "modified"
+    assert skill.status(skills_dir, legacy_template=legacy_tpl)["status"] == "outdated"
+
+    report = skill.install(skills_dir, legacy_template=legacy_tpl)
+    assert report["status"] == "updated"
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+
+    # A user-edited unmarked copy stays modified even when legacy_template is provided.
+    skill_file.write_text(legacy_tpl + "custom note\n", encoding="utf-8")
+    assert skill.status(skills_dir, legacy_template=legacy_tpl)["status"] == "modified"
+
+
+def test_legacy_unmarked_matching_skill_backfills_marker_on_install(home, monkeypatch):
+    skills_dir = skill.global_skills_dir()
+    skill_file = skills_dir / "ghosthand" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+
+    # Legacy install: exact match with current template, no managed comment marker.
+    skill_file.write_text(skill.template(), encoding="utf-8")
+    assert skill.status(skills_dir)["status"] == "up_to_date"
+
+    # Calling install() stays up_to_date while stamping the self-verification marker onto disk.
+    report = skill.install(skills_dir)
+    assert report["status"] == "up_to_date"
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+
+    # Subsequent template upgrades auto-update without --force thanks to the stamped marker.
+    new_tpl = "---\nname: ghosthand\n---\nfuture official template v2\n"
+    monkeypatch.setattr(skill, "template", lambda: new_tpl)
+    assert skill.status(skills_dir)["status"] == "outdated"
+    upgraded = skill.install(skills_dir)
+    assert upgraded["status"] == "updated"
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed(new_tpl)
 
 
 def test_uninstall_keeps_directory_with_other_files(home):

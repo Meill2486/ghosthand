@@ -60,10 +60,10 @@ py -m venv .venv
 ghosthand skill install                 # 全局（默认，等价 -g）：~/.agents/skills/ghosthand/SKILL.md
 ghosthand skill install --project .     # 项目级：./.agents/skills/ghosthand/SKILL.md
 ghosthand skill install --dir .claude/skills   # 自定义目录：<dir>/ghosthand/SKILL.md
-ghosthand skill status                  # not_installed / up_to_date / outdated_or_modified
+ghosthand skill status                  # not_installed / up_to_date / outdated / modified
 ```
 
-Skill 以复制方式落盘（不用 symlink）：内容一致时幂等，已修改的副本需显式 `--force` 才覆盖，目标为符号链接时一律拒绝；`ghosthand skill uninstall` 仅删除 `ghosthand/SKILL.md` 并在目录为空时清理。
+Skill 以复制方式落盘（不用 symlink），并在文末附加自校验注释标记（`<!-- ghosthand-managed: sha256=... -->`，不改动 YAML frontmatter）：内容一致时幂等，未被本地修改的落后副本（`outdated`）在 `skill install`、`install --with-skill`、`init --with-skill` 与 `update` 时均可免 `--force` 自动平滑升级，本地手动修改过的副本（`modified`）仍需显式 `--force` 才覆盖，目标为符号链接或类型冲突时一律拒绝；`ghosthand skill uninstall` 仅删除 `ghosthand/SKILL.md` 并在目录为空时清理。
 
 ### 2. 用内置模板初始化项目目录
 
@@ -140,6 +140,8 @@ ghosthand output <output_id> --stream stderr --omitted-only --length 16000
 ghosthand job start -- make test; ghosthand job list; ghosthand job status <job_id> --tail-lines 50; ghosthand job kill <job_id>; ghosthand job prune
 ghosthand sudo --timeout 60 -- /usr/bin/systemctl restart nginx
 ghosthand daemon status | reload | stop
+ghosthand --version | version [--json]
+ghosthand update [--check] [--with-skill | --no-skill] [--force] [--json]
 ```
 
 - 输出与退出码：默认输出清爽文本（突出 `sha256`、`total_lines`、`output_id`、`job_id`、`exit_code` 与截断/续读提示）；`--json` 直接输出未转义的 UTF-8 JSON（在旧式控制台代码页上仅对不可编码字符做合法 JSON 转义）。截断后的 `exec` 输出与 `output` / `job status` 分页均按行边界对齐（仅当单行超过预算时才回退到字符偏移）。`exec` 截断元数据包含 `stdout_omitted_offset..stdout_omitted_end`（及 `stderr_*`），并直接提示 `ghosthand output <output_id> [--stream stderr] --omitted-only`；`--omitted-only` 仅分页读取中间被省略的区间而不重复已显示的头尾，`--length` 默认 `8000`、最高可显式指定到 `SSH_MAX_OUTPUT_CHARS`（默认 `20000`）。单次执行可传 `exec --max-output-chars N`（`>= 100` 且不超过 `SSH_MAX_OUTPUT_CHARS`）按需收紧预览上限，在输出上限较小的 Agent 宿主中避免双重截断，同时仍保留 200k 字符缓存供 `output --omitted-only` 续读。失败时向 stderr 输出 `ERROR [<error_code>]: <message>` 及安全上下文详情（`--json` 下为 JSON 错误对象）并返回非零退出码；`exec`/`sudo` 透传远端退出码，脚本若需无歧义区分远端退出码与 ghosthand 自身报错应使用 `--json`（或 MCP `server.py`）。
@@ -148,7 +150,7 @@ ghosthand daemon status | reload | stop
 
 ### 本地 Daemon 与 `config.toml`
 
-首次调用 CLI 时会在后台拉起 `python -m ghosthand.daemon`（不弹控制台窗口；Windows 下保留交互式桌面以显示 sudo 审批弹窗）。Daemon 监听 `127.0.0.1` 随机端口，端口与每次启动随机生成的 token 写入 `%LOCALAPPDATA%\ghosthand\daemon.json`（POSIX：`$XDG_RUNTIME_DIR/ghosthand/` 或 `~/.cache/ghosthand/`；可用 `GHOSTHAND_STATE_DIR` 覆盖），并以单实例锁防止重复启动。会话按项目根目录缓存，`.ghosthand.env`/`.env`、`config.toml` 或 `~/.ssh/config` 变化时自动重建。`ghosthand daemon status` 显示运行时长、空闲时长、各会话连接状态以及 `config.toml` 解析/校验报错；`daemon reload` 会先校验 `config.toml` 再关闭会话。Daemon 空闲 20 分钟后自动退出（请求进行中绝不退出）。升级 ghosthand 后执行 `ghosthand daemon stop`，下次调用即加载新代码。
+首次调用 CLI 时会在后台拉起 `python -m ghosthand.daemon`（不弹控制台窗口；Windows 下保留交互式桌面以显示 sudo 审批弹窗）。Daemon 监听 `127.0.0.1` 随机端口，端口与每次启动随机生成的 token 写入 `%LOCALAPPDATA%\ghosthand\daemon.json`（POSIX：`$XDG_RUNTIME_DIR/ghosthand/` 或 `~/.cache/ghosthand/`；可用 `GHOSTHAND_STATE_DIR` 覆盖），并以单实例锁防止重复启动。会话按项目根目录缓存，`.ghosthand.env`/`.env`、`config.toml` 或 `~/.ssh/config` 变化时自动重建。`ghosthand daemon status` 显示运行时长、空闲时长、版本、各会话连接状态、`config.toml` 解析/校验报错，并在运行中 Daemon 与已安装代码版本或 commit 不一致时给出重启提醒；`daemon reload` 会先校验 `config.toml` 再关闭会话。Daemon 空闲 20 分钟后自动退出（请求进行中绝不退出）。手动升级 ghosthand 后执行 `ghosthand daemon stop`，下次调用即加载新代码。
 
 用户级策略位于 `%APPDATA%\ghosthand\config.toml`（POSIX：`$XDG_CONFIG_HOME/ghosthand/config.toml` 或 `~/.config/ghosthand/config.toml`）：
 
@@ -159,6 +161,21 @@ idle_timeout_seconds = 1200
 ```
 
 仅当 `enable_sudo = true` 或项目根目录命中 `sudo_projects` 时才启用 sudo；CLI 参数、调用方环境变量（含 `SSH_MCP_ENABLE_SUDO`）与项目 `.ghosthand.env` 均无法开启，且每次提权仍须在 Windows 桌面弹窗中人工审批。未知键或非法取值统一报 `CONFIG_INVALID`。
+
+### 版本查看与平滑升级
+
+- 极速版本号：`ghosthand -V` / `ghosthand --version`（支持 `--json`，零子进程、零 Git、零网络、不拉起 Daemon）。
+- 完整版本诊断：`ghosthand version [--json]` 输出代码与已安装版本、安装方式、安装器、源码目录、纯 Python 读取的 Git commit、Python/launcher 路径及运行中 Daemon 摘要（若版本或 commit 不一致会提示执行 `ghosthand daemon stop`）。
+- 原地更新（`ghosthand update`）：
+  - `--check` 仅执行只读 `git ls-remote origin refs/heads/main` 判定更新状态（`up_to_date` / `behind` / `local_ahead` / `diverged` / `remote_changed`），不拉取、不停 Daemon、不改 Skill。
+  - 正式更新仅在干净的官方 `Meill2486/ghosthand` `main` 分支上执行受控快进；若涉及 `MANIFEST.in` 或 `pyproject.toml` 依赖/构建/入口变更，会在改树与停服前阻断并给出对应的 `uv` / `pip` 重装命令；停服阶段通过 `daemon.stop_if_idle` 原子关闭空闲 Daemon 并持有 `daemon.lock`（有在途请求时拒绝更新），合并后执行 `--version` 冒烟校验（失败绝不强行重置工作树）；最后自动同步未修改的已装全局 Skill（被本地修改的副本会保留并告警，需 `--force` 覆盖；未安装时仅在传 `--with-skill` 时安装，`--no-skill` 跳过）。
+
+| 安装方式 | `ghosthand update` 支持情况 | 推荐升级命令 |
+| --- | --- | --- |
+| `editable`（独立 venv 中的本地 Git 仓库） | 支持原地更新 | `ghosthand update` |
+| `uv_tool` | 报 `UPDATE_UNSUPPORTED` | `uv tool upgrade ghosthand` |
+| `pipx` | 报 `UPDATE_UNSUPPORTED` | `pipx upgrade ghosthand` |
+| `vcs` / `pypi` / `system` / `local_non_git` / `source_uninstalled` | 报 `UPDATE_UNSUPPORTED` | 按报错提示中的 `uv` / `pip` 命令升级 |
 
 ## MCP Server（兼容模式）
 

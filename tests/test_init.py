@@ -349,7 +349,7 @@ def test_with_skill_installs_project_skill_and_preflights_conflicts(project_env,
     target = project_env / "with-skill"
     skill_file = target / ".agents" / "skills" / "ghosthand" / "SKILL.md"
     assert main(["ssh", str(target), "--with-skill"]) == 0
-    assert skill_file.read_text(encoding="utf-8") == skill.template()
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
     assert "Skill installed" in capsys.readouterr().out
 
     conflict = project_env / "skill-conflict"
@@ -362,7 +362,7 @@ def test_with_skill_installs_project_skill_and_preflights_conflicts(project_env,
     assert not (conflict / "AGENTS.md").exists()
     assert conflict_skill.read_text(encoding="utf-8") == "custom\n"
     assert main(["wsl", str(conflict), "--with-skill", "--force"]) == 0
-    assert conflict_skill.read_text(encoding="utf-8") == skill.template()
+    assert conflict_skill.read_text(encoding="utf-8") == skill.render_managed()
 
     plain = project_env / "plain"
     assert main(["wsl", str(plain)]) == 0
@@ -418,7 +418,7 @@ def test_skip_existing_with_skill_and_mutual_exclusion(project_env, capsys):
     assert main(["wsl", str(fresh_skill), "--skip-existing", "--with-skill"]) == 0
     assert (fresh_skill / ".agents" / "skills" / "ghosthand" / "SKILL.md").read_text(
         encoding="utf-8"
-    ) == skill.template()
+    ) == skill.render_managed()
 
     # --force and --skip-existing are mutually exclusive.
     assert main(["ssh", str(target), "--force", "--skip-existing"]) == 2

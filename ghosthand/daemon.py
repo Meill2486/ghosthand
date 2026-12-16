@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
+from ._git import read_git_commit
+from ._version import __version__
 from .errors import GhosthandError
 from .exec_output import OUTPUT_PAGE_CHARS
 from .ipc import (
@@ -353,12 +355,15 @@ class Daemon:
         self.token = secrets.token_urlsafe(32)
         self.port = 0
         self.started_at = time.time()
+        self.version = __version__
+        self.git_commit = read_git_commit()
         self.sessions: dict[Path, ManagedSession] = {}
         self._config = UserConfig()
         self._config_fingerprint: tuple[int, int] | None = None
         self._pool_lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._active = 0
+        self._draining = False
         self._last_activity = time.monotonic()
 
     def _user_config(self, *, force: bool = False) -> UserConfig:
@@ -444,6 +449,9 @@ class Daemon:
             "pid": os.getpid(),
             "port": self.port,
             "started_at": self.started_at,
+            "version": self.version,
+            "git_commit": self.git_commit,
+            "active_requests": max(0, self._active - 1),
             "uptime_seconds": round(time.time() - self.started_at),
             "idle_seconds": round(max(0.0, time.monotonic() - self._last_activity)),
             "idle_timeout_seconds": self._config.idle_timeout_seconds,
@@ -456,13 +464,27 @@ class Daemon:
         return payload
 
     async def _dispatch(self, request: dict[str, Any]) -> Any:
+        if self._draining:
+            raise GhosthandError("DAEMON_STOPPING", "Daemon is shutting down")
         action = request.get("action")
         if action == "daemon.status":
             return self._status()
         if action == "daemon.stop":
+            self._draining = True
             # Remove daemon.json before returning so immediate follow-up clients don't race against the dying listener.
             self._unlink_state()
             return {"stopping": True}
+        if action == "daemon.stop_if_idle":
+            # Atomic on the single-threaded event loop: no await between checking _active and setting _draining.
+            if self._active > 1:
+                raise GhosthandError(
+                    "DAEMON_BUSY",
+                    "Daemon has active in-flight requests",
+                    active_requests=self._active - 1,
+                )
+            self._draining = True
+            self._unlink_state()
+            return {"stopped": True}
         if action == "daemon.reload":
             # Validate config.toml before closing healthy sessions.
             config = self._user_config(force=True)
@@ -575,7 +597,7 @@ class Daemon:
                 stop = (
                     response is not None
                     and response["ok"]
-                    and action == "daemon.stop"
+                    and action in ("daemon.stop", "daemon.stop_if_idle")
                 )
             if response is not None:
                 writer.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
@@ -619,6 +641,8 @@ class Daemon:
                 "port": self.port,
                 "token": self.token,
                 "started_at": self.started_at,
+                "version": self.version,
+                "git_commit": self.git_commit,
             }
         )
         watcher = asyncio.create_task(self._watch_idle())

@@ -921,3 +921,112 @@ def test_main_retries_transient_lock_probe_and_exits_when_held(daemon_env, monke
     )
     assert daemon_module.main() == 0
     assert len(sleeps) == daemon_module._LOCK_RETRY_ATTEMPTS - 1
+
+
+async def test_status_and_state_include_version_git_commit_and_active_requests(daemon_env):
+    project, _ = daemon_env
+    from ghosthand._version import __version__
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_exec(**_kwargs):
+        started.set()
+        await release.wait()
+        return {"ok": True}
+
+    FakeProject.behavior["ssh_exec"] = slow_exec
+    async with running_daemon() as (daemon, state, _task):
+        assert state["version"] == __version__
+        assert state["git_commit"] == daemon.git_commit
+
+        idle_status = (await send(state, {"action": "daemon.status"}))["result"]
+        assert idle_status["version"] == __version__
+        assert idle_status["git_commit"] == daemon.git_commit
+        assert idle_status["active_requests"] == 0
+
+        inflight = asyncio.create_task(send(state, project_request(project, "exec", command="sleep")))
+        await asyncio.wait_for(started.wait(), 2)
+        busy_status = (await send(state, {"action": "daemon.status"}))["result"]
+        assert busy_status["active_requests"] == 1
+        release.set()
+        assert (await inflight)["ok"] is True
+
+
+async def test_stop_if_idle_closes_when_idle_and_rejects_when_busy_or_draining(daemon_env):
+    project, _ = daemon_env
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_exec(**_kwargs):
+        started.set()
+        await release.wait()
+        return {"ok": True}
+
+    FakeProject.behavior["ssh_exec"] = slow_exec
+    async with running_daemon() as (daemon, state, task):
+        inflight = asyncio.create_task(send(state, project_request(project, "exec", command="sleep")))
+        await asyncio.wait_for(started.wait(), 2)
+
+        busy = await send(state, {"action": "daemon.stop_if_idle"})
+        assert busy["ok"] is False
+        assert busy["error"]["error_code"] == "DAEMON_BUSY"
+        assert busy["error"]["details"]["active_requests"] == 1
+        assert not task.done()
+
+        release.set()
+        assert (await inflight)["ok"] is True
+
+        # Draining state rejects any newly dispatched request with DAEMON_STOPPING.
+        daemon._draining = True
+        draining = await send(state, {"action": "daemon.status"})
+        assert draining["ok"] is False
+        assert draining["error"]["error_code"] == "DAEMON_STOPPING"
+        daemon._draining = False
+
+        stopped = await send(state, {"action": "daemon.stop_if_idle"})
+        assert stopped == {"ok": True, "result": {"stopped": True}}
+        await asyncio.wait_for(task, 5)
+    assert ipc.read_state() is None
+
+
+def test_read_git_commit_supports_loose_detached_packed_and_worktree(tmp_path):
+    from ghosthand._git import read_git_commit
+
+    sha1 = "a" * 40
+    sha2 = "b" * 40
+    sha3 = "c" * 40
+
+    # Non-git directory -> None
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert read_git_commit(plain) is None
+
+    # Standard .git directory with loose ref
+    repo = tmp_path / "repo"
+    (repo / ".git" / "refs" / "heads").mkdir(parents=True)
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (repo / ".git" / "refs" / "heads" / "main").write_text(f"{sha1}\n", encoding="utf-8")
+    assert read_git_commit(repo) == sha1
+
+    # Packed ref fallback when loose ref is removed
+    (repo / ".git" / "refs" / "heads" / "main").unlink()
+    (repo / ".git" / "packed-refs").write_text(
+        f"# pack-refs\n{sha2} refs/heads/main\n^0000000000000000000000000000000000000000\n",
+        encoding="utf-8",
+    )
+    assert read_git_commit(repo) == sha2
+
+    # Detached HEAD
+    (repo / ".git" / "HEAD").write_text(f"{sha3.upper()}\n", encoding="utf-8")
+    assert read_git_commit(repo) == sha3
+
+    # Linked worktree with file .git (gitdir: ...) + commondir pointing to main .git
+    wt = tmp_path / "worktree"
+    wt.mkdir()
+    wt_gitdir = repo / ".git" / "worktrees" / "wt"
+    wt_gitdir.mkdir(parents=True)
+    (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    (wt_gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (wt / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+    assert read_git_commit(wt) == sha2
