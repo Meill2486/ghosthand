@@ -24,7 +24,21 @@ def test_template_has_valid_frontmatter():
     fields = dict(line.split(": ", 1) for line in match.group(1).splitlines())
     assert fields["name"] == "ghosthand"
     assert ".ghosthand.env" in fields["description"]
-    for needle in ("--stdin", "--from-file", "--edits-file", "ghosthand <command> --help", "sudo"):
+    for needle in (
+        "--stdin",
+        "--stdin-b64",
+        "--content-b64",
+        "--edits-b64",
+        "--command-b64",
+        "--from-file",
+        "--edits-file",
+        "--shell",
+        "--merge-stderr",
+        "SSH_RESTRICT_TO_ROOT",
+        "SSH_WRITABLE_ROOTS",
+        "ghosthand <command> --help",
+        "sudo",
+    ):
         assert needle in text
 
 
@@ -138,6 +152,37 @@ def test_legacy_template_transitions_unmarked_official_skill(home):
     # A user-edited unmarked copy stays modified even when legacy_template is provided.
     skill_file.write_text(legacy_tpl + "custom note\n", encoding="utf-8")
     assert skill.status(skills_dir, legacy_template=legacy_tpl)["status"] == "modified"
+
+
+def test_known_pre_marker_legacy_hashes_auto_upgrade_across_versions(home, monkeypatch, capsys):
+    skills_dir = skill.global_skills_dir()
+    skill_file = skills_dir / "ghosthand" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+
+    # Simulate an unmodified official pre-marker Skill whose hash is in _LEGACY_UNMARKED_SHA256S
+    # (even across skipped versions where legacy_template is None and with Windows CRLF + UTF-8 BOM).
+    historical_tpl = "---\nname: ghosthand\n---\nhistorical official pre-marker v0\n"
+    historical_sha = skill._sha256_text(skill._normalize_body(historical_tpl))
+    monkeypatch.setattr(
+        skill,
+        "_LEGACY_UNMARKED_SHA256S",
+        skill._LEGACY_UNMARKED_SHA256S | {historical_sha},
+    )
+    skill_file.write_bytes(
+        b"\xef\xbb\xbf" + (historical_tpl + "\n\n").replace("\n", "\r\n").encode("utf-8")
+    )
+
+    assert skill.status(skills_dir)["status"] == "outdated"
+    assert cli.main(["skill", "install"]) == 0
+    assert "Skill updated" in capsys.readouterr().out
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+    assert skill.status(skills_dir)["status"] == "up_to_date"
+
+    # Tampering with a pre-marker copy still reports modified and blocks overwrite without --force.
+    skill_file.write_text(historical_tpl + "user note\n", encoding="utf-8")
+    assert skill.status(skills_dir)["status"] == "modified"
+    assert cli.main(["skill", "install"]) == 1
+    assert "ERROR [SKILL_CONFLICT]" in capsys.readouterr().err
 
 
 def test_legacy_unmarked_matching_skill_backfills_marker_on_install(home, monkeypatch):

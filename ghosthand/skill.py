@@ -14,6 +14,18 @@ from .ipc import ClientError
 SKILL_NAME = "ghosthand"
 SKILL_FILE = "SKILL.md"
 _MANAGED_MARKER_RE = re.compile(r"^<!-- ghosthand-managed: sha256=([0-9a-f]{64}) -->$")
+# Normalized-body SHA-256 digests of official SKILL.md templates shipped on main before
+# commit 3428403 added the trailing managed marker. Future releases stamp the marker on install,
+# so this historical allowlist is closed and lets pre-marker installs upgrade across versions without --force.
+_LEGACY_UNMARKED_SHA256S = frozenset(
+    {
+        "67906e67af95260ec3142350094fcbd83810f8ff7606a5384ff975ec5a63cc70",  # 429bdc0
+        "b8dc68ea77be997e7ad529f4a586f7369c76442099ad62f8ccee4370dab898ea",  # dfed49e
+        "f5f919117446ea65142883ab0fda305b282fdfa0ba132428e96e835bc51e4bac",  # aebd234
+        "9ea139e3166c4b7a06facc1ea7c9406964793760fd8bd4b8ade60237c0e46452",  # a1b9daa
+        "53a6b00eea60c7036df8e6aafd097d441c92cfeb4b6fbdeb89e173c8fd80e490",  # f85c453 / 3428403
+    }
+)
 
 
 def global_skills_dir() -> Path:
@@ -138,7 +150,10 @@ def status(skills_dir: Path, *, legacy_template: str | None = None) -> dict[str,
             elif body == current_body:
                 state = "up_to_date"
                 message = f"Skill up to date: {skill_file}"
-            elif legacy_template is not None and body == _normalize_body(legacy_template):
+            elif actual_sha256 in _LEGACY_UNMARKED_SHA256S or (
+                legacy_template is not None
+                and body == _normalize_body(legacy_template)
+            ):
                 state = "outdated"
                 message = f"Skill outdated: {skill_file} (run `ghosthand skill install` to update)"
             else:

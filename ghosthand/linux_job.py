@@ -369,9 +369,17 @@ def main() -> None:
     directory = project / request["job_id"]
     if action == "start":
         os.chdir(request["cwd"])
-        # Re-verify cwd after chdir to catch TOCTOU symlink swaps outside REMOTE_PROJECT_ROOT.
-        if not Path.cwd().is_relative_to(request["root"]):
-            raise ValueError("cwd moved outside project")
+        actual_cwd = Path.cwd()
+        # Re-verify cwd after chdir to catch TOCTOU symlink swaps.
+        if actual_cwd != Path(request["cwd"]):
+            raise ValueError("cwd moved during startup")
+        if request.get("restrict_to_root", True):
+            cwd_roots = request.get("cwd_roots")
+            allowed_roots = (
+                cwd_roots if cwd_roots is not None else [request["root"]]
+            )
+            if not any(actual_cwd.is_relative_to(allowed) for allowed in allowed_roots):
+                raise ValueError("cwd moved outside allowed roots")
         directory.mkdir()
         reader, writer = os.pipe()
         if os.fork() == 0:

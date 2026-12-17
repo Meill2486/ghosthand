@@ -1,6 +1,8 @@
 # pyright: standard
 import contextlib
+import json
 import os
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -279,4 +281,128 @@ def test_install_and_uninstall_wrap_unexpected_oserror(fake_home, monkeypatch):
     with pytest.raises(ClientError) as exc_info:
         installer.uninstall()
     assert exc_info.value.error_code == "INSTALL_FAILED"
+
+
+def test_config_path_reads_without_creating_and_rejects_project_dir(fake_home, capsys):
+    config_path = ipc.user_config_path()
+    assert not config_path.exists()
+
+    assert cli.main(["config", "path"]) == 0
+    assert capsys.readouterr().out.strip() == str(config_path)
+    assert not config_path.exists()
+
+    assert cli.main(["config", "path", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {"path": str(config_path), "exists": False}
+
+    assert cli.main(["-C", str(fake_home[0]), "config", "path"]) == 1
+    assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+
+
+def test_config_path_reports_logical_path_when_resolved_differs(fake_home, tmp_path, monkeypatch, capsys):
+    logical = ipc.user_config_path()
+    logical.parent.mkdir(parents=True)
+    logical.write_text("enable_sudo = false\n", encoding="utf-8")
+    virtualized = tmp_path / "msix-cache" / "config.toml"
+    original_resolve = Path.resolve
+
+    def fake_resolve(self, strict=False):
+        if self == logical:
+            return virtualized
+        return original_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    assert cli.main(["config", "path", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "path": str(virtualized),
+        "exists": True,
+        "logical_path": str(logical),
+    }
+
+
+def test_config_open_creates_default_once_and_uses_editor(fake_home, monkeypatch, capsys):
+    config_path = ipc.user_config_path()
+    monkeypatch.delenv("VISUAL", raising=False)
+    monkeypatch.setenv("EDITOR", '"my editor" --wait')
+    launched = []
+
+    if os.name == "nt":
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda argv, **kw: launched.append(argv),
+        )
+    else:
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda argv, **kw: (launched.append(argv), types.SimpleNamespace(returncode=0))[1],
+        )
+
+    assert cli.main(["config", "open"]) == 0
+    out = capsys.readouterr().out
+    assert "Created default config (sudo disabled):" in out
+    assert f"Opened {config_path.resolve()}" in out
+    assert launched == [["my editor", "--wait", str(config_path.resolve())]]
+    parsed = daemon.load_user_config(config_path)
+    assert parsed.enable_sudo is False
+
+    # Existing file is never overwritten and created=False on second open.
+    custom = "enable_sudo = true\n"
+    config_path.write_text(custom, encoding="utf-8")
+    assert cli.main(["config", "open", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["created"] is False
+    assert payload["opened"] is True
+    assert payload["opener"] == "my editor"
+    assert config_path.read_text(encoding="utf-8") == custom
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows os.startfile and notepad fallback")
+def test_windows_config_open_startfile_and_notepad_fallback(fake_home, monkeypatch, capsys):
+    monkeypatch.delenv("VISUAL", raising=False)
+    monkeypatch.delenv("EDITOR", raising=False)
+    started = []
+    monkeypatch.setattr(os, "startfile", lambda target: started.append(target), raising=False)
+
+    assert cli.main(["config", "open", "--json"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["created"] is True
+    assert first["opener"] == "default"
+    assert started == [str(ipc.user_config_path().resolve())]
+
+    # Simulate missing .toml file association (winerror 1155) -> fall back to notepad.exe.
+    def no_assoc(_target):
+        err = OSError("No application is associated with the specified file")
+        err.winerror = 1155  # type: ignore[attr-defined]
+        raise err
+
+    popens = []
+    monkeypatch.setattr(os, "startfile", no_assoc, raising=False)
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: popens.append(argv))
+
+    assert cli.main(["config", "open", "--json"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["created"] is False
+    assert second["opener"] == "notepad.exe"
+    assert popens == [["notepad.exe", str(ipc.user_config_path().resolve())]]
+
+
+def test_config_open_refuses_symlinks_and_directories(fake_home, monkeypatch, capsys):
+    config_path = ipc.user_config_path()
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text("enable_sudo = false\n", encoding="utf-8")
+    original = Path.is_symlink
+
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == config_path or original(self))
+    assert cli.main(["config", "open"]) == 1
+    assert "ERROR [CONFIG_OPEN_FAILED]" in capsys.readouterr().err
+
+    monkeypatch.setattr(Path, "is_symlink", original)
+    config_path.unlink()
+    config_path.mkdir()
+    assert cli.main(["config", "open"]) == 1
+    assert "ERROR [CONFIG_INVALID]" in capsys.readouterr().err
+
 

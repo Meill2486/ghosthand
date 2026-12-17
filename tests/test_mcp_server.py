@@ -665,3 +665,86 @@ async def test_exec_mcp_schema_and_max_output_chars(remote, process):
         page.structuredContent["content"]
         == lines[payload["stdout_omitted_offset"] : payload["stdout_omitted_end"]]
     )
+
+
+async def test_exec_mcp_schema_and_merge_stderr(remote, process):
+    import shlex
+
+    project, connect, connection, _ = remote
+    server = create_server(project)
+
+    tools = await server.list_tools()
+    exec_tool = next(tool for tool in tools if tool.name == "ssh_exec")
+    props = exec_tool.inputSchema["properties"]
+    assert props["merge_stderr"]["type"] == "boolean"
+    assert props["merge_stderr"]["default"] is False
+
+    # String and non-bool merge_stderr values must be rejected before touching SSH.
+    for bad in ("true", "false", "1", "yes", 1, 0, None, ["true"]):
+        invalid = await server.call_tool(
+            "ssh_exec", {"command": "echo hi", "merge_stderr": bad}
+        )
+        assert isinstance(invalid, CallToolResult) and invalid.isError
+        assert invalid.structuredContent is not None
+        assert invalid.structuredContent["error_code"] == "INVALID_ARGUMENT"
+    connect.assert_not_awaited()
+
+    connection.create_process.side_effect = None
+    connection.create_process.return_value = process("merged\n", "", 0)
+    ok = await server.call_tool(
+        "ssh_exec", {"command": "echo hi", "merge_stderr": True}
+    )
+    assert isinstance(ok, CallToolResult) and not ok.isError
+    assert ok.structuredContent is not None
+    assert ok.structuredContent["stdout"] == "merged\n"
+    wrapper = shlex.split(connection.create_process.call_args.args[0])[-3]
+    assert wrapper.endswith('exec "${SHELL:-/bin/sh}" -c "$1" 2>&1')
+
+
+async def test_mcp_writable_roots_allow_read_write_exec_and_block_outside(
+    remote, process, mock_files
+):
+    from pathlib import PurePosixPath
+
+    import asyncssh
+    from asyncssh.constants import FILEXFER_TYPE_DIRECTORY, FILEXFER_TYPE_REGULAR
+
+    project, _, connection, sftp = remote
+    project.settings = replace(
+        project.settings,
+        writable_roots=(PurePosixPath("/var/app"),),
+    )
+    server = create_server(project)
+
+    mock_files(sftp, b"hello\n")
+    sftp.stat.side_effect = lambda path: (
+        asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+        if path in (str(project.settings.root), "/var/app")
+        else asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=6)
+    )
+    read_res = await server.call_tool("ssh_read_file", {"rel_path": "/var/app/a.txt"})
+    assert isinstance(read_res, CallToolResult) and not read_res.isError
+
+    write_res = await server.call_tool(
+        "ssh_write_file", {"rel_path": "/var/app/a.txt", "content": "world\n"}
+    )
+    assert isinstance(write_res, CallToolResult) and not write_res.isError
+
+    sftp.stat.side_effect = None
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+    connection.create_process.side_effect = None
+    connection.create_process.return_value = process("ok\n", "", 0)
+    exec_res = await server.call_tool(
+        "ssh_exec", {"command": "pwd", "cwd": "/var/app"}
+    )
+    assert isinstance(exec_res, CallToolResult) and not exec_res.isError
+
+    for tool_name, arguments in (
+        ("ssh_read_file", {"rel_path": "/etc/passwd"}),
+        ("ssh_write_file", {"rel_path": "/etc/passwd", "content": "x"}),
+        ("ssh_exec", {"command": "pwd", "cwd": "/etc"}),
+    ):
+        blocked = await server.call_tool(tool_name, arguments)
+        assert isinstance(blocked, CallToolResult) and blocked.isError
+        assert blocked.structuredContent is not None
+        assert blocked.structuredContent["error_code"] == "PATH_OUTSIDE_ROOT"

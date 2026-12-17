@@ -112,6 +112,7 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
             "cwd": ((str,), "."),
             "timeout": ((int,), 30),
             "max_output_chars": ((int, _NONE), None),
+            "merge_stderr": ((bool,), False),
         },
     ),
     "output": (

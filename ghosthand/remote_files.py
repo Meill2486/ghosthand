@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
-from stat import S_IMODE, S_ISREG
+from stat import S_IMODE, S_ISGID, S_ISREG, S_ISUID
 from typing import Annotated, Any, cast
 from uuid import uuid4
 
@@ -38,6 +38,8 @@ from .errors import (
     EXISTS_ERRORS,
     FS_ERRORS,
     MISSING_PATH,
+    NOT_A_DIRECTORY,
+    PERMISSION_ERRORS,
     UNSUPPORTED_ERRORS,
     GhosthandError,
 )
@@ -91,50 +93,105 @@ async def resolve_path(
 
 def parse_read_path(
     raw_path: str,
-    readonly_roots: tuple[PurePosixPath, ...],
+    allowed_roots: tuple[PurePosixPath, ...] = (),
+    *,
+    restrict: bool | None = None,
 ) -> PurePosixPath:
+    effective_restrict = bool(allowed_roots) if restrict is None else restrict
+    restricted_relative_only = effective_restrict and not allowed_roots
+    error_msg = (
+        "Expected a relative POSIX path within REMOTE_PROJECT_ROOT without '..'"
+        if restricted_relative_only
+        else "Expected a POSIX path without '..', '\\\\', or NUL"
+    )
     if not raw_path or "\0" in raw_path or "\\" in raw_path:
-        raise GhosthandError(
-            "INVALID_ARGUMENT",
-            "Expected a relative POSIX path within REMOTE_PROJECT_ROOT without '..'",
-        )
+        raise GhosthandError("INVALID_ARGUMENT", error_msg)
     parsed = PurePosixPath(raw_path)
-    if ".." in parsed.parts or (parsed.is_absolute() and not readonly_roots):
-        raise GhosthandError(
-            "PATH_OUTSIDE_ROOT",
-            "Expected a relative POSIX path within REMOTE_PROJECT_ROOT without '..'",
-        )
+    if ".." in parsed.parts or (parsed.is_absolute() and restricted_relative_only):
+        raise GhosthandError("PATH_OUTSIDE_ROOT", error_msg)
     return parsed
+
+
+def parse_write_path(
+    raw_path: str,
+    writable_roots: tuple[PurePosixPath, ...] = (),
+    *,
+    restrict: bool = False,
+) -> PurePosixPath:
+    return parse_read_path(raw_path, writable_roots, restrict=restrict)
+
+
+async def _canonicalize_roots(
+    sftp: RemoteFileSystem,
+    roots: tuple[PurePosixPath, ...],
+) -> list[PurePosixPath]:
+    canonical_roots: list[PurePosixPath] = []
+    for configured in roots:
+        # Skip temporarily absent optional directories so remaining allowlisted roots stay usable.
+        with suppress(*MISSING_PATH):
+            canonical = PurePosixPath(await sftp.realpath(str(configured)))
+            if canonical.is_absolute() and ".." not in canonical.parts:
+                canonical_roots.append(canonical)
+    return canonical_roots
 
 
 async def resolve_read_path(
     sftp: RemoteFileSystem,
     root: PurePosixPath,
-    readonly_roots: tuple[PurePosixPath, ...],
+    allowed_roots: tuple[PurePosixPath, ...],
     raw_path: str,
+    *,
+    restrict: bool | None = None,
 ) -> tuple[PurePosixPath, bool]:
-    """Resolve a project-relative path under root, or an allowlisted absolute path under readonly_roots."""
-    parsed = parse_read_path(raw_path, readonly_roots)
+    """Resolve a project-relative path under root, or an explicit absolute path subject to restriction policy."""
+    effective_restrict = bool(allowed_roots) if restrict is None else restrict
+    parsed = parse_read_path(raw_path, allowed_roots, restrict=effective_restrict)
     if not parsed.is_absolute():
         return await resolve_path(sftp, root, parsed), False
-    canonical_allowed: list[PurePosixPath] = []
-    for readonly_root in readonly_roots:
-        # Skip temporarily absent optional directories so remaining allowlisted roots stay usable.
-        with suppress(*MISSING_PATH):
-            candidate = PurePosixPath(await sftp.realpath(str(readonly_root)))
-            if candidate.is_absolute() and ".." not in candidate.parts:
-                canonical_allowed.append(candidate)
     resolved = PurePosixPath(await sftp.realpath(str(parsed)))
-    if (
-        not resolved.is_absolute()
-        or ".." in resolved.parts
-        or not any(resolved.is_relative_to(allowed) for allowed in canonical_allowed)
-    ):
+    if not resolved.is_absolute() or ".." in resolved.parts:
         raise GhosthandError(
             "PATH_OUTSIDE_ROOT",
-            "Path resolves outside REMOTE_PROJECT_ROOT and SSH_READONLY_ROOTS",
+            "Path resolved to an invalid target",
+        )
+    if not effective_restrict:
+        return resolved, True
+    canonical_allowed = await _canonicalize_roots(sftp, allowed_roots)
+    if not any(resolved.is_relative_to(allowed) for allowed in canonical_allowed):
+        raise GhosthandError(
+            "PATH_OUTSIDE_ROOT",
+            "Path resolves outside REMOTE_PROJECT_ROOT and allowed roots",
         )
     return resolved, True
+
+
+async def resolve_cwd_path(
+    sftp: RemoteFileSystem,
+    root: PurePosixPath,
+    writable_roots: tuple[PurePosixPath, ...],
+    raw_path: str,
+    *,
+    restrict: bool,
+) -> tuple[PurePosixPath, list[PurePosixPath]]:
+    """Resolve a relative cwd under root or an explicit absolute cwd; returns (resolved, canonical_writable_roots)."""
+    parsed = parse_write_path(raw_path, writable_roots, restrict=restrict)
+    if not parsed.is_absolute():
+        return await resolve_path(sftp, root, parsed), []
+    resolved = PurePosixPath(await sftp.realpath(str(parsed)))
+    if not resolved.is_absolute() or ".." in resolved.parts:
+        raise GhosthandError(
+            "PATH_OUTSIDE_ROOT",
+            "Path resolved to an invalid target",
+        )
+    if not restrict:
+        return resolved, []
+    canonical_allowed = await _canonicalize_roots(sftp, writable_roots)
+    if not any(resolved.is_relative_to(allowed) for allowed in canonical_allowed):
+        raise GhosthandError(
+            "PATH_OUTSIDE_ROOT",
+            "Path resolves outside REMOTE_PROJECT_ROOT and SSH_WRITABLE_ROOTS",
+        )
+    return resolved, canonical_allowed
 
 
 async def _read_file_range(
@@ -232,7 +289,7 @@ async def _ensure_parent_dir(
             )
         return parent
     except MISSING_PATH:
-        # Walk segment-by-segment with lstat so an existing symlink component cannot redirect mkdir.
+        # Walk segment-by-segment with lstat so symlinks are verified against root before creating child dirs.
         current = root
         for part in rel_parent.parts:
             if part in ("", "."):
@@ -240,6 +297,33 @@ async def _ensure_parent_dir(
             next_path = current / part
             try:
                 attrs = await sftp.lstat(str(next_path))
+                if attrs.type == FILEXFER_TYPE_SYMLINK:
+                    try:
+                        target = PurePosixPath(await sftp.realpath(str(next_path)))
+                    except MISSING_PATH:
+                        raise GhosthandError(
+                            "PATH_NOT_FOUND",
+                            "Parent path component is not a directory",
+                        ) from None
+                    if not target.is_relative_to(root) or ".." in target.parts:
+                        raise GhosthandError(
+                            "PATH_OUTSIDE_ROOT",
+                            "Path resolves outside allowed root",
+                        )
+                    try:
+                        target_attrs = await sftp.stat(str(target))
+                    except MISSING_PATH:
+                        raise GhosthandError(
+                            "PATH_NOT_FOUND",
+                            "Parent path component is not a directory",
+                        ) from None
+                    if target_attrs.type != FILEXFER_TYPE_DIRECTORY:
+                        raise GhosthandError(
+                            "PATH_NOT_FOUND",
+                            "Parent path component is not a directory",
+                        )
+                    current = target
+                    continue
                 if attrs.type != FILEXFER_TYPE_DIRECTORY:
                     raise GhosthandError(
                         "PATH_NOT_FOUND", "Parent path component is not a directory"
@@ -254,7 +338,203 @@ async def _ensure_parent_dir(
                     ).type != FILEXFER_TYPE_DIRECTORY:
                         raise
             current = next_path
-        return await resolve_path(sftp, root, rel_parent)
+        return await resolve_path(sftp, root, current.relative_to(root))
+
+
+async def _ensure_absolute_parent_dir(
+    sftp: RemoteFileSystem,
+    abs_parent: PurePosixPath,
+) -> PurePosixPath:
+    """Resolve an existing absolute parent directory, or create missing segments from the longest existing canonical ancestor."""
+    try:
+        parent = PurePosixPath(await sftp.realpath(str(abs_parent)))
+        if not parent.is_absolute() or ".." in parent.parts:
+            raise GhosthandError(
+                "PATH_OUTSIDE_ROOT", "Path resolved to an invalid target"
+            )
+        if (await sftp.stat(str(parent))).type != FILEXFER_TYPE_DIRECTORY:
+            raise GhosthandError(
+                "PATH_NOT_FOUND", "Parent path component is not a directory"
+            )
+        return parent
+    except NOT_A_DIRECTORY:
+        raise GhosthandError(
+            "PATH_NOT_FOUND", "Parent path component is not a directory"
+        ) from None
+    except MISSING_PATH:
+        pass
+
+    canonical_base: PurePosixPath | None = None
+    missing_parts: tuple[str, ...] = ()
+    for ancestor in abs_parent.parents:
+        try:
+            candidate = PurePosixPath(await sftp.realpath(str(ancestor)))
+            attrs = await sftp.stat(str(candidate))
+        except MISSING_PATH:
+            continue
+        except NOT_A_DIRECTORY:
+            raise GhosthandError(
+                "PATH_NOT_FOUND", "Parent path component is not a directory"
+            ) from None
+        if not candidate.is_absolute() or ".." in candidate.parts:
+            raise GhosthandError(
+                "PATH_OUTSIDE_ROOT", "Path resolved to an invalid target"
+            )
+        if attrs.type != FILEXFER_TYPE_DIRECTORY:
+            raise GhosthandError(
+                "PATH_NOT_FOUND", "Parent path component is not a directory"
+            )
+        canonical_base = candidate
+        missing_parts = abs_parent.relative_to(ancestor).parts
+        break
+
+    if canonical_base is None:
+        raise GhosthandError("PATH_NOT_FOUND", "Parent directory does not exist")
+
+    current = canonical_base
+    for part in missing_parts:
+        if part in ("", "."):
+            continue
+        next_path = current / part
+        try:
+            attrs = await sftp.lstat(str(next_path))
+            if attrs.type != FILEXFER_TYPE_DIRECTORY:
+                raise GhosthandError(
+                    "PATH_NOT_FOUND", "Parent path component is not a directory"
+                )
+        except MISSING_PATH:
+            try:
+                await sftp.mkdir(str(next_path))
+            except EXISTS_ERRORS + (asyncssh.SFTPFailure,):
+                if (
+                    await sftp.lstat(str(next_path))
+                ).type != FILEXFER_TYPE_DIRECTORY:
+                    raise
+        current = next_path
+
+    resolved = PurePosixPath(await sftp.realpath(str(current)))
+    if not resolved.is_absolute() or ".." in resolved.parts:
+        raise GhosthandError("PATH_OUTSIDE_ROOT", "Path resolved to an invalid target")
+    return resolved
+
+
+async def _match_writable_anchor(
+    sftp: RemoteFileSystem,
+    abs_parent: PurePosixPath,
+    canonical_roots: list[PurePosixPath],
+) -> tuple[PurePosixPath, PurePosixPath] | None:
+    """Return (canonical_root, rel_parent) for the most specific writable root containing the nearest existing ancestor."""
+    for ancestor in abs_parent.parents:
+        try:
+            anc_real = PurePosixPath(await sftp.realpath(str(ancestor)))
+        except MISSING_PATH + NOT_A_DIRECTORY:
+            continue
+        if not anc_real.is_absolute() or ".." in anc_real.parts:
+            return None
+        best: tuple[int, PurePosixPath, PurePosixPath] | None = None
+        for canonical in canonical_roots:
+            if anc_real.is_relative_to(canonical):
+                depth = len(canonical.parts)
+                rel = anc_real.relative_to(canonical) / abs_parent.relative_to(ancestor)
+                if best is None or depth > best[0]:
+                    best = (depth, canonical, rel)
+        if best is None:
+            return None
+        try:
+            attrs = await sftp.stat(str(anc_real))
+        except MISSING_PATH:
+            return best[1], best[2]
+        if attrs.type != FILEXFER_TYPE_DIRECTORY:
+            raise GhosthandError(
+                "PATH_NOT_FOUND", "Parent path component is not a directory"
+            )
+        return best[1], best[2]
+    return None
+
+
+async def _resolve_write_parent(
+    sftp: RemoteFileSystem,
+    root: PurePosixPath,
+    parsed: PurePosixPath,
+    writable_roots: tuple[PurePosixPath, ...],
+    *,
+    restrict: bool,
+    create_parents: bool,
+) -> PurePosixPath:
+    if not parsed.is_absolute():
+        if create_parents:
+            return await _ensure_parent_dir(sftp, root, parsed.parent)
+        return await resolve_path(sftp, root, parsed.parent)
+
+    abs_parent = parsed.parent
+    if not restrict:
+        if create_parents:
+            return await _ensure_absolute_parent_dir(sftp, abs_parent)
+        parent = PurePosixPath(await sftp.realpath(str(abs_parent)))
+        if not parent.is_absolute() or ".." in parent.parts:
+            raise GhosthandError(
+                "PATH_OUTSIDE_ROOT", "Path resolved to an invalid target"
+            )
+        return parent
+
+    canonical_roots = await _canonicalize_roots(sftp, writable_roots)
+    if not create_parents:
+        try:
+            parent = PurePosixPath(await sftp.realpath(str(abs_parent)))
+        except MISSING_PATH:
+            if await _match_writable_anchor(sftp, abs_parent, canonical_roots) is None:
+                raise GhosthandError(
+                    "PATH_OUTSIDE_ROOT",
+                    "Path resolves outside REMOTE_PROJECT_ROOT and SSH_WRITABLE_ROOTS",
+                ) from None
+            raise
+        if (
+            not parent.is_absolute()
+            or ".." in parent.parts
+            or not any(parent.is_relative_to(c) for c in canonical_roots)
+        ):
+            raise GhosthandError(
+                "PATH_OUTSIDE_ROOT",
+                "Path resolves outside REMOTE_PROJECT_ROOT and SSH_WRITABLE_ROOTS",
+            )
+        return parent
+
+    try:
+        parent = PurePosixPath(await sftp.realpath(str(abs_parent)))
+        if (
+            not parent.is_absolute()
+            or ".." in parent.parts
+            or not any(parent.is_relative_to(c) for c in canonical_roots)
+        ):
+            raise GhosthandError(
+                "PATH_OUTSIDE_ROOT",
+                "Path resolves outside REMOTE_PROJECT_ROOT and SSH_WRITABLE_ROOTS",
+            )
+        if (await sftp.stat(str(parent))).type != FILEXFER_TYPE_DIRECTORY:
+            raise GhosthandError(
+                "PATH_NOT_FOUND", "Parent path component is not a directory"
+            )
+        return parent
+    except NOT_A_DIRECTORY:
+        if await _match_writable_anchor(sftp, abs_parent, canonical_roots) is None:
+            raise GhosthandError(
+                "PATH_OUTSIDE_ROOT",
+                "Path resolves outside REMOTE_PROJECT_ROOT and SSH_WRITABLE_ROOTS",
+            ) from None
+        raise GhosthandError(
+            "PATH_NOT_FOUND", "Parent path component is not a directory"
+        ) from None
+    except MISSING_PATH:
+        pass
+
+    matched = await _match_writable_anchor(sftp, abs_parent, canonical_roots)
+    if matched is None:
+        raise GhosthandError(
+            "PATH_OUTSIDE_ROOT",
+            "Path resolves outside REMOTE_PROJECT_ROOT and SSH_WRITABLE_ROOTS",
+        )
+    anchor, rel_parent = matched
+    return await _ensure_parent_dir(sftp, anchor, rel_parent)
 
 
 async def list_directory(
@@ -263,8 +543,9 @@ async def list_directory(
     rel_path: str,
     max_entries: int,
 ) -> dict[str, Any]:
-    readonly_roots = project.settings.readonly_roots
-    parsed = parse_read_path(rel_path, readonly_roots)
+    restrict = project.settings.effective_restrict_to_root
+    read_roots = project.settings.all_read_roots
+    parsed = parse_read_path(rel_path, read_roots, restrict=restrict)
     if not 1 <= max_entries <= 500:
         raise GhosthandError("INVALID_ARGUMENT", "Expected 1 <= max_entries <= 500")
 
@@ -274,11 +555,11 @@ async def list_directory(
         root: PurePosixPath,
     ) -> dict[str, Any]:
         details["path"] = str(parsed if parsed.is_absolute() else root / parsed)
-        resolved, is_readonly = await resolve_read_path(
-            sftp, root, readonly_roots, rel_path
+        resolved, is_absolute = await resolve_read_path(
+            sftp, root, read_roots, rel_path, restrict=restrict
         )
         details["path"] = str(resolved)
-        parent = resolved if is_readonly else resolved.relative_to(root)
+        parent = resolved if is_absolute else resolved.relative_to(root)
         scan_cap = max(max_entries, _LS_SCAN_MIN)
         entries: list[dict[str, Any]] = []
         skipped_entries = 0
@@ -357,8 +638,9 @@ async def read_file(
     start_line: int,
     end_line: int | None = None,
 ) -> dict[str, Any]:
-    readonly_roots = project.settings.readonly_roots
-    parsed = parse_read_path(rel_path, readonly_roots)
+    restrict = project.settings.effective_restrict_to_root
+    read_roots = project.settings.all_read_roots
+    parsed = parse_read_path(rel_path, read_roots, restrict=restrict)
     resolved_end_line = start_line + 199 if end_line is None else end_line
     if start_line < 1 or resolved_end_line < start_line:
         raise GhosthandError("INVALID_ARGUMENT", "Expected 1 <= start_line <= end_line")
@@ -369,7 +651,9 @@ async def read_file(
         root: PurePosixPath,
     ) -> dict[str, Any]:
         details["path"] = str(parsed if parsed.is_absolute() else root / parsed)
-        resolved_path, _ = await resolve_read_path(sftp, root, readonly_roots, rel_path)
+        resolved_path, _ = await resolve_read_path(
+            sftp, root, read_roots, rel_path, restrict=restrict
+        )
         resolved = str(resolved_path)
         details["path"] = resolved
         attrs = await sftp.stat(resolved)
@@ -454,11 +738,12 @@ def _apply_patch(
         raise GhosthandError(
             "INVALID_ARGUMENT", "Replacement must be valid UTF-8"
         ) from None
+    diff_label = str(path).lstrip("/")
     lines = difflib.unified_diff(
         list(io.StringIO(before, newline="")),
         list(io.StringIO(after, newline="")),
-        fromfile=f"a/{path}",
-        tofile=f"b/{path}",
+        fromfile=f"a/{diff_label}",
+        tofile=f"b/{diff_label}",
         n=0,
     )
     preview = io.StringIO()
@@ -482,8 +767,10 @@ async def update_file(
     expected_sha256: str | None,
     create_only: bool,
 ) -> dict[str, Any]:
-    path = relative_path(rel_path)
-    if path == PurePosixPath("."):
+    restrict = project.settings.effective_restrict_to_root
+    writable_roots = project.settings.writable_roots
+    path = parse_write_path(rel_path, writable_roots, restrict=restrict)
+    if path in (PurePosixPath("."), PurePosixPath("/")) or not path.name:
         raise GhosthandError("INVALID_ARGUMENT", "rel_path must name a file")
     if create_only and expected_sha256 is not None:
         raise GhosthandError(
@@ -509,13 +796,27 @@ async def update_file(
 
     # Serialize in-process writes; external writers are caught by expected_sha256 or create_only.
     async with project._write_lock, project._session() as (_, sftp, root):
-        details["path"] = str(root / path)
+        details["path"] = str(path if path.is_absolute() else root / path)
         if isinstance(content, bytes) and expected_sha256 is None:
-            parent = await _ensure_parent_dir(sftp, root, path.parent)
+            parent = await _resolve_write_parent(
+                sftp,
+                root,
+                path,
+                writable_roots,
+                restrict=restrict,
+                create_parents=True,
+            )
         elif isinstance(content, bytes):
             # Optimistic-locked writes target an existing file; never create parent directories on a missing path.
             try:
-                parent = await resolve_path(sftp, root, path.parent)
+                parent = await _resolve_write_parent(
+                    sftp,
+                    root,
+                    path,
+                    writable_roots,
+                    restrict=restrict,
+                    create_parents=False,
+                )
             except MISSING_PATH:
                 raise GhosthandError(
                     "SHA256_CONFLICT",
@@ -523,7 +824,14 @@ async def update_file(
                     current_sha256=None,
                 ) from None
         else:
-            parent = await resolve_path(sftp, root, path.parent)
+            parent = await _resolve_write_parent(
+                sftp,
+                root,
+                path,
+                writable_roots,
+                restrict=restrict,
+                create_parents=False,
+            )
         destination = str(parent / path.name)
         details["path"] = destination
         existing = None
@@ -586,6 +894,7 @@ async def update_file(
                 created = True
                 if await file.write(data) != len(data):
                     raise GhosthandError("IO_ERROR", "Incomplete SFTP write")
+                await _apply_staged_metadata(sftp, file, temporary, existing)
             atomic_method = await _commit_staged_file(
                 sftp,
                 temporary,
@@ -610,6 +919,46 @@ async def update_file(
     }
 
 
+async def _apply_staged_metadata(
+    sftp: RemoteFileSystem,
+    file: RemoteFile,
+    temporary: str,
+    existing: FileAttrs | None,
+) -> None:
+    if existing is None:
+        return
+    # Preserve ownership before chmod on the open handle (FSETSTAT / fchown+fchmod) because Linux chown clears setid bits.
+    uid = getattr(existing, "uid", None)
+    gid = getattr(existing, "gid", None)
+    needs_chown = uid is not None or gid is not None
+    chown_ok = not needs_chown
+    if needs_chown:
+        file_chown = getattr(file, "chown", None)
+        sftp_chown = getattr(sftp, "chown", None)
+        if file_chown is not None or sftp_chown is not None:
+            try:
+                if file_chown is not None:
+                    await file_chown(uid, gid)
+                else:
+                    assert sftp_chown is not None
+                    await sftp_chown(temporary, uid, gid)
+                chown_ok = True
+            except UNSUPPORTED_ERRORS + PERMISSION_ERRORS + (asyncssh.SFTPFailure,):
+                pass
+    if existing.permissions is not None:
+        mode = S_IMODE(existing.permissions)
+        if not chown_ok:
+            # Strip setuid/setgid bits when ownership could not be preserved so elevated bits are never applied under the wrong owner.
+            mode &= ~(S_ISUID | S_ISGID)
+        # Preserve existing file mode where supported; DrvFs and restricted SFTP servers may refuse chmod.
+        file_chmod = getattr(file, "chmod", None)
+        with suppress(*UNSUPPORTED_ERRORS):
+            if file_chmod is not None:
+                await file_chmod(mode)
+            else:
+                await sftp.chmod(temporary, mode)
+
+
 async def _commit_staged_file(
     sftp: RemoteFileSystem,
     temporary: str,
@@ -618,10 +967,6 @@ async def _commit_staged_file(
     existing: FileAttrs | None,
     create_only: bool,
 ) -> str:
-    if existing is not None and existing.permissions is not None:
-        # Preserve existing file mode where supported; DrvFs and restricted SFTP servers may refuse chmod.
-        with suppress(*UNSUPPORTED_ERRORS):
-            await sftp.chmod(temporary, S_IMODE(existing.permissions))
     try:
         # Atomic commit ladder: create_only prefers hardlink (atomic no-clobber) then SFTP v3 rename; overwrites use posix_rename.
         if create_only:
@@ -675,8 +1020,9 @@ async def download_file(
     *,
     force: bool = False,
 ) -> dict[str, Any]:
-    readonly_roots = project.settings.readonly_roots
-    path = parse_read_path(rel_path, readonly_roots)
+    restrict = project.settings.effective_restrict_to_root
+    read_roots = project.settings.all_read_roots
+    path = parse_read_path(rel_path, read_roots, restrict=restrict)
     if path == PurePosixPath(".") or not path.name:
         raise GhosthandError("INVALID_ARGUMENT", "rel_path must name a file")
     details["path"] = str(path if path.is_absolute() else project.settings.root / path)
@@ -723,7 +1069,9 @@ async def download_file(
         root: PurePosixPath,
     ) -> dict[str, Any]:
         details["path"] = str(path if path.is_absolute() else root / path)
-        resolved_path, _ = await resolve_read_path(sftp, root, readonly_roots, rel_path)
+        resolved_path, _ = await resolve_read_path(
+            sftp, root, read_roots, rel_path, restrict=restrict
+        )
         resolved = str(resolved_path)
         details["path"] = resolved
         attrs = await sftp.stat(resolved)
@@ -882,10 +1230,12 @@ async def upload_file(
     expected_sha256: str | None = None,
     create_only: bool = False,
 ) -> dict[str, Any]:
-    path = relative_path(rel_path)
-    if path == PurePosixPath("."):
+    restrict = project.settings.effective_restrict_to_root
+    writable_roots = project.settings.writable_roots
+    path = parse_write_path(rel_path, writable_roots, restrict=restrict)
+    if path in (PurePosixPath("."), PurePosixPath("/")) or not path.name:
         raise GhosthandError("INVALID_ARGUMENT", "rel_path must name a file")
-    details["path"] = str(project.settings.root / path)
+    details["path"] = str(path if path.is_absolute() else project.settings.root / path)
     if create_only and expected_sha256 is not None:
         raise GhosthandError(
             "INVALID_ARGUMENT",
@@ -924,13 +1274,27 @@ async def upload_file(
         )
 
     async with project._write_lock, project._session() as (_, sftp, root):
-        details["path"] = str(root / path)
+        details["path"] = str(path if path.is_absolute() else root / path)
         if expected_sha256 is None:
-            parent = await _ensure_parent_dir(sftp, root, path.parent)
+            parent = await _resolve_write_parent(
+                sftp,
+                root,
+                path,
+                writable_roots,
+                restrict=restrict,
+                create_parents=True,
+            )
         else:
             # Optimistic-locked writes target an existing file; never create parent directories on a missing path.
             try:
-                parent = await resolve_path(sftp, root, path.parent)
+                parent = await _resolve_write_parent(
+                    sftp,
+                    root,
+                    path,
+                    writable_roots,
+                    restrict=restrict,
+                    create_parents=False,
+                )
             except MISSING_PATH:
                 raise GhosthandError(
                     "SHA256_CONFLICT",
@@ -1004,6 +1368,7 @@ async def upload_file(
                             raise GhosthandError("IO_ERROR", "Incomplete SFTP write")
                         digest.update(chunk)
                         total_bytes += len(chunk)
+                    await _apply_staged_metadata(sftp, remote_file, temporary, existing)
             finally:
                 with anyio.move_on_after(3, shield=True), suppress(OSError):
                     await local_file.aclose()

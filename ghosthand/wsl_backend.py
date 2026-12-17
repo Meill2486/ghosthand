@@ -185,6 +185,18 @@ class WSLFileAttrs:
     type: int
     size: int | None = None
     permissions: int | None = None
+    uid: int | None = None
+    gid: int | None = None
+
+
+def _attrs(meta: dict[str, Any]) -> WSLFileAttrs:
+    return WSLFileAttrs(
+        type=int(meta["type"]),
+        size=meta.get("size"),
+        permissions=meta.get("permissions"),
+        uid=meta.get("uid"),
+        gid=meta.get("gid"),
+    )
 
 
 @dataclass(frozen=True)
@@ -325,6 +337,16 @@ class _WSLRemoteFile:
         meta, _ = await self._client._rpc({"op": "write", "fh": self._fh}, data)
         return int(meta["written"])
 
+    async def chmod(self, mode: int) -> None:
+        await self._client._rpc({"op": "fchmod", "fh": self._fh, "mode": mode})
+
+    async def chown(
+        self, uid: int | None = None, gid: int | None = None
+    ) -> None:
+        await self._client._rpc(
+            {"op": "fchown", "fh": self._fh, "uid": uid, "gid": gid}
+        )
+
 
 class _WSLScandir:
     """Async iterator over bounded or full WSL scandir results exposing agent-side skipped count."""
@@ -352,11 +374,7 @@ class _WSLScandir:
             self._items = [
                 WSLDirEntry(
                     filename=base64.b64decode(item["name_b64"]),
-                    attrs=WSLFileAttrs(
-                        type=int(item["type"]),
-                        size=item.get("size"),
-                        permissions=item.get("permissions"),
-                    ),
+                    attrs=_attrs(item),
                 )
                 for item in reply["entries"]
             ]
@@ -475,19 +493,11 @@ class WSLFileClient:
 
     async def stat(self, path: str) -> WSLFileAttrs:
         reply, _ = await self._rpc({"op": "stat", "path": path})
-        return WSLFileAttrs(
-            type=int(reply["type"]),
-            size=reply.get("size"),
-            permissions=reply.get("permissions"),
-        )
+        return _attrs(reply)
 
     async def lstat(self, path: str) -> WSLFileAttrs:
         reply, _ = await self._rpc({"op": "lstat", "path": path})
-        return WSLFileAttrs(
-            type=int(reply["type"]),
-            size=reply.get("size"),
-            permissions=reply.get("permissions"),
-        )
+        return _attrs(reply)
 
     async def mkdir(self, path: str) -> None:
         await self._rpc({"op": "mkdir", "path": path})
@@ -527,6 +537,11 @@ class WSLFileClient:
 
     async def chmod(self, path: str, mode: int) -> None:
         await self._rpc({"op": "chmod", "path": path, "mode": mode})
+
+    async def chown(
+        self, path: str, uid: int | None = None, gid: int | None = None
+    ) -> None:
+        await self._rpc({"op": "chown", "path": path, "uid": uid, "gid": gid})
 
     async def link(self, oldpath: str, newpath: str) -> None:
         await self._rpc({"op": "link", "src": oldpath, "dst": newpath})

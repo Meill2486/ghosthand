@@ -374,6 +374,7 @@ class SSHProject:
         cwd: str = ".",
         timeout: int = 30,
         max_output_chars: Annotated[int, Field(strict=True, ge=100)] | None = None,
+        merge_stderr: Annotated[bool, Field(strict=True)] = False,
     ) -> dict[str, Any]:
         """Run a non-interactive shell command; use ssh_output when an output_id is returned."""
         async with self._request("cwd", cwd) as details:
@@ -385,6 +386,7 @@ class SSHProject:
                     cwd,
                     timeout,
                     max_output_chars=max_output_chars,
+                    merge_stderr=merge_stderr,
                 )
             )
 
@@ -518,7 +520,7 @@ class SSHProject:
     async def ssh_ls(
         self, rel_path: str = ".", max_entries: int = 100
     ) -> dict[str, Any]:
-        """List immediate SFTP directory entries with project-relative paths and types."""
+        """List immediate directory entries with types, returning project-relative paths inside REMOTE_PROJECT_ROOT or absolute paths for explicit absolute paths / allowlisted roots."""
         async with self._request("path", rel_path) as details:
             return self._with_target(
                 await remote_files.list_directory(self, details, rel_path, max_entries)

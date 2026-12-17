@@ -19,8 +19,8 @@ from .errors import GhosthandError
 from .exec_output import OutputBuffer, PagedOutputBuffer, collect_streams
 from .remote_files import (
     parse_read_path,
-    relative_path,
-    resolve_path,
+    parse_write_path,
+    resolve_cwd_path,
     resolve_read_path,
 )
 
@@ -134,6 +134,7 @@ async def run_command(
     *,
     search: bool = False,
     max_output_chars: int | None = None,
+    merge_stderr: bool = False,
 ) -> dict[str, Any]:
     limit = _resolve_output_limit(project.settings.output_limit, max_output_chars)
     streams = (
@@ -153,14 +154,22 @@ async def run_command(
     async def run() -> int | None:
         nonlocal process, group
         # Wait for the isolated process group ID before starting the command.
-        wrapper = (
-            'printf "%s\\n" "$$" >&2; '
-            'IFS= read -r start && [ "$start" = start ] || exit 125; '
-            'exec "${SHELL:-/bin/sh}" -c "$1"'
-        )
+        if merge_stderr and not search:
+            wrapper = (
+                'printf "%s\\n" "$$" >&2; '
+                'IFS= read -r start && [ "$start" = start ] || exit 125; '
+                'exec "${SHELL:-/bin/sh}" -c "$1" 2>&1'
+            )
+        else:
+            wrapper = (
+                'printf "%s\\n" "$$" >&2; '
+                'IFS= read -r start && [ "$start" = start ] || exit 125; '
+                'exec "${SHELL:-/bin/sh}" -c "$1"'
+            )
         # setsid --wait keeps the session leader alive so PGID stays pinned until the command exits.
+        q_cwd = shlex.quote(str(cwd))
         process = await connection.create_process(
-            f"cd -P {shlex.quote(str(cwd))} || exit; "
+            f'cd -P {q_cwd} && [ "$PWD" = {q_cwd} ] || exit 125; '
             f"exec setsid --wait sh -c {shlex.quote(wrapper)} sh {shlex.quote(command)}",
             request_pty=False,
             encoding="utf-8",
@@ -280,18 +289,26 @@ async def execute(
     cwd: str,
     timeout: int,
     max_output_chars: int | None = None,
+    merge_stderr: bool = False,
 ) -> dict[str, Any]:
-    path = relative_path(cwd)
+    settings = project.settings
+    restrict = settings.effective_restrict_to_root
+    writable_roots = settings.writable_roots
+    path = parse_write_path(cwd, writable_roots, restrict=restrict)
     if timeout < 1 or not command.strip() or "\0" in command:
         raise GhosthandError(
             "INVALID_ARGUMENT",
             "Provide a nonempty command and a positive timeout",
         )
-    _resolve_output_limit(project.settings.output_limit, max_output_chars)
-    project.settings.check_command(command)
+    if not isinstance(merge_stderr, bool):
+        raise GhosthandError("INVALID_ARGUMENT", "merge_stderr must be a boolean")
+    _resolve_output_limit(settings.output_limit, max_output_chars)
+    settings.check_command(command)
     async with project._session() as (connection, sftp, root):
-        details["cwd"] = str(root / path)
-        directory = await resolve_path(sftp, root, path)
+        details["cwd"] = str(path if path.is_absolute() else root / path)
+        directory, _ = await resolve_cwd_path(
+            sftp, root, writable_roots, cwd, restrict=restrict
+        )
         details["cwd"] = str(directory)
         if not await sftp.isdir(str(directory)):
             raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")
@@ -302,6 +319,7 @@ async def execute(
             directory,
             timeout,
             max_output_chars=max_output_chars,
+            merge_stderr=merge_stderr,
         )
     return with_exec_details(result, details)
 
@@ -639,6 +657,24 @@ def _truncate_match_text(
     return f"{prefix}{text}{suffix}"
 
 
+def _rg_single_file_producer(
+    rg: str, rg_opts: str, needle: str, q_parent: str, scope: str
+) -> str:
+    # Explicit rg file paths bypass ignore/glob rules; probe only the parent dir
+    # at depth 1 so subdirectories are never traversed and ignore/glob semantics stay intact.
+    return (
+        f"( chk=$( {{ rg --no-config {rg_opts} --max-depth 1 --files -0 {q_parent}; "
+        r"""printf '\0__RC__=%s\0' "$?"; } | """
+        f"GHOSTHAND_SCOPE={scope} awk {_SEARCH_AWK_SINGLE_FILE} ); "
+        'case "$chk" in '
+        f'"1 0") {rg} -- {needle} {scope} ;; '
+        '"0 0"|"0 1") exit 1 ;; '
+        '"0 "*) exit "${chk#0 }" ;; '
+        '"1 "*) exit "${chk#1 }" ;; '
+        "*) exit 2 ;; esac )"
+    )
+
+
 async def search(
     project: ProjectContext,
     details: dict[str, Any],
@@ -651,8 +687,9 @@ async def search(
     ignore_case: bool = False,
     globs: list[str] | None = None,
 ) -> dict[str, Any]:
-    readonly_roots = project.settings.readonly_roots
-    parsed = parse_read_path(sub_path, readonly_roots)
+    restrict = project.settings.effective_restrict_to_root
+    read_roots = project.settings.all_read_roots
+    parsed = parse_read_path(sub_path, read_roots, restrict=restrict)
     if not pattern or "\0" in pattern or "\n" in pattern or max_results < 1:
         raise GhosthandError(
             "INVALID_ARGUMENT",
@@ -696,8 +733,8 @@ async def search(
         root: PurePosixPath,
     ) -> tuple[dict[str, Any], PurePosixPath, bool, int]:
         details["path"] = str(parsed if parsed.is_absolute() else root / parsed)
-        resolved, is_readonly = await resolve_read_path(
-            sftp, root, readonly_roots, sub_path
+        resolved, is_absolute = await resolve_read_path(
+            sftp, root, read_roots, sub_path, restrict=restrict
         )
         details["path"] = str(resolved)
         kind = (await sftp.stat(str(resolved))).type
@@ -710,7 +747,7 @@ async def search(
         icase = " -i" if ignore_case else ""
         glob_opts = "".join(f" -g {shlex.quote(g)}" for g in active_globs)
         rg = f"rg --no-config --color=never --null -n -H{fixed}{icase}"
-        if not is_readonly:
+        if not is_absolute:
             rel = resolved.relative_to(root)
             effective_hidden = include_hidden or any(
                 part.startswith(".") and part not in (".", "..") for part in rel.parts
@@ -730,21 +767,11 @@ async def search(
                 scope = shlex.quote(f"./{rel}")
                 rg_producer = f"{rg} {rg_opts} -- {needle} {scope}"
             else:
-                # Explicit rg file paths bypass ignore/glob rules; probe only the parent dir
-                # at depth 1 so subdirectories are never traversed and ignore/glob semantics stay intact.
                 parent = "." if rel.parent == PurePosixPath(".") else f"./{rel.parent}"
                 q_parent = shlex.quote(parent)
                 scope = shlex.quote(f"./{rel}")
-                rg_producer = (
-                    f"( chk=$( {{ rg --no-config {rg_opts} --max-depth 1 --files -0 {q_parent}; "
-                    r"""printf '\0__RC__=%s\0' "$?"; } | """
-                    f"GHOSTHAND_SCOPE={scope} awk {_SEARCH_AWK_SINGLE_FILE} ); "
-                    'case "$chk" in '
-                    f'"1 0") {rg} -- {needle} {scope} ;; '
-                    '"0 0"|"0 1") exit 1 ;; '
-                    '"0 "*) exit "${chk#0 }" ;; '
-                    '"1 "*) exit "${chk#1 }" ;; '
-                    "*) exit 2 ;; esac )"
+                rg_producer = _rg_single_file_producer(
+                    rg, rg_opts, needle, q_parent, scope
                 )
             git_rel = rel
             search_cwd = root
@@ -768,16 +795,9 @@ async def search(
                 target_file = shlex.quote(f"./{resolved.name}")
                 git_rel = PurePosixPath(resolved.name)
                 search_cwd = resolved.parent
-                pos_globs = [g for g in active_globs if not g.startswith("!")]
-                neg_globs = [g[1:] for g in active_globs if g.startswith("!")]
-                file_excluded = (
-                    bool(pos_globs)
-                    and not any(_glob_matches_file(git_rel, g) for g in pos_globs)
-                ) or any(_glob_matches_file(git_rel, g) for g in neg_globs)
-                if file_excluded:
-                    rg_producer = "false"
-                else:
-                    rg_producer = f"{rg} {rg_opts} -- {needle} {target_file}"
+                rg_producer = _rg_single_file_producer(
+                    rg, rg_opts, needle, ".", target_file
+                )
         rg_command = _wrap_search_window(
             rg_producer, needle, regex=regex, ignore_case=ignore_case
         )
@@ -813,11 +833,11 @@ async def search(
                 project, connection, command, search_cwd, timeout=30, search=True
             ),
             resolved,
-            is_readonly,
+            is_absolute,
             kind,
         )
 
-    result, resolved, is_readonly, kind = await project._run_idempotent(_op)
+    result, resolved, is_absolute, kind = await project._run_idempotent(_op)
     if result["exit_code"] == _SEARCH_BACKEND_UNAVAILABLE:
         raise GhosthandError(
             "SEARCH_BACKEND_MISSING",
@@ -843,7 +863,7 @@ async def search(
             and "\\" not in filename
             and "\ufffd" not in filename
         ):
-            if not is_readonly:
+            if not is_absolute:
                 match_path: str | None = str(PurePosixPath(filename))
             elif kind == FILEXFER_TYPE_REGULAR:
                 match_path = str(resolved)

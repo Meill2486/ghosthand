@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import filecmp
 import os
+import shlex
 import shutil
+import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from .ipc import ClientError, request, user_config_path
+
+_WINDOWS_ERR_NO_ASSOCIATION = 1155
 
 _LAUNCHER = "ghosthand.exe" if os.name == "nt" else "ghosthand"
 _DEFAULT_CONFIG_TEMPLATE = (
@@ -93,16 +97,139 @@ def _add_to_user_path(directory: Path) -> bool:
     return True
 
 
-def _ensure_default_config() -> tuple[Path, bool]:
+def ensure_default_config(
+    *,
+    error_code: str = "CONFIG_OPEN_FAILED",
+    reject_symlink_file: bool = False,
+) -> tuple[Path, bool]:
     """Create a safe default config.toml (sudo disabled) when missing; never overwrite existing files."""
     path = user_config_path()
     if path.parent.is_symlink():
-        raise ClientError("INSTALL_FAILED", f"Refusing to write through symlink: {path.parent}")
-    if path.exists() or path.is_symlink():
+        raise ClientError(error_code, f"Refusing to write through symlink: {path.parent}")
+    if path.is_symlink():
+        if reject_symlink_file:
+            raise ClientError(error_code, f"Refusing to use symlinked config file: {path}")
         return path, False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_DEFAULT_CONFIG_TEMPLATE, encoding="utf-8", newline="\n")
+    if path.exists():
+        return path, False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_DEFAULT_CONFIG_TEMPLATE, encoding="utf-8", newline="\n")
+    except OSError as exc:
+        raise ClientError(error_code, f"Failed to create user config {path}: {exc}") from exc
     return path, True
+
+
+def _ensure_default_config() -> tuple[Path, bool]:
+    return ensure_default_config(error_code="INSTALL_FAILED")
+
+
+def resolve_user_config_path() -> tuple[Path, Path, bool]:
+    """Return (resolved_path, logical_path, exists) for user config.toml.
+
+    On Windows Store Python installs, Path.resolve() follows MSIX AppData virtualization
+    so external editors receive the real on-disk file path.
+    """
+    logical = user_config_path()
+    if logical.is_symlink():
+        return logical, logical, logical.exists()
+    if logical.exists():
+        return logical.resolve(), logical, True
+    if logical.parent.exists() and not logical.parent.is_symlink():
+        return logical.parent.resolve() / logical.name, logical, False
+    return logical, logical, False
+
+
+def config_path_info() -> dict[str, Any]:
+    """Return user config.toml path metadata without creating or modifying files."""
+    resolved, logical, exists = resolve_user_config_path()
+    info: dict[str, Any] = {
+        "path": str(resolved),
+        "exists": exists,
+    }
+    if resolved != logical:
+        info["logical_path"] = str(logical)
+    return info
+
+
+def _parse_editor_command(editor: str) -> list[str]:
+    try:
+        parts = shlex.split(editor, posix=(os.name != "nt"))
+    except ValueError as exc:
+        raise ClientError("CONFIG_OPEN_FAILED", f"Invalid editor command {editor!r}: {exc}") from exc
+    if os.name == "nt":
+        parts = [
+            p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p
+            for p in parts
+        ]
+    if not parts or not parts[0]:
+        raise ClientError("CONFIG_OPEN_FAILED", "Editor command is empty")
+    return parts
+
+
+def open_user_config() -> dict[str, Any]:
+    """Ensure default user config.toml exists and open it in an external editor for manual edits."""
+    logical, created = ensure_default_config(
+        error_code="CONFIG_OPEN_FAILED",
+        reject_symlink_file=True,
+    )
+    if logical.is_dir():
+        raise ClientError("CONFIG_INVALID", f"User config path is a directory: {logical}")
+    resolved = logical.resolve()
+    editor = (os.environ.get("VISUAL") or os.environ.get("EDITOR") or "").strip()
+    opener: str
+    try:
+        if editor:
+            argv = [*_parse_editor_command(editor), str(resolved)]
+            opener = argv[0]
+            if os.name == "nt":
+                subprocess.Popen(argv)
+            else:
+                completed = subprocess.run(argv, check=False)
+                if completed.returncode != 0:
+                    raise ClientError(
+                        "CONFIG_OPEN_FAILED",
+                        f"Editor {opener!r} exited with status {completed.returncode}",
+                    )
+        elif os.name == "nt":
+            try:
+                os.startfile(str(resolved))  # type: ignore[attr-defined]
+                opener = "default"
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == _WINDOWS_ERR_NO_ASSOCIATION:
+                    subprocess.Popen(["notepad.exe", str(resolved)])
+                    opener = "notepad.exe"
+                else:
+                    raise
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-t", str(resolved)])
+            opener = "open -t"
+        else:
+            xdg_open = shutil.which("xdg-open")
+            if not xdg_open:
+                raise ClientError(
+                    "CONFIG_OPEN_FAILED",
+                    f"No editor configured; set VISUAL or EDITOR, or edit {resolved} manually",
+                )
+            subprocess.Popen([xdg_open, str(resolved)])
+            opener = "xdg-open"
+    except ClientError:
+        raise
+    except OSError as exc:
+        raise ClientError(
+            "CONFIG_OPEN_FAILED",
+            f"Failed to open user config {resolved}: {exc}",
+        ) from exc
+
+    result: dict[str, Any] = {
+        "path": str(resolved),
+        "created": created,
+        "opened": True,
+        "opener": opener,
+    }
+    if resolved != logical:
+        result["logical_path"] = str(logical)
+    return result
 
 
 def install() -> dict[str, Any]:

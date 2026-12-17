@@ -417,3 +417,161 @@ async def test_job_status_line_aligned_paging_and_flexible_length(remote):
     )
     fallback = await project.ssh_job_status(long_job, offset=0, length=12_000)
     assert len(fallback["content"]) == 12_000 and fallback["next_offset"] == 12_000
+
+
+async def test_job_start_absolute_cwd_unrestricted_and_writable_roots(
+    remote, remote_root
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    project, connect, connection, sftp = remote
+    requests: list[dict] = []
+
+    async def fake_run(_cmd, *, input="", **_kwargs):
+        first_nl = input.index("\n")
+        source_len = int(input[:first_nl])
+        payload = json.loads(input[first_nl + 1 + source_len :])
+        requests.append(payload)
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=json.dumps({"state": "running", "exit_code": None, "duration_ms": 0}),
+        )
+
+    connection.run = AsyncMock(side_effect=fake_run)
+
+    # Default unrestricted mode allows explicit absolute cwd and passes restrict_to_root=False.
+    res = await project.ssh_job_start("echo hi", cwd="/var/tmp")
+    assert res["cwd"] == "/var/tmp"
+    assert requests[-1]["root"] == remote_root
+    assert requests[-1]["cwd"] == "/var/tmp"
+    assert requests[-1]["restrict_to_root"] is False
+    assert "cwd_roots" not in requests[-1]
+
+    # Strict mode with empty writable_roots rejects absolute cwd before connecting.
+    connect.reset_mock()
+    project.settings = replace(project.settings, restrict_to_root=True)
+    with pytest.raises(Exception) as strict_err:
+        await project.ssh_job_start("echo hi", cwd="/var/tmp")
+    assert getattr(strict_err.value, "error_code", None) == "PATH_OUTSIDE_ROOT"
+
+    # writable_roots allows cwd inside writable_roots and sends canonical cwd_roots.
+    project.settings = replace(
+        project.settings,
+        restrict_to_root=False,
+        writable_roots=(PurePosixPath("/var/app"),),
+    )
+    sftp.realpath.side_effect = lambda p: p.replace("/var/app", "/mnt/app")
+    ok = await project.ssh_job_start("echo hi", cwd="/var/app/sub")
+    assert ok["cwd"] == "/mnt/app/sub"
+    assert requests[-1]["root"] == remote_root
+    assert requests[-1]["cwd"] == "/mnt/app/sub"
+    assert requests[-1]["restrict_to_root"] is True
+    assert requests[-1]["cwd_roots"] == [remote_root, "/mnt/app"]
+
+    with pytest.raises(Exception) as outside_err:
+        await project.ssh_job_start("echo hi", cwd="/etc")
+    assert getattr(outside_err.value, "error_code", None) == "PATH_OUTSIDE_ROOT"
+
+
+def test_linux_job_start_cwd_toctou_and_root_checks(tmp_path, monkeypatch):
+    import io
+
+    from ghosthand import linux_job
+
+    root_dir = tmp_path / "proj"
+    writable_dir = tmp_path / "writable"
+    outside_dir = tmp_path / "outside"
+    for d in (root_dir, writable_dir, outside_dir):
+        d.mkdir()
+
+    orig_cwd = os.getcwd()
+    orig_chdir = os.chdir
+    monkeypatch.setattr(linux_job, "_check_store_dir", lambda _p: None)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+    monkeypatch.setattr(os, "umask", lambda _m: 0o022)
+
+    def run_start(req: dict, *, chdir_target: Path | None = None):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(req)))
+        if chdir_target is not None:
+            monkeypatch.setattr(os, "chdir", lambda _p: orig_chdir(chdir_target))
+        else:
+            monkeypatch.setattr(os, "chdir", orig_chdir)
+        # Stop right after cwd validation (before directory.mkdir / os.fork).
+        monkeypatch.setattr(
+            Path,
+            "mkdir",
+            lambda self, *a, **kw: (_ for _ in ()).throw(RuntimeError("REACHED_MKDIR"))
+            if self.name == req["job_id"]
+            else None,
+        )
+        linux_job.main()
+
+    try:
+        # 1. Unrestricted mode allows outside_dir when actual cwd matches request["cwd"].
+        with pytest.raises(RuntimeError, match="REACHED_MKDIR"):
+            run_start(
+                {
+                    "action": "start",
+                    "job_id": "a" * 32,
+                    "root": str(root_dir),
+                    "cwd": str(outside_dir),
+                    "command": "true",
+                    "restrict_to_root": False,
+                }
+            )
+
+        # 2. TOCTOU symlink swap detected even when restrict_to_root=False.
+        with pytest.raises(ValueError, match="cwd moved during startup"):
+            run_start(
+                {
+                    "action": "start",
+                    "job_id": "b" * 32,
+                    "root": str(root_dir),
+                    "cwd": str(writable_dir),
+                    "command": "true",
+                    "restrict_to_root": False,
+                },
+                chdir_target=outside_dir,
+            )
+
+        # 3. Restricted mode with cwd_roots allows writable_dir and rejects outside_dir.
+        with pytest.raises(RuntimeError, match="REACHED_MKDIR"):
+            run_start(
+                {
+                    "action": "start",
+                    "job_id": "c" * 32,
+                    "root": str(root_dir),
+                    "cwd": str(writable_dir),
+                    "command": "true",
+                    "restrict_to_root": True,
+                    "cwd_roots": [str(root_dir), str(writable_dir)],
+                }
+            )
+
+        with pytest.raises(ValueError, match="cwd moved outside allowed roots"):
+            run_start(
+                {
+                    "action": "start",
+                    "job_id": "d" * 32,
+                    "root": str(root_dir),
+                    "cwd": str(outside_dir),
+                    "command": "true",
+                    "restrict_to_root": True,
+                    "cwd_roots": [str(root_dir), str(writable_dir)],
+                }
+            )
+
+        # 4. Legacy request without restrict_to_root / cwd_roots defaults to checking root.
+        with pytest.raises(ValueError, match="cwd moved outside allowed roots"):
+            run_start(
+                {
+                    "action": "start",
+                    "job_id": "e" * 32,
+                    "root": str(root_dir),
+                    "cwd": str(outside_dir),
+                    "command": "true",
+                }
+            )
+    finally:
+        orig_chdir(orig_cwd)

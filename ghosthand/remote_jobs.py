@@ -14,7 +14,7 @@ from .backend import ProjectContext, RemoteConnection, RemoteFileSystem
 from .errors import GhosthandError
 from .exec_output import OUTPUT_PAGE_CHARS, RedactedOutputBuffer
 from .linux_job import LOG_LIMIT
-from .remote_files import relative_path, resolve_path
+from .remote_files import parse_write_path, resolve_cwd_path
 
 _JOB_BOOTSTRAP_CMD = "python3 -I -c " + shlex.quote(
     "import sys; s=sys.stdin.read(int(sys.stdin.readline())); "
@@ -86,8 +86,10 @@ async def perform(
             )
     if action == "start" and (not command.strip() or "\0" in command):
         raise GhosthandError("INVALID_ARGUMENT", "Provide a nonempty shell command")
-    path = relative_path(cwd)
     settings = project.settings
+    restrict = settings.effective_restrict_to_root
+    writable_roots = settings.writable_roots
+    path = parse_write_path(cwd, writable_roots, restrict=restrict)
     if action == "start":
         settings.check_command(command)
     details["job_id"] = job_id
@@ -97,14 +99,25 @@ async def perform(
         sftp: RemoteFileSystem,
         root: PurePosixPath,
     ) -> dict[str, Any]:
-        request = {"action": action, "job_id": job_id, "root": str(root)}
+        request: dict[str, Any] = {"action": action, "job_id": job_id, "root": str(root)}
         if action == "start":
-            details["cwd"] = str(root / path)
-            directory = await resolve_path(sftp, root, path)
+            details["cwd"] = str(path if path.is_absolute() else root / path)
+            directory, canonical_writable = await resolve_cwd_path(
+                sftp, root, writable_roots, cwd, restrict=restrict
+            )
             details["cwd"] = str(directory)
             if not await sftp.isdir(str(directory)):
                 raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")
-            request.update(command=command, cwd=str(directory))
+            request.update(
+                command=command,
+                cwd=str(directory),
+                restrict_to_root=restrict,
+            )
+            if restrict:
+                request["cwd_roots"] = [
+                    str(root),
+                    *(str(allowed) for allowed in canonical_writable),
+                ]
         result = await _run_helper(connection, request)
         if result.get("error"):
             raise GhosthandError("JOB_NOT_FOUND", "Job ID is unknown or expired")

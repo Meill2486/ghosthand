@@ -21,7 +21,7 @@ from .backend import ProjectContext
 from .errors import RECONNECT_ERRORS, GhosthandError
 from .exec_output import TerminalOutputBuffer, collect_streams
 from .remote_exec import with_exec_details
-from .remote_files import relative_path, resolve_path
+from .remote_files import parse_write_path, resolve_cwd_path
 
 
 async def _approve_sudo(review: dict[str, Any]) -> bytes:
@@ -91,7 +91,10 @@ async def execute(
     details["process_state"] = "not_started"
     if not project.sudo_enabled:
         raise GhosthandError("SUDO_DISABLED", "Desktop sudo approval is disabled")
-    path = relative_path(cwd)
+    settings = project.settings
+    restrict = settings.effective_restrict_to_root
+    writable_roots = settings.writable_roots
+    path = parse_write_path(cwd, writable_roots, restrict=restrict)
     # Require an absolute executable path (no shell parsing) so the user reviews the exact binary and argv.
     if (
         timeout < 1
@@ -107,7 +110,11 @@ async def execute(
     if project._sudo_slot.locked():
         raise GhosthandError("SUDO_BUSY", "Another sudo request is pending")
     async with project._sudo_slot, project._session() as (connection, sftp, root):
-        directory = str(await resolve_path(sftp, root, path))
+        details["cwd"] = str(path if path.is_absolute() else root / path)
+        resolved_dir, _ = await resolve_cwd_path(
+            sftp, root, writable_roots, cwd, restrict=restrict
+        )
+        directory = str(resolved_dir)
         details["cwd"] = directory
         if not await sftp.isdir(directory):
             raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")

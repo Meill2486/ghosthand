@@ -1,0 +1,149 @@
+# ghosthand Reference
+
+English | [简体中文](reference.zh-CN.md) · [Back to README](../README.md)
+
+Detailed configuration, security boundaries, local daemon and update mechanics, WSL/sudo behavior, and MCP Server tool contracts. For everyday Agent CLI usage and PowerShell Base64 idioms, see the built-in [Agent Skill](../ghosthand/templates/skill/SKILL.md) or run `ghosthand <command> --help`.
+
+## Configuration Reference
+
+### Discovery & Precedence
+
+Both the CLI and MCP server locate a project by searching upward from the current directory for `.ghosthand.env` (falling back to the current directory).
+
+- MCP server precedence: non-empty process env > `.ghosthand.env` > `.env` (an empty assignment in `.ghosthand.env` clears the key from `.env`; values are read literally with no variable interpolation).
+- CLI daemon: ignores caller process environment variables and reads each project's dotenv files only.
+
+Always keep `.ghosthand.env` and `.env` out of Git.
+
+### Environment Variables
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `SSH_HOST` | One of 3 | - | SSH host or IP (mutually exclusive with `SSH_HOST_ALIAS`, `WSL_DISTRO`) |
+| `SSH_HOST_ALIAS` | One of 3 | - | Host alias from `~/.ssh/config` (mutually exclusive with `SSH_HOST`, `WSL_DISTRO`) |
+| `WSL_DISTRO` | One of 3 | - | Local Windows WSL distro name or `*` for default (mutually exclusive with `SSH_HOST`, `SSH_HOST_ALIAS`, `SSH_USER`) |
+| `WSL_USER` | No | Distro default | Linux user for WSL mode (valid only with `WSL_DISTRO`) |
+| `SSH_USER` | Direct SSH | Alias `User` / local user | SSH username (disallowed in WSL mode; use `WSL_USER`) |
+| `REMOTE_PROJECT_ROOT` | Yes | - | Absolute Linux POSIX root path (e.g. `/srv/project`; never `D:\...` or `\\wsl.localhost\...`) |
+| `SSH_PORT` | No | `22` / Alias `Port` | SSH port 1–65535; in `SSH_HOST_ALIAS` mode, unset `SSH_PORT` inherits `~/.ssh/config` `Port` before falling back to `22` (ignored in WSL mode) |
+| `SSH_KNOWN_HOSTS` | No | `~/.ssh/known_hosts` | Strict OpenSSH `known_hosts` file (ignored in WSL mode) |
+| `SSH_KEY_PATH` | No | - | Private key path; omitted uses AsyncSSH default keys & agent (ignored in WSL mode) |
+| `SSH_KEY_PASSPHRASE` | No | - | Private key passphrase (ignored and not loaded in WSL mode) |
+| `SSH_PASSWORD` | No | - | SSH login password only; never sent to `sudo` (ignored and not loaded in WSL mode) |
+| `SSH_KEEPALIVE_INTERVAL` | No | `30` | SSH keepalive seconds (ignored in WSL mode) |
+| `SSH_MAX_CONCURRENT_EXEC` | No | `4` | Max concurrent foreground commands |
+| `SSH_COMMAND_BLACKLIST` | No | `[]` | JSON array of Python regexes blocking matching `ssh_exec`/`ssh_job_start` commands (`COMMAND_BLOCKED`; guardrail, not a sandbox) |
+| `SSH_RESTRICT_TO_ROOT` | No | `0` (`false`) | Boolean (`1/true/yes/on`); when enabled, file tools and `--cwd` restrict project access to relative paths under `REMOTE_PROJECT_ROOT` and allow explicit absolute paths only when matching configured allowlists (`SSH_READONLY_ROOTS` / `SSH_WRITABLE_ROOTS`). This validates tool paths and starting `cwd` only, not arbitrary file access performed inside executed commands |
+| `SSH_READONLY_ROOTS` | No | `[]` | Optional JSON array of absolute POSIX paths without `..` (e.g. `'["/var/log", "/etc/nginx"]'`). Allowlisted read-only roots (`ls`, `read`, `search`, `pull`). Setting a non-empty array automatically enables allowlist restriction (cannot combine with `SSH_RESTRICT_TO_ROOT=0`) |
+| `SSH_WRITABLE_ROOTS` | No | `[]` | Optional JSON array of absolute POSIX paths without `..` (e.g. `'["/etc/caddy", "/etc/systemd/system"]'`). Allowlisted read+write+cwd roots (`ls`, `read`, `search`, `pull`, `write`, `patch`, `push`, `--cwd`). Automatically includes read access (no need to duplicate in `SSH_READONLY_ROOTS`) and enables allowlist restriction (cannot combine with `SSH_RESTRICT_TO_ROOT=0`) |
+| `SSH_MAX_OUTPUT_CHARS` | No | `20000` | Default and upper cap for `ssh_exec`/`exec --max-output-chars` per-stream previews, max `--length` for `output`, and content cap for `ssh_read_file`. Lower this (e.g. `8000`–`12000`) or pass `exec --max-output-chars N` per call when an agent host truncates tool outputs below 20KB (200k chars remain cached for `output --omitted-only`) |
+| `SSH_TARGET_NAME` | No | Auto | Display label in tool responses (never overrides the `ssh_sudo_exec` approval window) |
+| `SSH_MCP_COMPAT_FULL_CONTENT` | No | `true` | Echo full JSON in text `content` alongside `structuredContent` for clients that ignore `structuredContent`; set `0`/`false` for a compact single-line summary |
+| `SSH_MCP_LOG_LEVEL` | No | `INFO` | MCP server process env only (`server.py` startup; dotenv is ignored): log level to `stderr` (`DEBUG` logs full commands and search patterns) |
+| `SSH_MCP_ENABLE_SUDO` | No | Off | MCP mode only: set `1` in trusted MCP client process env (dotenv cannot enable it; the CLI uses `config.toml`) |
+
+### SSH Alias & ProxyJump Support
+
+Setting `SSH_HOST_ALIAS=<alias>` instead of `SSH_HOST` reads the trusted local `~/.ssh/config`:
+
+- Supported directives: `Host`, `HostName`, `Port`, `User`, `IdentityFile`, `Include`, and comma-separated `ProxyJump` on the target host.
+- Rejected directives: `Match`, `ProxyCommand`, and nested jump chains.
+- Host key verification: add verified host keys for every hop and target to `SSH_KNOWN_HOSTS` (non-22 ports use `[host]:port`).
+
+## Path Policy, File Operations & Output Behavior
+
+- Relative vs. absolute paths: relative POSIX paths resolve within `REMOTE_PROJECT_ROOT` (blocking `..` and symlink escapes). By default, explicit absolute POSIX paths without `..`, `\`, or `\0` are also allowed across `ls`, `read`, `search`, `pull`, `write`, `patch`, `push`, and `--cwd`, bounded by the remote Linux user's OS permissions. When `SSH_RESTRICT_TO_ROOT=1` or non-empty `SSH_READONLY_ROOTS` / `SSH_WRITABLE_ROOTS` are configured, file tools and starting `--cwd` are restricted (this does not sandbox file access inside executed shell commands): use relative paths for files inside `REMOTE_PROJECT_ROOT`, because explicit absolute paths must match the canonicalized allowlist roots for that operation (even if the absolute path points inside `REMOTE_PROJECT_ROOT`). `ls` and `search` return project-relative paths inside `REMOTE_PROJECT_ROOT`, or absolute POSIX paths when targeting explicit absolute paths / allowlisted roots.
+- Safe writes & transfers: `write`, `patch`, and `push` require regular files, reject target symlinks, commit via atomic rename, and best-effort preserve original `uid`/`gid` and permissions on overwrite. `patch` always requires the current file `sha256` (`--sha256` / `expected_sha256`); `write` and `push` check concurrency or prevent overwrites only when `--sha256` (`expected_sha256`) or `--create-only` (`create_only`) is explicitly supplied (otherwise they overwrite an existing regular file). `pull` and `push` stream arbitrary binary or large files across both SSH (SFTP) and WSL (`wsl_fs.py`) backends with SHA-256 verification (CLI/daemon-only so MCP remains strictly remote-only). Pre-flight errors format `details["path"]` under normalized `REMOTE_PROJECT_ROOT` (or the normalized absolute path) before connecting, updating to the resolved remote `realpath` once connected. `pull` downloads to local disk without preserving remote `uid`/`gid` or permissions, uses the remote basename when `local_path` is omitted or a directory, and refuses to overwrite existing local files without `--force`.
+- Text reads & patches: `read` defaults to a 200-line window (`--end-line` optional), reports `eol=crlf`/`mixed` when non-LF, and requires strict UTF-8 text up to 32 MiB (`FILE_TOO_LARGE`, `BINARY_FILE`, `NON_UTF8_FILE`, `IS_A_DIRECTORY`). `patch` rejects binary/oversized files, reports exact match counts (and EOL mismatches) on `PATCH_MATCH_FAILED`, and accepts leading `-` values directly for `--old`/`--new`/`--content`.
+- Streams, truncation & exit codes: CLI prints compact text by default; `--json` writes structured JSON using the output stream's encoding (preserving UTF-8 characters when encodable and escaping only characters unrepresentable on legacy console code pages; CLI argument syntax errors from `argparse` still print standard usage text). `stdout` is flushed before `stderr`. Streams remain separated by default (including under `--json`); pass `--merge-stderr` to `exec` (or `merge_stderr=True` in MCP `ssh_exec`) to merge remote `stderr` into `stdout` chronologically (`2>&1`) after the PGID handshake. Truncated `exec` output and `output` / `job status` pages align to line boundaries (falling back to character offsets only when a single line exceeds the budget). `output --omitted-only` pages strictly through the omitted middle range (`stdout_omitted_offset..stdout_omitted_end`) without repeating the displayed head/tail (`--length` defaults to `8000`, up to `SSH_MAX_OUTPUT_CHARS`). Errors go to `stderr` as `ERROR [<error_code>]: <message>` (or JSON with `--json`) with a non-zero exit code; `exec`/`sudo` propagate the remote exit code—scripts needing unambiguous separation between remote exit codes and ghosthand errors should use `--json` or MCP.
+- Redaction & terminal cleanup: `ssh_exec`, `ssh_sudo_exec`, `ssh_job_status`, and `ssh_job_list` strip ANSI CSI/OSC control sequences, collapse CR progress redraws (foreground tools), and redact standard PEM private key blocks plus common credential assignments (`PASSWORD`, `SECRET`, `*_API_KEY`, `GITHUB_TOKEN`, `Bearer `).
+
+## Local Daemon, Installation, Skills & Updates
+
+### Installation & `ghosthand init` Behavior
+
+- `ghosthand install` copies only the `.venv\Scripts\ghosthand.exe` launcher (embedding the venv interpreter path) to `%USERPROFILE%\.local\bin\ghosthand.exe`, appends that directory to user `PATH` (`HKCU\Environment`) if missing, and creates a commented default user `config.toml` (`enable_sudo = false`) if absent without overwriting an existing one. It never adds `.venv\Scripts` to `PATH`. On Linux/macOS it symlinks `~/.local/bin/ghosthand`. Re-run after moving the repository or rebuilding `.venv`; source edits take effect immediately.
+- `ghosthand uninstall` stops the daemon and removes the launcher (`PATH`, `config.toml`, and Skills are left untouched).
+- `ghosthand init` never overwrites existing `.ghosthand.env` or `AGENTS.md` unless `--force` is passed (symlinks are always refused); `--skip-existing` keeps existing files and creates only missing ones; `--with-skill` also installs the project-scoped Skill (`<target>/.agents/skills/ghosthand/SKILL.md`). A minimal `.gitignore` is created only if absent (`--no-gitignore` skips it); existing `.gitignore` files are never modified and only checked for a `.ghosthand.env` rule.
+
+### Skill Management
+
+Skills are copied (no symlinks) with a trailing self-verification comment (`<!-- ghosthand-managed: sha256=... -->`, leaving YAML frontmatter untouched):
+
+- `ghosthand skill status` reports `not_installed`, `up_to_date`, `outdated`, `modified`, `symlink`, or `conflict`.
+- Unchanged installs are idempotent (`up_to_date`).
+- Unmodified `outdated` copies auto-update without `--force` across `skill install`, `install --with-skill`, `init --with-skill`, and `update`.
+- Locally `modified` copies are overwritten only with `--force`.
+- Symlinked or conflicting target paths are refused.
+- `ghosthand skill uninstall` removes `ghosthand/SKILL.md` and deletes the `ghosthand/` folder only when empty.
+
+### Local Daemon & `config.toml`
+
+- First CLI call starts `python -m ghosthand.daemon` in the background (no console window; Windows keeps the interactive desktop for the sudo approval dialog).
+- Listens on `127.0.0.1` with a random port and per-run token stored in `%LOCALAPPDATA%\ghosthand\daemon.json` (POSIX: `$XDG_RUNTIME_DIR/ghosthand/` or `~/.cache/ghosthand/`; override with `GHOSTHAND_STATE_DIR`), guarded by a single-instance lock.
+- Sessions are pooled per project root and rebuilt automatically when `.ghosthand.env`/`.env`, `config.toml`, or `~/.ssh/config` change.
+- `ghosthand daemon status` reports uptime, idle time, version, per-session connection state, any `config.toml` parse/validation error, and warns if the running daemon's version/commit differs from the installed code; `daemon reload` validates `config.toml` before closing sessions.
+- The daemon exits after `idle_timeout_seconds` (default 1200s / 20 minutes), never during an in-flight request. Run `ghosthand daemon stop` after manually upgrading so the next call starts the new code.
+- User policy file: `%APPDATA%\ghosthand\config.toml` (POSIX: `$XDG_CONFIG_HOME/ghosthand/config.toml` or `~/.config/ghosthand/config.toml`). Use `ghosthand config path [--json]` to print the resolved on-disk path (including Windows Store Python MSIX AppData virtualization paths) without creating a file, or `ghosthand config open [--json]` to create the default template if absent and launch an external editor (`VISUAL`/`EDITOR`, or Windows default / `notepad.exe` fallback, macOS `open -t`, Linux `xdg-open`). Sudo is enabled for a project only if `enable_sudo = true` or its canonical root matches `sudo_projects`. CLI flags, caller environment variables (including `SSH_MCP_ENABLE_SUDO`), and project `.ghosthand.env` can never enable CLI sudo. Unknown keys or invalid values report `CONFIG_INVALID`.
+
+### Version & Self-Update
+
+- `ghosthand -V` / `ghosthand --version [--json]`: fast version check (zero subprocesses, Git, network, or daemon startup).
+- `ghosthand version [--json]`: detailed diagnostics including package version, install mode, installer, source directory, pure-Python `.git` commit read, Python/launcher paths, and running daemon status.
+- `ghosthand update [--check] [--with-skill | --no-skill] [--force] [--json]`:
+  - `--check`: read-only `git ls-remote origin refs/heads/main` check (`up_to_date` / `behind` / `local_ahead` / `diverged` / `remote_changed`) without fetching, stopping the daemon, or touching Skills.
+  - Applying an update fast-forwards a clean `main` checkout from `Meill2486/ghosthand`, blocks before mutating if `MANIFEST.in` or packaging/dependency metadata in `pyproject.toml` changed (printing the exact `uv`/`pip` reinstall command), atomically stops an idle daemon via `daemon.stop_if_idle` while holding `daemon.lock` (refusing if requests are in flight), runs a `--version` smoke test without destructive resets on failure, and syncs an installed unmodified global Skill automatically (locally modified Skills are kept with a warning unless `--force` is passed; `--with-skill` installs if missing, `--no-skill` skips).
+  - CLI update error codes: `UPDATE_UNSUPPORTED`, `UPDATE_BLOCKED`, `UPDATE_DIVERGED`, `UPDATE_UNTRUSTED_SOURCE`, `UPDATE_CHECK_FAILED`, `UPDATE_FETCH_FAILED`, `UPDATE_TIMEOUT`, `UPDATE_FAILED`.
+
+| Install mode | `ghosthand update` support | Upgrade method |
+| --- | --- | --- |
+| `editable` (Git checkout in dedicated venv) | Supported in-place | `ghosthand update` |
+| `uv_tool` | Reports `UPDATE_UNSUPPORTED` | `uv tool upgrade ghosthand` |
+| `pipx` | Reports `UPDATE_UNSUPPORTED` | `pipx upgrade ghosthand` |
+| `vcs` / `pypi` / `system` / `local_non_git` / `source_uninstalled` | Reports `UPDATE_UNSUPPORTED` | Follow the suggested `uv` / `pip` command in the error output |
+
+## WSL Mode Boundaries
+
+- Default `root` user: if the distro defaults to `root` and `WSL_USER` is omitted, regular tools already run as `root`.
+- Windows interop & `/mnt/*`: `ssh_search`, timeout cleanup, and background jobs strip `9p`/`drvfs` mounts from `PATH`; `ssh_exec` keeps the distro default `PATH`.
+- DrvFs atomic writes: on `/mnt/*` filesystems lacking both hard links and `renameat2(RENAME_NOREPLACE)`, new/`create_only` writes fail strictly with `ATOMIC_UNSUPPORTED` rather than clobbering.
+- WSL2 idle shutdown: `ssh_job_start` jobs terminate (reporting `lost`) if WSL2 shuts down due to idle timeout or `wsl --shutdown`. Closing MCP or the daemon never invokes `wsl --shutdown`/`--terminate`.
+
+## Privilege Escalation (`sudo`) Details
+
+- Unattended recurring tasks: configure narrow `NOPASSWD` sudoers rules for dedicated wrapper scripts on the host and invoke `sudo -n` via `exec` / `ssh_exec`.
+- One-time root commands (`ghosthand sudo` / `ssh_sudo_exec`): require an interactive Windows desktop with `tkinter`, enabled via `config.toml` (CLI) or trusted MCP client env `SSH_MCP_ENABLE_SUDO=1` (MCP). The Agent submits an absolute-path `argv` array; a local Tk window (following Windows dark/light theme) displays the real target (`user@host:port` or `wsl:<user>@<distro>`), `cwd`, `argv`, and timeout.
+- Non-root users: uses `/usr/bin/sudo -k -S` with a per-call random prompt token and `/bin/sh` release gate (verified on Ubuntu 22.04 with `!use_pty`, single-password `pam_unix`, and no sudo lecture; MFA/PTY prompts are unsupported).
+- WSL default `root` (`uid=0`): still requires manual click approval in the Windows window (password input hidden, initial focus on Cancel, Enter-key approval disabled), then runs directly through the `/bin/sh` release gate.
+- Uncertain outcomes: on `process_state=unknown`, timeout, or cancellation, inspect remote state read-only before retrying.
+
+## MCP Server Contract
+
+All tool names stay `ssh_*` in both SSH and WSL modes (remote CLI commands map 1:1: `ls`, `search`, `read`, `write`, `patch`, `exec`, `output`, `job start|status|kill|list|prune`, `sudo`; `pull`/`push` are CLI/daemon-only). Normal responses return full data in `structuredContent` and echo full JSON in `content` by default (setting `SSH_MCP_COMPAT_FULL_CONTENT=0` compacts normal text `content` to a single-line summary), echoing `request_id` and `target`. Tool validation failures and structured tool errors (including `ssh_sudo_exec` responses carrying `error_code`) set `isError=True`; validation/exception errors always keep full JSON in `content` alongside `structuredContent`.
+
+### Tools
+
+| Tool | Signature | Purpose |
+| --- | --- | --- |
+| `ssh_exec` | `(command, cwd=".", timeout=30, max_output_chars=None, merge_stderr=False)` | Run non-interactive command in an isolated `setsid` process group with `TERM`/`KILL` cleanup (`max_output_chars >= 100`, capped at `SSH_MAX_OUTPUT_CHARS`; `merge_stderr=True` merges remote `stderr` into `stdout` via `2>&1`) |
+| `ssh_output` | `(output_id, stream="stdout", offset=0, length=8000, omitted_only=False)` | Line-aligned paging through cached truncated `ssh_exec` output (up to 200k chars/stream, last 8 runs; `omitted_only=True` reads only the omitted middle range; `length` up to `SSH_MAX_OUTPUT_CHARS`) |
+| `ssh_search` | `(pattern, sub_path=".", max_results=50, include_hidden=False, regex=False, ignore_case=False, globs=None)` | Literal (default) or regex search via `rg` (fallback `git grep`), with optional `ignore_case` and `globs` while honoring ignore rules on both `rg` and `git grep` (auto-includes hidden `sub_path`, truncates ultra-long lines) |
+| `ssh_ls` | `(rel_path=".", max_entries=100)` | List immediate directory entries sorted directories-first (1–500) with types, sizes, and `skipped_entries` count |
+| `ssh_read_file` | `(rel_path, start_line=1, end_line=None)` | Stream-read strict UTF-8 line range (default `start_line + 199`, 32 MiB cap) with `end_line`, `eol`, `total_lines`, and full-file `sha256` |
+| `ssh_write_file` | `(rel_path, content, expected_sha256=None, create_only=False)` | Atomic UTF-8 write via `0o600` sibling temp file with optional SHA-256 or `create_only` guard |
+| `ssh_patch_file` | `(rel_path, edits, expected_sha256)` | Atomically apply ordered unique text replacements and return a zero-context unified diff preview |
+| `ssh_job_start` | `(command, cwd=".")` | Start a persistent background job (`~/.ghosthand-jobs/`, `0700`/`0600`, retains first 256 KiB of merged log) |
+| `ssh_job_status` | `(job_id, offset=0, length=8000, tail_lines=None)` | Poll job state (`running`/`exited`/`killed`/`lost`), exit code, and paginated or tail-lines redacted log |
+| `ssh_job_kill` | `(job_id)` | Request verified `TERM` -> `KILL` termination of the job process group |
+| `ssh_job_list` | `(max_results=50, state="all")` | List project background jobs (running first, then newest) with redacted command previews |
+| `ssh_job_prune` | `(keep=None, older_than_days=None, prune_all=False)` | Remove finished background job records (default: keep newest 20; never deletes running jobs) |
+| `ssh_sudo_exec` | `(argv, cwd=".", timeout=30)` | Optional (`SSH_MCP_ENABLE_SUDO=1`): run one root command after Windows desktop approval |
+
+### Error Codes
+
+Errors return structured `error_code`, `message`, and `details` (marked with `isError=True` in MCP responses):
+
+- Config & connection: `CONFIG_MISSING`, `CONFIG_INVALID`, `CONNECTION_FAILED`, `AUTH_FAILED`, `HOST_KEY_FAILED`
+- Paths & files: `INVALID_ARGUMENT`, `PATH_OUTSIDE_ROOT`, `PATH_NOT_FOUND`, `NOT_A_DIRECTORY`, `IS_A_DIRECTORY`, `FILE_TOO_LARGE`, `PERMISSION_DENIED`, `BINARY_FILE`, `NON_UTF8_FILE`, `SHA256_CONFLICT`, `TARGET_EXISTS`, `PATCH_MATCH_FAILED`, `ATOMIC_UNSUPPORTED`, `IO_ERROR`
+- Execution & jobs: `TIMEOUT`, `EXEC_START_FAILED`, `COMMAND_BLOCKED`, `SEARCH_BACKEND_MISSING`, `OUTPUT_NOT_FOUND`, `JOB_NOT_FOUND`, `JOB_UNAVAILABLE`
+- Privilege escalation: `SUDO_DISABLED`, `SUDO_BUSY`, `SUDO_NOT_STARTED`, `APPROVAL_CANCELLED`, `APPROVAL_TIMEOUT`, `APPROVAL_UNAVAILABLE`

@@ -195,6 +195,9 @@ async def test_auth_and_argument_validation(daemon_env, monkeypatch):
             project_request(project, "exec", command="ls", max_output_chars=True),
             project_request(project, "exec", command="ls", max_output_chars="500"),
             project_request(project, "exec", command="ls", max_output_chars=12.5),
+            project_request(project, "exec", command="ls", merge_stderr="yes"),
+            project_request(project, "exec", command="ls", merge_stderr=1),
+            project_request(project, "exec", command="ls", merge_stderr=None),
         ]
         for message in bad_requests:
             reply = await send(state, message)
@@ -218,6 +221,7 @@ async def test_session_pool_reuse_and_rebuild_on_env_edit(daemon_env, monkeypatc
                 cwd="src",
                 timeout=5,
                 max_output_chars=4000,
+                merge_stderr=True,
             ),
         )
         (first,) = FakeProject.instances
@@ -225,11 +229,23 @@ async def test_session_pool_reuse_and_rebuild_on_env_edit(daemon_env, monkeypatc
         assert first.calls == [
             (
                 "ssh_exec",
-                {"command": "true", "cwd": ".", "timeout": 30, "max_output_chars": None},
+                {
+                    "command": "true",
+                    "cwd": ".",
+                    "timeout": 30,
+                    "max_output_chars": None,
+                    "merge_stderr": False,
+                },
             ),
             (
                 "ssh_exec",
-                {"command": "ls", "cwd": "src", "timeout": 5, "max_output_chars": 4000},
+                {
+                    "command": "ls",
+                    "cwd": "src",
+                    "timeout": 5,
+                    "max_output_chars": 4000,
+                    "merge_stderr": True,
+                },
             ),
         ]
         (project / ".ghosthand.env").write_text(

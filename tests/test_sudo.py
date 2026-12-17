@@ -402,3 +402,70 @@ async def test_approve_sudo_passwordless_validates_empty_stdout(
         assert error.value.error_code == "APPROVAL_UNAVAILABLE"
     else:
         assert await sudo._approve_sudo(review) == b""
+
+
+async def test_sudo_absolute_cwd_unrestricted_strict_and_writable_roots(
+    remote, monkeypatch, process
+):
+    from dataclasses import replace
+    from pathlib import PurePosixPath
+
+    project, connect, connection, _ = remote
+    project.sudo_enabled = True
+    approve = AsyncMock(return_value=b"synthetic")
+    monkeypatch.setattr("ghosthand.sudo._approve_sudo", approve)
+
+    async def open_process(command, **_opts):
+        words = shlex.split(command)
+        auth = words[words.index("-p") + 1]
+        ready, _release = words[-3:-1]
+        proc = process(stdout="ok\n", exit_code=0)
+        reader = asyncio.StreamReader()
+
+        async def read(size):
+            return (await reader.read(size)).decode()
+
+        proc.stderr = SimpleNamespace(read=read)
+        reader.feed_data(auth.encode())
+
+        def write(data):
+            if data == "synthetic\n":
+                reader.feed_data(ready.encode())
+
+        proc.stdin.write.side_effect = write
+        proc.stdin.write_eof.side_effect = reader.feed_eof
+        return proc
+
+    connection.create_process.side_effect = open_process
+
+    # Default unrestricted mode allows explicit absolute cwd.
+    res = await project.ssh_sudo_exec(["/usr/bin/id"], cwd="/var/tmp")
+    assert res["cwd"] == "/var/tmp"
+    assert res["exit_code"] == 0
+    assert approve.call_args.args[0]["cwd"] == "/var/tmp"
+
+    # Strict mode blocks absolute cwd before connecting or prompting.
+    connect.reset_mock()
+    approve.reset_mock()
+    project.settings = replace(project.settings, restrict_to_root=True)
+    with pytest.raises(GhosthandError) as strict_err:
+        await project.ssh_sudo_exec(["/usr/bin/id"], cwd="/var/tmp")
+    assert strict_err.value.error_code == "PATH_OUTSIDE_ROOT"
+    connect.assert_not_awaited()
+    approve.assert_not_awaited()
+
+    # writable_roots allows cwd inside writable_roots, blocks readonly_roots and outside.
+    project.settings = replace(
+        project.settings,
+        restrict_to_root=False,
+        readonly_roots=(PurePosixPath("/var/log"),),
+        writable_roots=(PurePosixPath("/var/app"),),
+    )
+    ok = await project.ssh_sudo_exec(["/usr/bin/id"], cwd="/var/app/sub")
+    assert ok["cwd"] == "/var/app/sub"
+    approve.reset_mock()
+    for blocked in ("/var/log", "/etc"):
+        with pytest.raises(GhosthandError) as err:
+            await project.ssh_sudo_exec(["/usr/bin/id"], cwd=blocked)
+        assert err.value.error_code == "PATH_OUTSIDE_ROOT"
+    approve.assert_not_awaited()

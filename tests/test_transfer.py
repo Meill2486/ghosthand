@@ -138,7 +138,7 @@ async def test_download_file_rejects_unsafe_paths_symlinks_and_directories(
     project, connect, _, sftp = remote
     valid_local = str(tmp_path / "out.bin")
 
-    for bad_rel in (".", "./.", "../outside", "/etc/passwd", "sub\\file", "a\x00b"):
+    for bad_rel in (".", "./.", "/", "../outside", "/etc/../passwd", "sub\\file", "a\x00b"):
         with pytest.raises(GhosthandError) as exc:
             await project.download_file(bad_rel, valid_local)
         assert exc.value.error_code in ("INVALID_ARGUMENT", "PATH_OUTSIDE_ROOT")
@@ -355,7 +355,7 @@ async def test_upload_file_guards_conflicts_and_validation(
     src.write_bytes(b"payload")
 
     # Local validation errors happen before connecting.
-    for bad_rel in (".", "../escape", "/abs", "a\\b", "a\x00b"):
+    for bad_rel in (".", "/", "../escape", "/a/../b", "a\\b", "a\x00b"):
         with pytest.raises(GhosthandError) as exc:
             await project.upload_file(str(src), bad_rel)
         assert exc.value.error_code in ("INVALID_ARGUMENT", "PATH_OUTSIDE_ROOT")
@@ -701,3 +701,123 @@ async def test_preflight_error_normalizes_details_path_for_regular_and_slash_roo
     assert pull_ro.value.details["path"] == "/var/log/app.log"
 
     connect.assert_not_awaited()
+
+
+async def test_transfer_unrestricted_absolute_and_writable_roots_and_chown(
+    remote, mock_files, remote_root, tmp_path
+):
+    from dataclasses import replace
+
+    project, connect, _, sftp = remote
+    payload = b"\x00abs-binary\xff"
+    events, _ = mock_files(sftp, payload)
+    sftp.chown = AsyncMock(side_effect=events.chown)
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, permissions=0o640, uid=1000, gid=2000
+    )
+
+    # Default unrestricted mode allows explicit absolute pull and push with chown before chmod.
+    pulled = tmp_path / "pulled.bin"
+    dl = await project.download_file("/var/backups/data.bin", str(pulled))
+    assert dl["path"] == "/var/backups/data.bin"
+    assert pulled.read_bytes() == payload
+
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"updated-bytes")
+    events.reset_mock()
+    ul = await project.upload_file(
+        str(src), "/var/backups/data.bin", expected_sha256=sha256(payload).hexdigest()
+    )
+    assert ul["path"] == "/var/backups/data.bin"
+    call_names = [call[0] for call in events.mock_calls]
+    assert call_names == [
+        "open",
+        "close",
+        "open",
+        "chown",
+        "chmod",
+        "close",
+        "posix_rename",
+    ]
+    sftp.chown.assert_awaited_once()
+
+    # Open-handle chown/chmod are preferred over sftp.chown/sftp.chmod; failed chown strips setid bits.
+    events2, writer2 = mock_files(sftp, payload)
+    writer2.chown = AsyncMock(side_effect=PermissionError("EPERM"))
+    writer2.chmod = AsyncMock(side_effect=events2.file_chmod)
+    sftp.chown = AsyncMock()
+    sftp.chmod.reset_mock()
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, permissions=0o6750, uid=0, gid=0
+    )
+    ul2 = await project.upload_file(
+        str(src), "/var/backups/data.bin", expected_sha256=sha256(payload).hexdigest()
+    )
+    assert ul2["atomic_method"] == "posix_rename"
+    writer2.chown.assert_awaited_once_with(0, 0)
+    writer2.chmod.assert_awaited_once_with(0o0750)
+    sftp.chown.assert_not_awaited()
+    sftp.chmod.assert_not_awaited()
+    assert [call[0] for call in events2.mock_calls] == [
+        "open",
+        "close",
+        "open",
+        "file_chmod",
+        "close",
+        "posix_rename",
+    ]
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, permissions=0o640, uid=1000, gid=2000
+    )
+    mock_files(sftp, payload)
+
+    # Strict mode blocks absolute pull and push pre-flight.
+    connect.reset_mock()
+    project.settings = replace(project.settings, restrict_to_root=True)
+    with pytest.raises(GhosthandError) as pull_strict:
+        await project.download_file("/var/backups/data.bin", str(tmp_path / "s.bin"))
+    assert pull_strict.value.error_code == "PATH_OUTSIDE_ROOT"
+    with pytest.raises(GhosthandError) as push_strict:
+        await project.upload_file(str(src), "/var/backups/data.bin")
+    assert push_strict.value.error_code == "PATH_OUTSIDE_ROOT"
+    connect.assert_not_awaited()
+
+    # writable_roots allows pull and push inside writable_roots, blocks outside and writable root itself.
+    project.settings = replace(
+        project.settings,
+        restrict_to_root=False,
+        writable_roots=(PurePosixPath("/var/deploy"),),
+    )
+    sftp.stat.side_effect = lambda path: (
+        asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+        if path in (remote_root, "/var/deploy")
+        else asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=len(payload))
+    )
+    ok_pull = await project.download_file(
+        "/var/deploy/pkg.bin", str(tmp_path / "deploy.bin")
+    )
+    assert ok_pull["path"] == "/var/deploy/pkg.bin"
+    ok_push = await project.upload_file(str(src), "/var/deploy/pkg.bin")
+    assert ok_push["path"] == "/var/deploy/pkg.bin"
+
+    for forbidden in ("/etc/pkg.bin", "/var/deploy"):
+        with pytest.raises(GhosthandError) as err:
+            await project.upload_file(str(src), forbidden)
+        assert err.value.error_code == "PATH_OUTSIDE_ROOT"
+
+    # Escape symlink + missing subdir + expected_sha256 in upload_file raises PATH_OUTSIDE_ROOT (not SHA256_CONFLICT).
+    async def escape_realpath(path: str) -> str:
+        if path in (remote_root, "/var/deploy"):
+            return path
+        if path == "/var/deploy/escape":
+            return "/outside"
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    sftp.realpath.side_effect = escape_realpath
+    with pytest.raises(GhosthandError) as escape_err:
+        await project.upload_file(
+            str(src),
+            "/var/deploy/escape/missing_sub/pkg.bin",
+            expected_sha256="a" * 64,
+        )
+    assert escape_err.value.error_code == "PATH_OUTSIDE_ROOT"

@@ -19,10 +19,17 @@ from ghosthand.settings import OUTPUT_LIMIT
 
 
 @pytest.mark.parametrize(
-    "path",
-    ["../private", "inside/../../private", "/etc/passwd", "sub\\file", "\0"],
+    ("path", "expected_code"),
+    [
+        ("../private", "PATH_OUTSIDE_ROOT"),
+        ("inside/../../private", "PATH_OUTSIDE_ROOT"),
+        ("/etc/../passwd", "PATH_OUTSIDE_ROOT"),
+        ("sub\\file", "INVALID_ARGUMENT"),
+        ("\0", "INVALID_ARGUMENT"),
+        ("", "INVALID_ARGUMENT"),
+    ],
 )
-async def test_all_tools_reject_unsafe_relative_paths(remote, path):
+async def test_all_tools_reject_unsafe_relative_paths(remote, path, expected_code):
     project, connect, _, _ = remote
     for call in (
         project.ssh_exec("true", cwd=path),
@@ -31,8 +38,36 @@ async def test_all_tools_reject_unsafe_relative_paths(remote, path):
         project.ssh_read_file(path),
         project.ssh_write_file(path, "text"),
     ):
-        with pytest.raises(ValueError, match="relative POSIX path"):
+        with pytest.raises(GhosthandError) as err:
             await call
+        assert err.value.error_code == expected_code
+    connect.assert_not_called()
+
+
+async def test_strict_restrict_to_root_blocks_all_absolute_paths_before_connect(
+    remote, remote_root
+):
+    from dataclasses import replace
+
+    project, connect, _, _ = remote
+    project.sudo_enabled = True
+    project.settings = replace(project.settings, restrict_to_root=True)
+    for abs_path in ("/etc/passwd", f"{remote_root}/README.md"):
+        for call in (
+            project.ssh_exec("true", cwd=abs_path),
+            project.ssh_search("needle", sub_path=abs_path),
+            project.ssh_ls(abs_path),
+            project.ssh_read_file(abs_path),
+            project.ssh_write_file(abs_path, "text"),
+            project.ssh_patch_file(
+                abs_path, [{"old_text": "a", "new_text": "b"}], "0" * 64
+            ),
+            project.ssh_job_start("true", cwd=abs_path),
+            project.ssh_sudo_exec(["/usr/bin/id"], cwd=abs_path),
+        ):
+            with pytest.raises(GhosthandError) as err:
+                await call
+            assert err.value.error_code == "PATH_OUTSIDE_ROOT"
     connect.assert_not_called()
 
 
@@ -46,7 +81,7 @@ async def test_canonical_root_blocks_symlink_and_prefix_escape(remote, remote_ro
     sftp.realpath.side_effect = resolved.__getitem__
     await project.ssh_exec("true", cwd="ok")
     assert connection.create_process.call_args.args[0].startswith(
-        "cd -P /canonical/project/sub || exit;"
+        'cd -P /canonical/project/sub && [ "$PWD" = /canonical/project/sub ] || exit 125; '
     )
     for call in (
         project.ssh_exec("true", cwd="jump"),
@@ -197,8 +232,8 @@ async def test_existing_write_is_atomic_and_preserves_permissions(
         "open",
         "close",
         "open",
-        "close",
         "chmod",
+        "close",
         "posix_rename",
     ]
     assert events.open.call_args.kwargs["attrs"].permissions == 0o600
@@ -860,3 +895,449 @@ async def test_read_strips_only_single_leading_utf8_bom(
     assert res["total_lines"] == expected_lines
     assert res["eol"] == expected_eol
     assert res["sha256"] == sha256(raw).hexdigest()
+
+
+async def test_default_unrestricted_absolute_paths_ls_read_write_and_patch(
+    remote, mock_files, remote_root
+):
+    project, _, _, sftp = remote
+
+    # Reject root "/" as a file target for write/patch.
+    for bad_file in ("/", "///", "."):
+        with pytest.raises(GhosthandError) as err:
+            await project.ssh_write_file(bad_file, "x")
+        assert err.value.error_code == "INVALID_ARGUMENT"
+        with pytest.raises(GhosthandError) as err:
+            await project.ssh_patch_file(
+                bad_file, [{"old_text": "a", "new_text": "b"}], "0" * 64
+            )
+        assert err.value.error_code == "INVALID_ARGUMENT"
+
+    # ls on explicit absolute path returns absolute entry paths.
+    async def listing(_path):
+        yield asyncssh.SFTPName(
+            b"nginx.conf",
+            attrs=asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=10),
+        )
+
+    sftp.scandir.side_effect = listing
+    ls_res = await project.ssh_ls("/etc/nginx")
+    assert ls_res["path"] == "/etc/nginx"
+    assert ls_res["entries"] == [
+        {"path": "/etc/nginx/nginx.conf", "type": "file", "size": 10}
+    ]
+
+    # read + patch on explicit absolute path.
+    original = b"worker_processes 1;\n"
+    _, writer = mock_files(sftp, original)
+    read_res = await project.ssh_read_file("/etc/nginx/nginx.conf")
+    assert read_res["path"] == "/etc/nginx/nginx.conf"
+    assert read_res["content"] == "worker_processes 1;\n"
+
+    patch_res = await project.ssh_patch_file(
+        "/etc/nginx/nginx.conf",
+        [{"old_text": "1", "new_text": "auto"}],
+        read_res["sha256"],
+    )
+    assert patch_res["path"] == "/etc/nginx/nginx.conf"
+    assert "--- a/etc/nginx/nginx.conf" in patch_res["diff"]
+    writer.write.assert_awaited_once_with(b"worker_processes auto;\n")
+
+    # write creating missing nested parent dirs walks from longest existing canonical ancestor.
+    created_dirs: set[str] = {"/", "/private/tmp"}
+
+    async def realpath_abs(path: str) -> str:
+        if path == remote_root:
+            return remote_root
+        if path == "/tmp":
+            return "/private/tmp"
+        if path in created_dirs:
+            return path
+        if path.startswith("/tmp/"):
+            mapped = "/private" + path
+            if mapped in created_dirs:
+                return mapped
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    async def stat_abs(path: str) -> asyncssh.SFTPAttrs:
+        if path in created_dirs:
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+        if path == "/private/tmp/not_a_dir":
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    async def mkdir_abs(path: str) -> None:
+        created_dirs.add(path)
+
+    sftp.realpath.side_effect = realpath_abs
+    sftp.stat.side_effect = stat_abs
+    sftp.lstat.side_effect = stat_abs
+    sftp.mkdir.side_effect = mkdir_abs
+
+    write_res = await project.ssh_write_file("/tmp/a/b/file.txt", "hello")
+    assert write_res["path"] == "/private/tmp/a/b/file.txt"
+    assert write_res["atomic_method"] == "rename"
+    assert [call.args[0] for call in sftp.mkdir.await_args_list] == [
+        "/private/tmp/a",
+        "/private/tmp/a/b",
+    ]
+
+    # Non-directory ancestor rejected with PATH_NOT_FOUND.
+    sftp.mkdir.reset_mock()
+    created_dirs.add("/private/tmp/not_a_dir")
+    # Override stat_abs so /private/tmp/not_a_dir reports REGULAR while remaining in realpath.
+    async def stat_with_file(path: str) -> asyncssh.SFTPAttrs:
+        if path == "/private/tmp/not_a_dir":
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+        if path in created_dirs:
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    sftp.stat.side_effect = stat_with_file
+    sftp.lstat.side_effect = stat_with_file
+    with pytest.raises(GhosthandError) as not_dir_err:
+        await project.ssh_write_file("/tmp/not_a_dir/sub/file.txt", "nope")
+    assert not_dir_err.value.error_code == "PATH_NOT_FOUND"
+    sftp.mkdir.assert_not_called()
+
+    # Optimistic-lock write with missing parent raises SHA256_CONFLICT(current_sha256=None) without mkdir.
+    with pytest.raises(GhosthandError) as conflict_err:
+        await project.ssh_write_file(
+            "/tmp/no_such/file.txt", "nope", expected_sha256="a" * 64
+        )
+    assert conflict_err.value.error_code == "SHA256_CONFLICT"
+    assert conflict_err.value.details["current_sha256"] is None
+    sftp.mkdir.assert_not_called()
+
+    # Patch with missing parent raises PATH_NOT_FOUND.
+    with pytest.raises(GhosthandError) as patch_missing:
+        await project.ssh_patch_file(
+            "/tmp/no_such/file.txt",
+            [{"old_text": "a", "new_text": "b"}],
+            "a" * 64,
+        )
+    assert patch_missing.value.error_code == "PATH_NOT_FOUND"
+
+
+async def test_writable_roots_auto_restricts_and_anchors_mkdir(
+    remote, mock_files, remote_root
+):
+    from dataclasses import replace
+
+    project, _, _, sftp = remote
+    project.settings = replace(
+        project.settings,
+        readonly_roots=(PurePosixPath("/var/log"),),
+        writable_roots=(
+            PurePosixPath("/opt/missing-writable"),
+            PurePosixPath("/var/app"),
+        ),
+    )
+
+    dirs: set[str] = {
+        remote_root,
+        "/var/log",
+        "/mnt/data/app",
+        "/mnt/data/app/real_sub",
+        "/etc",
+        "/mnt/data/app-other",
+    }
+    symlinks: dict[str, str] = {
+        "/var/app": "/mnt/data/app",
+        "/mnt/data/app/escape": "/etc",
+        "/mnt/data/app/in_root_link": "/mnt/data/app/real_sub",
+    }
+
+    async def fake_realpath(path: str) -> str:
+        if path == "/opt/missing-writable":
+            raise asyncssh.SFTPNoSuchFile(path)
+        if path in symlinks:
+            return symlinks[path]
+        if path == "/var/app/escape":
+            return "/etc"
+        if path == "/var/app/escape/newdir":
+            raise asyncssh.SFTPNoSuchFile(path)
+        if path == "/var/app/in_root_link":
+            return "/mnt/data/app/real_sub"
+        if path in dirs:
+            return path
+        if path == "/var/app/existing.txt":
+            return "/mnt/data/app/existing.txt"
+        if path == "/var/log/app.log":
+            return "/var/log/app.log"
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    async def fake_stat(path: str) -> asyncssh.SFTPAttrs:
+        if path in dirs:
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+        if path in ("/mnt/data/app/existing.txt", "/var/log/app.log"):
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=4)
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    async def fake_lstat(path: str) -> asyncssh.SFTPAttrs:
+        if path in symlinks:
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_SYMLINK)
+        if path in dirs:
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+        if path == "/mnt/data/app/existing.txt":
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, permissions=0o644)
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    async def fake_mkdir(path: str) -> None:
+        dirs.add(path)
+
+    mock_files(sftp, b"data")
+    sftp.realpath.side_effect = fake_realpath
+    sftp.stat.side_effect = fake_stat
+    sftp.lstat.side_effect = fake_lstat
+    sftp.mkdir.side_effect = fake_mkdir
+
+    # Read works on BOTH readonly_roots and writable_roots.
+    assert (await project.ssh_read_file("/var/log/app.log"))["path"] == "/var/log/app.log"
+    assert (await project.ssh_read_file("/var/app/existing.txt"))[
+        "path"
+    ] == "/mnt/data/app/existing.txt"
+
+    # Write creates nested dirs anchored at canonical writable root /mnt/data/app.
+    created = await project.ssh_write_file("/var/app/nested/sub/out.txt", "ok")
+    assert created["path"] == "/mnt/data/app/nested/sub/out.txt"
+    assert [call.args[0] for call in sftp.mkdir.await_args_list] == [
+        "/mnt/data/app/nested",
+        "/mnt/data/app/nested/sub",
+    ]
+
+    # Targeting writable root itself, prefix collision, readonly root, outside path, or symlink escape fails with PATH_OUTSIDE_ROOT.
+    sftp.mkdir.reset_mock()
+    for blocked in (
+        "/var/app",
+        "/mnt/data/app",
+        "/mnt/data/app-other/x.txt",
+        "/var/log/out.log",
+        "/etc/passwd",
+        "/etc/missing_dir/file.txt",
+        "/var/app/escape/file.txt",
+        "/var/app/escape/newdir/file.txt",
+    ):
+        with pytest.raises(GhosthandError) as err:
+            await project.ssh_write_file(blocked, "blocked")
+        assert err.value.error_code == "PATH_OUTSIDE_ROOT", blocked
+    sftp.mkdir.assert_not_called()
+
+    # Optimistic-lock write outside writable root with missing parent raises PATH_OUTSIDE_ROOT (not SHA256_CONFLICT).
+    with pytest.raises(GhosthandError) as outside_lock:
+        await project.ssh_write_file(
+            "/etc/missing_dir/file.txt", "x", expected_sha256="a" * 64
+        )
+    assert outside_lock.value.error_code == "PATH_OUTSIDE_ROOT"
+
+    # Optimistic-lock write through escape symlink + missing subdir raises PATH_OUTSIDE_ROOT (not SHA256_CONFLICT).
+    with pytest.raises(GhosthandError) as escape_lock:
+        await project.ssh_write_file(
+            "/var/app/escape/newdir/file.txt", "x", expected_sha256="a" * 64
+        )
+    assert escape_lock.value.error_code == "PATH_OUTSIDE_ROOT"
+
+    # Optimistic-lock write inside writable root with missing parent still raises SHA256_CONFLICT.
+    with pytest.raises(GhosthandError) as inside_lock:
+        await project.ssh_write_file(
+            "/var/app/missing_dir/file.txt", "x", expected_sha256="a" * 64
+        )
+    assert inside_lock.value.error_code == "SHA256_CONFLICT"
+    assert inside_lock.value.details["current_sha256"] is None
+
+    # Valid in-writable-root directory symlink allows creating child dirs cleanly.
+    sftp.mkdir.reset_mock()
+    via_link = await project.ssh_write_file("/var/app/in_root_link/child/out.txt", "ok")
+    assert via_link["path"] == "/mnt/data/app/real_sub/child/out.txt"
+    assert [call.args[0] for call in sftp.mkdir.await_args_list] == [
+        "/mnt/data/app/real_sub/child"
+    ]
+
+
+async def test_ensure_parent_dir_allows_in_root_dir_symlink_and_blocks_bad_symlinks(
+    remote, mock_files, remote_root
+):
+    project, _, _, sftp = remote
+    dirs: set[str] = {remote_root, f"{remote_root}/real_dir", "/outside"}
+    files: set[str] = {f"{remote_root}/regular.txt"}
+    symlinks: dict[str, str] = {
+        f"{remote_root}/dir_link": f"{remote_root}/real_dir",
+        f"{remote_root}/file_link": f"{remote_root}/regular.txt",
+        f"{remote_root}/broken_link": f"{remote_root}/missing_target",
+        f"{remote_root}/escape_link": "/outside",
+    }
+
+    async def fake_realpath(path: str) -> str:
+        if path in symlinks:
+            target = symlinks[path]
+            if target == f"{remote_root}/missing_target":
+                raise asyncssh.SFTPNoSuchFile(path)
+            return target
+        if path in dirs or path in files:
+            return path
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    async def fake_stat(path: str) -> asyncssh.SFTPAttrs:
+        if path in dirs:
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+        if path in files:
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR, size=0)
+        raise asyncssh.SFTPNoSuchFile(path)
+
+    async def fake_lstat(path: str) -> asyncssh.SFTPAttrs:
+        if path in symlinks:
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_SYMLINK)
+        return await fake_stat(path)
+
+    async def fake_mkdir(path: str) -> None:
+        dirs.add(path)
+
+    mock_files(sftp, b"")
+    sftp.realpath.side_effect = fake_realpath
+    sftp.stat.side_effect = fake_stat
+    sftp.lstat.side_effect = fake_lstat
+    sftp.mkdir.side_effect = fake_mkdir
+
+    # Valid in-root directory symlink advances current to resolved target and creates child dir.
+    ok = await project.ssh_write_file("dir_link/child/a.txt", "hello")
+    assert ok["path"] == f"{remote_root}/real_dir/child/a.txt"
+    assert [call.args[0] for call in sftp.mkdir.await_args_list] == [
+        f"{remote_root}/real_dir/child"
+    ]
+
+    # Symlink to regular file or dangling symlink raises PATH_NOT_FOUND without mkdir.
+    sftp.mkdir.reset_mock()
+    for bad in ("file_link/child/a.txt", "broken_link/child/a.txt"):
+        with pytest.raises(GhosthandError) as err:
+            await project.ssh_write_file(bad, "x")
+        assert err.value.error_code == "PATH_NOT_FOUND", bad
+
+    # Symlink escaping root raises PATH_OUTSIDE_ROOT without mkdir.
+    with pytest.raises(GhosthandError) as esc:
+        await project.ssh_write_file("escape_link/child/a.txt", "x")
+    assert esc.value.error_code == "PATH_OUTSIDE_ROOT"
+    sftp.mkdir.assert_not_called()
+
+
+@pytest.mark.parametrize("patch", [False, True])
+async def test_existing_write_preserves_uid_gid_before_chmod(
+    remote, mock_files, remote_root, patch
+):
+    from unittest.mock import AsyncMock
+
+    project, _, _, sftp = remote
+    events, _ = mock_files(sftp, b"old")
+    sftp.chown = AsyncMock(side_effect=events.chown)
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, permissions=0o4755, uid=1001, gid=2002
+    )
+    expected = sha256(b"old").hexdigest()
+    if patch:
+        await project.ssh_patch_file(
+            "file", [{"old_text": "old", "new_text": "new"}], expected
+        )
+    else:
+        await project.ssh_write_file("file", "new", expected)
+
+    temporary = sftp.posix_rename.call_args.args[0]
+    assert [call[0] for call in events.mock_calls] == [
+        "open",
+        "close",
+        "open",
+        "chown",
+        "chmod",
+        "close",
+        "posix_rename",
+    ]
+    sftp.chown.assert_awaited_once_with(temporary, 1001, 2002)
+    sftp.chmod.assert_awaited_once_with(temporary, 0o4755)
+
+
+@pytest.mark.parametrize("patch", [False, True])
+async def test_existing_write_prefers_open_handle_chown_and_chmod_before_close(
+    remote, mock_files, patch
+):
+    from unittest.mock import AsyncMock
+
+    project, _, _, sftp = remote
+    events, writer = mock_files(sftp, b"old")
+    writer.chown = AsyncMock(side_effect=events.file_chown)
+    writer.chmod = AsyncMock(side_effect=events.file_chmod)
+    sftp.chown = AsyncMock(side_effect=events.sftp_chown)
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, permissions=0o4755, uid=1001, gid=2002
+    )
+    expected = sha256(b"old").hexdigest()
+    if patch:
+        await project.ssh_patch_file(
+            "file", [{"old_text": "old", "new_text": "new"}], expected
+        )
+    else:
+        await project.ssh_write_file("file", "new", expected)
+
+    assert [call[0] for call in events.mock_calls] == [
+        "open",
+        "close",
+        "open",
+        "file_chown",
+        "file_chmod",
+        "close",
+        "posix_rename",
+    ]
+    writer.chown.assert_awaited_once_with(1001, 2002)
+    writer.chmod.assert_awaited_once_with(0o4755)
+    sftp.chown.assert_not_awaited()
+    sftp.chmod.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "chown_error",
+    [
+        asyncssh.SFTPPermissionDenied("denied"),
+        PermissionError("EPERM"),
+        asyncssh.SFTPOpUnsupported("unsupported"),
+        NotImplementedError("unsupported"),
+        asyncssh.SFTPFailure("generic failure"),
+    ],
+)
+async def test_chown_errors_are_suppressed_and_strip_setid_bits(
+    remote, mock_files, chown_error
+):
+    from unittest.mock import AsyncMock
+
+    project, _, _, sftp = remote
+    _, writer = mock_files(sftp, b"old")
+    writer.chown = AsyncMock(side_effect=chown_error)
+    writer.chmod = AsyncMock()
+    # Setuid + setgid + sticky (0o7755): failed chown strips S_ISUID|S_ISGID, leaving 0o1755.
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, permissions=0o7755, uid=0, gid=0
+    )
+    res = await project.ssh_write_file("file", "new", sha256(b"old").hexdigest())
+    assert res["atomic_method"] == "posix_rename"
+    writer.chown.assert_awaited_once_with(0, 0)
+    writer.chmod.assert_awaited_once_with(0o1755)
+    sftp.posix_rename.assert_awaited_once()
+
+
+async def test_missing_chown_strips_setid_bits_while_none_uid_gid_keeps_full_mode(
+    remote, mock_files
+):
+    project, _, _, sftp = remote
+    mock_files(sftp, b"old")
+    # Existing file has uid/gid, but neither file nor sftp exposes chown -> strip S_ISUID|S_ISGID.
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, permissions=0o6755, uid=1001, gid=2002
+    )
+    await project.ssh_write_file("file", "new", sha256(b"old").hexdigest())
+    temporary = sftp.posix_rename.call_args.args[0]
+    sftp.chmod.assert_awaited_once_with(temporary, 0o0755)
+
+    # When uid and gid are both None (no ownership change needed), keep full S_IMODE.
+    sftp.chmod.reset_mock()
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, permissions=0o6755, uid=None, gid=None
+    )
+    await project.ssh_write_file("file", "new", sha256(b"old").hexdigest())
+    temporary2 = sftp.posix_rename.call_args.args[0]
+    sftp.chmod.assert_awaited_once_with(temporary2, 0o6755)

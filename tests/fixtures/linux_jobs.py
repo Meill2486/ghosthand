@@ -235,6 +235,21 @@ def exercise(home: Path, source: str) -> None:
         job_id = running_id
         call("kill")
 
+    # Verify unrestricted absolute cwd outside root keeps job store hashed by root.
+    outside = home / "outside_dir"
+    outside.mkdir()
+    job_id = uuid4().hex
+    started_out = call(
+        "start",
+        cwd=str(outside),
+        restrict_to_root=False,
+        command="pwd",
+    )
+    assert started_out["state"] in ("running", "exited")
+    done_out = wait_for("exited")
+    assert Path(done_out["log_path"]).read_text() == f"{outside}\n"
+    assert Path(done_out["log_path"]).parent.parent == store_project
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:

@@ -1,4 +1,5 @@
 # pyright: standard
+import base64
 import io
 import json
 import os
@@ -1511,3 +1512,462 @@ def test_update_cli_option_validation(capsys):
     for bad in (["update", "--check", "--force"], ["update", "--no-skill", "--force"]):
         assert cli.main(bad) == 1
         assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+
+
+def _b64(data: bytes | str) -> str:
+    raw = data.encode() if isinstance(data, str) else data
+    return base64.b64encode(raw).decode("ascii")
+
+
+def test_exec_and_job_start_default_argv_and_shell_modes(monkeypatch, capsys):
+    job_id = "d" * 32
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "exec": {
+                "stdout": "ok\n",
+                "stderr": "",
+                "exit_code": 0,
+                "process_state": "exited",
+                "duration_ms": 2,
+                "timed_out": False,
+            },
+            "job_start": {"job_id": job_id, "state": "running", "cwd": "/srv/app"},
+        },
+    )
+
+    # Single word: default runs as raw shell string; --argv quotes even a single word.
+    assert cli.main(["exec", "echo hi | wc -l"]) == 0
+    assert fake.calls[-1]["params"]["command"] == "echo hi | wc -l"
+    assert cli.main(["exec", "--", "echo hi | wc -l"]) == 0
+    assert fake.calls[-1]["params"]["command"] == "echo hi | wc -l"
+    assert cli.main(["exec", "--argv", "echo hi | wc -l"]) == 0
+    assert fake.calls[-1]["params"]["command"] == "'echo hi | wc -l'"
+    assert cli.main(["exec", "--shell", "echo hi | wc -l"]) == 0
+    assert fake.calls[-1]["params"]["command"] == "echo hi | wc -l"
+
+    # Multi-word: default POSIX-quotes each word (argv mode); --shell joins with spaces.
+    assert cli.main(["exec", "--", "sh", "-c", 'ps aux | grep -iE "a|b"']) == 0
+    assert fake.calls[-1]["params"]["command"] == 'sh -c \'ps aux | grep -iE "a|b"\''
+    assert cli.main(["exec", "--", "python3", "-c", "print('a b')"]) == 0
+    assert fake.calls[-1]["params"]["command"] == "python3 -c 'print('\"'\"'a b'\"'\"')'"
+    assert cli.main(["exec", "--shell", "--", "echo", "a b", "|", "wc", "-c"]) == 0
+    assert fake.calls[-1]["params"]["command"] == "echo a b | wc -c"
+
+    # Same semantics for `job start`.
+    assert cli.main(["job", "start", "python3 train.py > train.log 2>&1"]) == 0
+    assert fake.calls[-1]["params"]["command"] == "python3 train.py > train.log 2>&1"
+    assert cli.main(["job", "start", "--argv", "my script.sh"]) == 0
+    assert fake.calls[-1]["params"]["command"] == "'my script.sh'"
+    assert cli.main(["job", "start", "--", "sh", "-c", 'ps aux | grep -iE "a|b"']) == 0
+    assert fake.calls[-1]["params"]["command"] == 'sh -c \'ps aux | grep -iE "a|b"\''
+    assert cli.main(["job", "start", "--shell", "echo", "hi", "|", "cat"]) == 0
+    assert fake.calls[-1]["params"]["command"] == "echo hi | cat"
+    capsys.readouterr()
+
+    # Empty positional command after flags / `--`.
+    calls_before = len(fake.calls)
+    for missing in (
+        ["exec", "--"],
+        ["exec", "--shell"],
+        ["exec", "--shell", "--"],
+        ["job", "start"],
+        ["job", "start", "--argv"],
+        ["job", "start", "--shell"],
+    ):
+        assert cli.main(missing) == 1
+        assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+
+    # Argparse mutual exclusions between --argv, --shell, --stdin, --stdin-b64, --command-b64, --from-file.
+    for conflict in (
+        ["exec", "--argv", "--shell", "ls"],
+        ["exec", "--stdin", "--shell"],
+        ["exec", "--stdin-b64", "--shell"],
+        ["exec", "--stdin-b64", "--argv", "ls"],
+        ["exec", "--stdin-b64", "--stdin"],
+        ["exec", "--command-b64", _b64("ls"), "--shell"],
+        ["exec", "--command-b64", _b64("ls"), "--argv"],
+        ["exec", "--command-b64", _b64("ls"), "--stdin"],
+        ["exec", "--command-b64", _b64("ls"), "--stdin-b64"],
+        ["exec", "--command-b64", _b64("ls"), "--from-file", "x.sh"],
+        ["job", "start", "--argv", "--shell", "make"],
+        ["job", "start", "--stdin", "--shell"],
+        ["job", "start", "--command-b64", _b64("make"), "--shell"],
+        ["job", "start", "--command-b64", _b64("make"), "--stdin-b64"],
+    ):
+        assert cli.main(conflict) == 2
+        capsys.readouterr()
+    assert len(fake.calls) == calls_before
+
+
+def test_write_base64_sources(monkeypatch, capsys):
+    written = {
+        "path": "/srv/app/zh.txt",
+        "bytes_written": 12,
+        "sha256": SHA,
+        "atomic_method": "rename",
+    }
+    fake = FakeRequest(monkeypatch, {"write": written})
+
+    # Exact UTF-8 bytes without trailing newline, plus BOM and CRLF preserved verbatim (strip_bom=False).
+    exact_no_nl = "中文配置😀=1"
+    assert cli.main(["write", "zh.txt", "--content-b64", _b64(exact_no_nl)]) == 0
+    assert fake.calls[-1]["params"] == {
+        "rel_path": "zh.txt",
+        "content": exact_no_nl,
+        "create_only": False,
+    }
+    capsys.readouterr()
+
+    bom_crlf = "\ufeff第一行\r\n第二行"
+    wrapped_b64 = f"  {_b64(bom_crlf)[:8]}\r\n{_b64(bom_crlf)[8:]}  \r\n"
+    set_stdin(monkeypatch, wrapped_b64.encode("ascii"))
+    assert cli.main(["write", "zh.txt", "--stdin-b64", "--sha256", SHA]) == 0
+    assert fake.calls[-1]["params"] == {
+        "rel_path": "zh.txt",
+        "content": bom_crlf,
+        "expected_sha256": SHA,
+        "create_only": False,
+    }
+    capsys.readouterr()
+
+    # Empty Base64 (including whitespace-only stdin) writes an empty 0-byte file.
+    assert cli.main(["write", "empty.txt", "--content-b64", "", "--create-only"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "rel_path": "empty.txt",
+        "content": "",
+        "create_only": True,
+    }
+    set_stdin(monkeypatch, b"  \r\n\t ")
+    assert cli.main(["write", "empty.txt", "--stdin-b64"]) == 0
+    assert fake.calls[-1]["params"]["content"] == ""
+    capsys.readouterr()
+
+    # PowerShell 5.1 may prepend a UTF-8 BOM to piped stdin even for ASCII Base64.
+    set_stdin(monkeypatch, b"\xef\xbb\xbf" + _b64("中文BOM测试").encode("ascii") + b"\r\n")
+    assert cli.main(["write", "zh.txt", "--stdin-b64"]) == 0
+    assert fake.calls[-1]["params"]["content"] == "中文BOM测试"
+    capsys.readouterr()
+
+    # Invalid Base64, non-ASCII Base64, and invalid UTF-8 bytes fail cleanly with INVALID_ARGUMENT.
+    calls_before = len(fake.calls)
+    for bad_arg, expected_msg in (
+        ("abc", "--content-b64 must be valid Base64"),
+        ("ab!c", "--content-b64 must be valid Base64"),
+        ("====", "--content-b64 must be valid Base64"),
+        ("中文", "--content-b64 must be ASCII Base64"),
+        (_b64(b"\xff\xfe\x80"), "--content-b64 must decode to valid UTF-8 text"),
+    ):
+        assert cli.main(["write", "zh.txt", "--content-b64", bad_arg]) == 1
+        err = capsys.readouterr().err
+        assert "ERROR [INVALID_ARGUMENT]" in err and expected_msg in err
+
+    for bad_stdin, expected_msg in (
+        (b"abc\r\n", "stdin must be valid Base64"),
+        (b"ab$c", "stdin must be valid Base64"),
+        ("中文".encode(), "stdin must be ASCII Base64"),
+        (b"\xef\xbb\xbf\xef\xbb\xbfaGVsbG8=", "stdin must be ASCII Base64"),
+        (_b64(b"\xff\xfe\x80").encode("ascii"), "stdin must decode to valid UTF-8 text"),
+    ):
+        set_stdin(monkeypatch, bad_stdin)
+        assert cli.main(["write", "zh.txt", "--stdin-b64"]) == 1
+        err = capsys.readouterr().err
+        assert "ERROR [INVALID_ARGUMENT]" in err and expected_msg in err
+
+    # ASCII control chars treated as whitespace by str.split() (\x0b, \x0c, \x1c-\x1f) are rejected.
+    for ctrl in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f"):
+        for sample in (ctrl, f"aGVs{ctrl}bG8="):
+            assert cli.main(["write", "zh.txt", "--content-b64", sample]) == 1
+            err = capsys.readouterr().err
+            assert "ERROR [INVALID_ARGUMENT]" in err
+            assert "--content-b64 must be valid Base64" in err
+
+            set_stdin(monkeypatch, sample.encode("ascii"))
+            assert cli.main(["write", "zh.txt", "--stdin-b64"]) == 1
+            err = capsys.readouterr().err
+            assert "ERROR [INVALID_ARGUMENT]" in err
+            assert "stdin must be valid Base64" in err
+
+    # Mutual exclusions and dash-value normalization protection.
+    for bad_cli in (
+        ["write", "zh.txt", "--stdin", "--stdin-b64"],
+        ["write", "zh.txt", "--content", "a", "--content-b64", _b64("b")],
+        ["write", "zh.txt", "--stdin-b64", "--content-b64", _b64("b")],
+        ["write", "zh.txt", "--from-file", "f.txt", "--content-b64", _b64("b")],
+        ["write", "zh.txt", "--content", "--stdin-b64"],
+        ["write", "zh.txt", "--content", "--content-b64"],
+    ):
+        assert cli.main(bad_cli) == 2
+        capsys.readouterr()
+    assert len(fake.calls) == calls_before
+
+
+def test_patch_base64_sources(monkeypatch, capsys):
+    patched = {
+        "path": "/srv/app/a.py",
+        "bytes_written": 20,
+        "sha256": SHA,
+        "atomic_method": "posix_rename",
+        "diff": "--- a/a.py\n+++ b/a.py\n",
+        "diff_truncated": False,
+    }
+    fake = FakeRequest(monkeypatch, {"patch": patched})
+    edits = [{"old_text": "旧标题", "new_text": "新标题 — 中文"}, {"old_text": "x", "new_text": ""}]
+    json_with_bom = b"\xef\xbb\xbf" + json.dumps(edits, ensure_ascii=False).encode()
+
+    # --edits-b64 strips UTF-8 BOM and parses Chinese JSON edits.
+    assert (
+        cli.main(["patch", "a.py", "--sha256", SHA, "--edits-b64", _b64(json_with_bom)])
+        == 0
+    )
+    assert fake.calls[-1]["params"] == {
+        "rel_path": "a.py",
+        "edits": edits,
+        "expected_sha256": SHA,
+    }
+    capsys.readouterr()
+
+    # --stdin-b64 tolerates CRLF/whitespace in Base64 stream and strips UTF-8 BOM.
+    b64_text = _b64(json_with_bom)
+    set_stdin(monkeypatch, f"{b64_text[:12]}\r\n  {b64_text[12:]}\r\n".encode("ascii"))
+    assert cli.main(["patch", "a.py", "--sha256", SHA, "--stdin-b64"]) == 0
+    assert fake.calls[-1]["params"]["edits"] == edits
+    capsys.readouterr()
+
+    calls_before = len(fake.calls)
+    # Invalid Base64, non-ASCII Base64, invalid UTF-8, and invalid JSON (empty / non-array).
+    for bad_arg, expected_msg in (
+        ("not_b64!", "--edits-b64 must be valid Base64"),
+        ("中文", "--edits-b64 must be ASCII Base64"),
+        (_b64(b"\x80\xfe"), "--edits-b64 must decode to valid UTF-8 text"),
+        ("", "Edits must be a JSON array"),
+        (_b64("not json"), "Edits must be a JSON array"),
+        (_b64('{"old_text": "a", "new_text": "b"}'), "Edits must be a JSON array"),
+    ):
+        assert cli.main(["patch", "a.py", "--sha256", SHA, "--edits-b64", bad_arg]) == 1
+        err = capsys.readouterr().err
+        assert "ERROR [INVALID_ARGUMENT]" in err and expected_msg in err
+
+    for bad_stdin, expected_msg in (
+        (b"bad!", "stdin must be valid Base64"),
+        (b"bad=", "stdin must decode to valid UTF-8 text"),
+        ("中文".encode(), "stdin must be ASCII Base64"),
+        (b"", "Edits must be a JSON array"),
+    ):
+        set_stdin(monkeypatch, bad_stdin)
+        assert cli.main(["patch", "a.py", "--sha256", SHA, "--stdin-b64"]) == 1
+        err = capsys.readouterr().err
+        assert "ERROR [INVALID_ARGUMENT]" in err and expected_msg in err
+
+    # Reject --new / --delete when --stdin-b64 or --edits-b64 is used.
+    for bad_combo, expected_msg in (
+        (
+            ["patch", "a.py", "--sha256", SHA, "--edits-b64", _b64("[]"), "--new", "y"],
+            "--new requires --old",
+        ),
+        (
+            ["patch", "a.py", "--sha256", SHA, "--edits-b64", _b64("[]"), "--delete"],
+            "--delete requires --old",
+        ),
+        (
+            ["patch", "a.py", "--sha256", SHA, "--stdin-b64", "--new", "y"],
+            "--new requires --old",
+        ),
+        (
+            ["patch", "a.py", "--sha256", SHA, "--stdin-b64", "--delete"],
+            "--delete requires --old",
+        ),
+    ):
+        set_stdin(monkeypatch, _b64("[]").encode("ascii"))
+        assert cli.main(bad_combo) == 1
+        assert expected_msg in capsys.readouterr().err
+
+    # Mutual exclusions and dash-value normalization protection.
+    for bad_cli in (
+        ["patch", "a.py", "--sha256", SHA, "--stdin", "--stdin-b64"],
+        ["patch", "a.py", "--sha256", SHA, "--edits-file", "e.json", "--edits-b64", _b64("[]")],
+        ["patch", "a.py", "--sha256", SHA, "--old", "a", "--edits-b64", _b64("[]")],
+        ["patch", "a.py", "--sha256", SHA, "--stdin-b64", "--edits-b64", _b64("[]")],
+        ["patch", "a.py", "--sha256", SHA, "--old", "--stdin-b64"],
+        ["patch", "a.py", "--sha256", SHA, "--old", "--edits-b64"],
+    ):
+        assert cli.main(bad_cli) == 2
+        capsys.readouterr()
+    assert len(fake.calls) == calls_before
+
+
+def test_exec_and_job_start_base64_sources(monkeypatch, capsys):
+    job_id = "e" * 32
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "exec": {
+                "stdout": "完成\n",
+                "stderr": "",
+                "exit_code": 0,
+                "process_state": "exited",
+                "duration_ms": 3,
+                "timed_out": False,
+            },
+            "job_start": {"job_id": job_id, "state": "running", "cwd": "/srv/app"},
+        },
+    )
+    raw_script = "\ufeffset -eu\r\necho '中文部署脚本'\r\nprintf 'ok\\n'\r\n"
+    expected_script = "set -eu\necho '中文部署脚本'\nprintf 'ok\\n'\n"
+    script_b64 = _b64(raw_script)
+    wrapped_b64 = f"{script_b64[:16]}\r\n{script_b64[16:]}\r\n"
+
+    assert cli.main(["exec", "--command-b64", wrapped_b64, "--cwd", "sub"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "command": expected_script,
+        "cwd": "sub",
+        "timeout": 30,
+    }
+    assert capsys.readouterr().out == "完成\n"
+
+    set_stdin(monkeypatch, wrapped_b64.encode("ascii"))
+    assert cli.main(["exec", "--stdin-b64"]) == 0
+    assert fake.calls[-1]["params"]["command"] == expected_script
+    capsys.readouterr()
+
+    assert cli.main(["job", "start", "--command-b64", wrapped_b64, "--cwd", "sub"]) == 0
+    assert fake.calls[-1]["params"] == {"command": expected_script, "cwd": "sub"}
+    assert f"job_id={job_id}" in capsys.readouterr().out
+
+    set_stdin(monkeypatch, wrapped_b64.encode("ascii"))
+    assert cli.main(["job", "start", "--stdin-b64"]) == 0
+    assert fake.calls[-1]["params"] == {"command": expected_script, "cwd": "."}
+    capsys.readouterr()
+
+    calls_before = len(fake.calls)
+    # Conflict with positional words / `--` separator and invalid Base64 inputs.
+    for bad in (
+        ["exec", "--command-b64", script_b64, "echo", "hi"],
+        ["exec", "--command-b64", script_b64, "--", "echo", "hi"],
+        ["exec", "--command-b64", script_b64, "--"],
+        ["exec", "--stdin-b64", "ls"],
+        ["exec", "--stdin-b64", "--", "ls"],
+        ["job", "start", "--command-b64", script_b64, "make"],
+        ["job", "start", "--stdin-b64", "--", "make"],
+        ["exec", "--command-b64", "not-valid-b64"],
+        ["exec", "--command-b64", "中文"],
+        ["exec", "--command-b64", _b64(b"\xff\xfe")],
+        ["job", "start", "--command-b64", "not-valid-b64"],
+    ):
+        set_stdin(monkeypatch, script_b64.encode("ascii"))
+        assert cli.main(bad) == 1
+        assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+
+    set_stdin(monkeypatch, "中文".encode())
+    assert cli.main(["exec", "--stdin-b64"]) == 1
+    assert "stdin must be ASCII Base64" in capsys.readouterr().err
+
+    set_stdin(monkeypatch, b"bad===")
+    assert cli.main(["job", "start", "--stdin-b64"]) == 1
+    assert "stdin must be valid Base64" in capsys.readouterr().err
+    assert len(fake.calls) == calls_before
+
+
+def test_print_exec_flushes_stdout_before_stderr(monkeypatch):
+    events: list[tuple[str, str]] = []
+
+    class SpyStream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def write(self, text: str) -> int:
+            events.append((f"{self.name}.write", text))
+            return len(text)
+
+        def flush(self) -> None:
+            events.append((f"{self.name}.flush", ""))
+
+    out_spy = SpyStream("stdout")
+    err_spy = SpyStream("stderr")
+    monkeypatch.setattr(sys, "stdout", out_spy)
+    monkeypatch.setattr(sys, "stderr", err_spy)
+
+    FakeRequest(
+        monkeypatch,
+        {
+            "exec": {
+                "stdout": "out-line\n",
+                "stderr": "err-line\n",
+                "exit_code": 0,
+                "process_state": "exited",
+                "duration_ms": 5,
+                "timed_out": False,
+            }
+        },
+    )
+    assert cli.main(["exec", "cmd"]) == 0
+    names = [name for name, _ in events]
+    stdout_write_idx = names.index("stdout.write")
+    stdout_flush_idx = names.index("stdout.flush")
+    stderr_write_idx = names.index("stderr.write")
+    assert stdout_write_idx < stdout_flush_idx < stderr_write_idx
+    assert "".join(text for name, text in events if name == "stdout.write") == "out-line\n"
+    assert "".join(text for name, text in events if name == "stderr.write") == "err-line\n"
+
+
+def test_exec_merge_stderr_cli(monkeypatch, capsys):
+    merged_result = {
+        "stdout": "1:out\n2:err\n3:out\n",
+        "stderr": "",
+        "exit_code": 0,
+        "process_state": "exited",
+        "duration_ms": 4,
+        "timed_out": False,
+    }
+    fake = FakeRequest(monkeypatch, {"exec": lambda _params: dict(merged_result)})
+
+    # Omitted when flag is not passed (preserves backward compatibility).
+    assert cli.main(["exec", "echo hi"]) == 0
+    assert fake.calls[-1]["params"] == {"command": "echo hi", "cwd": ".", "timeout": 30}
+    assert "merge_stderr" not in fake.calls[-1]["params"]
+    capsys.readouterr()
+
+    # Passed as merge_stderr=True when --merge-stderr is set.
+    assert cli.main(["exec", "--merge-stderr", "echo hi; echo err >&2"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "command": "echo hi; echo err >&2",
+        "cwd": ".",
+        "timeout": 30,
+        "merge_stderr": True,
+    }
+    captured = capsys.readouterr()
+    assert captured.out == "1:out\n2:err\n3:out\n"
+    assert captured.err == ""
+
+    # Works with --json as well.
+    assert cli.main(["exec", "--merge-stderr", "--json", "--", "sh", "-c", "id"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "command": "sh -c id",
+        "cwd": ".",
+        "timeout": 30,
+        "merge_stderr": True,
+    }
+    assert json.loads(capsys.readouterr().out) == merged_result
+
+
+def test_help_documents_remote_project_root_and_absolute_paths(capsys):
+    for help_argv in (
+        ["ls", "--help"],
+        ["read", "--help"],
+        ["write", "--help"],
+        ["patch", "--help"],
+        ["pull", "--help"],
+        ["push", "--help"],
+        ["exec", "--help"],
+        ["job", "start", "--help"],
+        ["sudo", "--help"],
+    ):
+        assert cli.main(help_argv) == 0
+        text = capsys.readouterr().out
+        assert "REMOTE_PROJECT_ROOT" in text
+        assert "absolute POSIX path" in text
+
+    assert cli.main(["exec", "--help"]) == 0
+    exec_help = capsys.readouterr().out
+    for flag in ("--merge-stderr", "--shell", "--argv", "--stdin-b64", "--command-b64"):
+        assert flag in exec_help

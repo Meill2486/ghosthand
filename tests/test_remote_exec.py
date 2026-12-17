@@ -54,8 +54,9 @@ async def test_exec_captures_independent_streams_and_quotes_cwd(
     assert result["request_id"]
     assert result["target"] == "developer@example.com:22"
     command = connection.create_process.call_args.args[0]
+    q_cwd = shlex.quote(f"{remote_root}/{cwd}")
     assert command.startswith(
-        f"cd -P {shlex.quote(f'{remote_root}/{cwd}')} || exit; exec setsid --wait "
+        f'cd -P {q_cwd} && [ "$PWD" = {q_cwd} ] || exit 125; exec setsid --wait '
     )
     assert shlex.split(command)[-1] == "work; more"
     running.stdin.write.assert_called_once_with("start\n")
@@ -1268,7 +1269,9 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
     )
     dir_res = await project.ssh_search("timeout", "/var/log")
     dir_outer_cmd = connection.create_process.call_args.args[0]
-    assert dir_outer_cmd.startswith("cd -P /var/log || exit; exec setsid --wait ")
+    assert dir_outer_cmd.startswith(
+        'cd -P /var/log && [ "$PWD" = /var/log ] || exit 125; exec setsid --wait '
+    )
     dir_inner_cmd = shlex.split(dir_outer_cmd)[-1]
     assert (
         "rg --no-config --color=never --null -n -H -F --no-require-git -- timeout ."
@@ -1279,17 +1282,22 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
         {"path": "/var/log/nginx/error.log", "line": 5, "text": "timeout"}
     ]
 
-    # Single regular file inside hidden readonly parent: cwd is /etc/.secret_conf, --hidden enabled, returns exact resolved path.
+    # Single regular file inside hidden readonly parent: cwd is /etc/.secret_conf, probes --max-depth 1 --files -0 ., returns exact resolved path.
     sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
     connection.create_process.return_value = process("./app.conf\x003:token_ref\n")
     file_res = await project.ssh_search("token_ref", "/etc/.secret_conf/app.conf")
     file_outer_cmd = connection.create_process.call_args.args[0]
     assert file_outer_cmd.startswith(
-        "cd -P /etc/.secret_conf || exit; exec setsid --wait "
+        'cd -P /etc/.secret_conf && [ "$PWD" = /etc/.secret_conf ] || exit 125; exec setsid --wait '
     )
     file_inner_cmd = shlex.split(file_outer_cmd)[-1]
     assert (
-        "rg --no-config --color=never --null -n -H -F --no-require-git --hidden -g '!.git/' -- token_ref ./app.conf"
+        "rg --no-config --no-require-git --hidden -g '!.git/' --max-depth 1 --files -0 ."
+        in file_inner_cmd
+    )
+    assert "GHOSTHAND_SCOPE=./app.conf awk " in file_inner_cmd
+    assert (
+        '"1 0") rg --no-config --color=never --null -n -H -F -- token_ref ./app.conf ;; '
         in file_inner_cmd
     )
     assert "-- ':(literal)app.conf'" in file_inner_cmd
@@ -1298,7 +1306,7 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
         {"path": "/etc/.secret_conf/app.conf", "line": 3, "text": "token_ref"}
     ]
 
-    # Single readonly file excluded by glob emits `false` for rg and exclude pathspec for git grep.
+    # Single readonly file with glob passes the glob into the --max-depth 1 --files -0 . probe and emits exclude pathspec for git grep.
     connection.create_process.side_effect = [process(exit_code=1)]
     excluded_res = await project.ssh_search(
         "token_ref",
@@ -1309,7 +1317,11 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
     )
     assert excluded_res["matches"] == []
     excl_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "{ false; echo $? >&4; }" in excl_cmd
+    assert (
+        "rg --no-config --no-require-git --hidden -g '*.log' -g '!.git/' --max-depth 1 --files -0 ."
+        in excl_cmd
+    )
+    assert "GHOSTHAND_SCOPE=./app.conf awk " in excl_cmd
     assert "':(literal,exclude)app.conf'" in excl_cmd
 
     # Readonly directory search forwards regex, ignore_case, and globs to both rg and git grep.
@@ -2254,3 +2266,145 @@ async def test_search_brace_negative_glob_consistent_across_root_dir_and_file(
         )
         assert guide_res["exit_code"] == 0
         assert [m["path"] for m in guide_res["matches"]] == ["docs/guide.md"]
+
+
+async def test_exec_and_search_unrestricted_absolute_and_writable_roots(
+    remote, process
+):
+    from dataclasses import replace
+
+    project, _, connection, sftp = remote
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+
+    # Default unrestricted mode allows explicit absolute cwd in exec and absolute sub_path in search.
+    exec_res = await project.ssh_exec("pwd", cwd="/var/tmp")
+    assert exec_res["cwd"] == "/var/tmp"
+    assert connection.create_process.call_args.args[0].startswith(
+        'cd -P /var/tmp && [ "$PWD" = /var/tmp ] || exit 125; '
+    )
+
+    connection.create_process.side_effect = lambda *_a, **_kw: process(
+        "./nginx.conf\x001:server\n"
+    )
+    search_res = await project.ssh_search("server", "/etc/nginx")
+    assert search_res["path"] == "/etc/nginx"
+    assert search_res["matches"] == [
+        {"path": "/etc/nginx/nginx.conf", "line": 1, "text": "server"}
+    ]
+
+    # writable_roots auto-enables restricted mode: exec allows writable_roots, blocks readonly_roots & outside;
+    # search allows both readonly_roots and writable_roots, blocks outside.
+    project.settings = replace(
+        project.settings,
+        readonly_roots=(PurePosixPath("/var/log"),),
+        writable_roots=(PurePosixPath("/var/app"),),
+    )
+    ok_exec = await project.ssh_exec("pwd", cwd="/var/app/sub")
+    assert ok_exec["cwd"] == "/var/app/sub"
+    for blocked_cwd in ("/var/log", "/etc"):
+        with pytest.raises(GhosthandError) as err:
+            await project.ssh_exec("pwd", cwd=blocked_cwd)
+        assert err.value.error_code == "PATH_OUTSIDE_ROOT"
+
+    for allowed_search in ("/var/log", "/var/app"):
+        res = await project.ssh_search("server", allowed_search)
+        assert res["path"] == allowed_search
+    with pytest.raises(GhosthandError) as outside_search:
+        await project.ssh_search("server", "/etc")
+    assert outside_search.value.error_code == "PATH_OUTSIDE_ROOT"
+
+
+async def test_exec_merge_stderr_wrapper_and_validation(remote, process):
+    project, connect, connection, _ = remote
+    connection.create_process.side_effect = lambda *_a, **_kw: process("out\n", "", 0)
+
+    # Default merge_stderr=False omits 2>&1 redirection in the wrapper.
+    await project.ssh_exec("echo hi")
+    default_cmd = connection.create_process.call_args.args[0]
+    default_wrapper = shlex.split(default_cmd)[-3]
+    assert 'printf "%s\\n" "$$" >&2;' in default_wrapper
+    assert default_wrapper.endswith('exec "${SHELL:-/bin/sh}" -c "$1"')
+    assert "2>&1" not in default_wrapper
+
+    # merge_stderr=True appends 2>&1 AFTER the PGID handshake.
+    await project.ssh_exec("echo hi", merge_stderr=True)
+    merged_cmd = connection.create_process.call_args.args[0]
+    merged_wrapper = shlex.split(merged_cmd)[-3]
+    assert 'printf "%s\\n" "$$" >&2;' in merged_wrapper
+    assert merged_wrapper.endswith('exec "${SHELL:-/bin/sh}" -c "$1" 2>&1')
+
+    # Non-bool merge_stderr rejected before connecting.
+    connect.reset_mock()
+    with pytest.raises(GhosthandError) as bad_err:
+        await project.ssh_exec("echo hi", merge_stderr=cast(bool, "true"))
+    assert bad_err.value.error_code == "INVALID_ARGUMENT"
+
+
+async def test_exec_merge_stderr_chronological_linux_shell(linux_shell):
+    spawn, cwd = linux_shell
+    project = SSHProject(Settings("local", "test", PurePosixPath(cwd), "unused"))
+    command = "printf 'out1\\n'; printf 'err1\\n' >&2; printf 'out2\\n'"
+    result = await run_command(
+        project,
+        shell_connection(spawn),
+        command,
+        PurePosixPath(cwd),
+        timeout=10,
+        merge_stderr=True,
+    )
+    assert result["exit_code"] == 0
+    assert result["stdout"] == "out1\nerr1\nout2\n"
+    assert result["stderr"] == ""
+
+
+async def test_run_command_pwd_toctou_check_rejects_symlink_swap(linux_shell):
+    spawn, cwd = linux_shell
+    setup = await spawn("mkdir -p real_dir && ln -s real_dir swap_link")
+    await setup.communicate()
+    assert setup.returncode == 0
+
+    project = SSHProject(Settings("local", "test", PurePosixPath(cwd), "unused"))
+    with pytest.raises(GhosthandError) as err:
+        await run_command(
+            project,
+            shell_connection(spawn),
+            "pwd",
+            PurePosixPath(cwd) / "swap_link",
+            timeout=10,
+        )
+    assert err.value.error_code == "EXEC_START_FAILED"
+
+
+async def test_search_absolute_single_file_honors_gitignore_probe(remote, linux_shell):
+    spawn, cwd = linux_shell
+    check_rg = await spawn("command -v rg >/dev/null 2>&1")
+    await check_rg.communicate()
+    if check_rg.returncode != 0:
+        pytest.skip("ripgrep (rg) is not installed in linux_shell")
+
+    setup = await spawn(
+        "mkdir -p ext && printf 'ignored.log\\n' > ext/.gitignore "
+        "&& printf 'probe_needle\\n' > ext/ignored.log "
+        "&& printf 'probe_needle\\n' > ext/kept.log"
+    )
+    await setup.communicate()
+    assert setup.returncode == 0
+
+    ext_dir = PurePosixPath(cwd) / "ext"
+    ignored_file = ext_dir / "ignored.log"
+    kept_file = ext_dir / "kept.log"
+
+    project, _, connection, sftp = remote
+    local = shell_connection(spawn)
+    connection.create_process.side_effect = local.create_process
+    sftp.realpath.side_effect = lambda p: p
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+
+    ignored_res = await project.ssh_search("probe_needle", str(ignored_file))
+    assert ignored_res["matches"] == []
+    assert ignored_res["exit_code"] == 1
+
+    kept_res = await project.ssh_search("probe_needle", str(kept_file))
+    assert kept_res["matches"] == [
+        {"path": str(kept_file), "line": 1, "text": "probe_needle"}
+    ]

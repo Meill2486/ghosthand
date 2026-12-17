@@ -143,11 +143,15 @@ def _stat_info(st: os.stat_result) -> dict[str, Any]:
         kind = _TYPE_SYMLINK
     else:
         kind = _TYPE_UNKNOWN
-    return {
+    info: dict[str, Any] = {
         "type": kind,
         "size": st.st_size,
         "permissions": stat.S_IMODE(mode),
     }
+    if os.name != "nt":
+        info["uid"] = st.st_uid
+        info["gid"] = st.st_gid
+    return info
 
 
 def _load_renameat2() -> Any:
@@ -273,6 +277,7 @@ def main() -> None:
     clean_path = _build_clean_path(mounts)
     renameat2 = _load_renameat2()
     handles: dict[int, int] = {}
+    handle_paths: dict[int, str] = {}
     next_fh = 1
     # Required when Windows unit tests invoke wsl_fs.py directly without CRLF translation.
     binary_flag = getattr(os, "O_BINARY", 0)
@@ -361,6 +366,7 @@ def main() -> None:
                     fh = next_fh
                     next_fh += 1
                     handles[fh] = fd
+                    handle_paths[fh] = req["path"]
                     _write_frame(stdout, {"ok": True, "fh": fh})
                 elif op == "read":
                     fd = handles[int(req["fh"])]
@@ -395,9 +401,56 @@ def main() -> None:
                         written += step
                     _write_frame(stdout, {"ok": True, "written": written})
                 elif op == "close_fh":
-                    fd = handles.pop(int(req["fh"]), None)
+                    fh = int(req["fh"])
+                    fd = handles.pop(fh, None)
+                    handle_paths.pop(fh, None)
                     if fd is not None:
                         os.close(fd)
+                    _write_frame(stdout, {"ok": True})
+                elif op == "fchmod":
+                    fchmod_fn = getattr(os, "fchmod", None)
+                    if fchmod_fn is None:
+                        raise NotImplementedError("fchmod is not supported")
+                    raw_mode = req["mode"]
+                    if isinstance(raw_mode, bool):
+                        raise ValueError("mode must be an integer")
+                    fh = int(req["fh"])
+                    fd = handles[fh]
+                    try:
+                        fchmod_fn(fd, int(raw_mode))
+                    except OSError as exc:
+                        handle_path = handle_paths.get(fh)
+                        if exc.errno in (errno.EOPNOTSUPP, errno.ENOSYS) or (
+                            exc.errno == errno.EPERM
+                            and handle_path is not None
+                            and _under_mounts(os.path.realpath(handle_path), mounts)
+                        ):
+                            raise NotImplementedError("fchmod unsupported") from exc
+                        raise
+                    _write_frame(stdout, {"ok": True})
+                elif op == "fchown":
+                    fchown_fn = getattr(os, "fchown", None)
+                    if fchown_fn is None:
+                        raise NotImplementedError("fchown is not supported")
+                    raw_uid = req.get("uid")
+                    raw_gid = req.get("gid")
+                    if isinstance(raw_uid, bool) or isinstance(raw_gid, bool):
+                        raise ValueError("uid and gid must be integers or null")
+                    uid = -1 if raw_uid is None else int(raw_uid)
+                    gid = -1 if raw_gid is None else int(raw_gid)
+                    fh = int(req["fh"])
+                    fd = handles[fh]
+                    try:
+                        fchown_fn(fd, uid, gid)
+                    except OSError as exc:
+                        handle_path = handle_paths.get(fh)
+                        if exc.errno in (errno.EOPNOTSUPP, errno.ENOSYS) or (
+                            exc.errno == errno.EPERM
+                            and handle_path is not None
+                            and _under_mounts(os.path.realpath(handle_path), mounts)
+                        ):
+                            raise NotImplementedError("fchown unsupported") from exc
+                        raise
                     _write_frame(stdout, {"ok": True})
                 elif op == "chmod":
                     path = req["path"]
@@ -410,6 +463,27 @@ def main() -> None:
                             and _under_mounts(os.path.realpath(path), mounts)
                         ):
                             raise NotImplementedError("chmod unsupported") from exc
+                        raise
+                    _write_frame(stdout, {"ok": True})
+                elif op == "chown":
+                    chown_fn = getattr(os, "chown", None)
+                    if chown_fn is None:
+                        raise NotImplementedError("chown is not supported")
+                    raw_uid = req.get("uid")
+                    raw_gid = req.get("gid")
+                    if isinstance(raw_uid, bool) or isinstance(raw_gid, bool):
+                        raise ValueError("uid and gid must be integers or null")
+                    uid = -1 if raw_uid is None else int(raw_uid)
+                    gid = -1 if raw_gid is None else int(raw_gid)
+                    path = req["path"]
+                    try:
+                        chown_fn(path, uid, gid)
+                    except OSError as exc:
+                        if exc.errno in (errno.EOPNOTSUPP, errno.ENOSYS) or (
+                            exc.errno == errno.EPERM
+                            and _under_mounts(os.path.realpath(path), mounts)
+                        ):
+                            raise NotImplementedError("chown unsupported") from exc
                         raise
                     _write_frame(stdout, {"ok": True})
                 elif op == "link":
@@ -446,6 +520,7 @@ def main() -> None:
             with suppress(OSError):
                 os.close(fd)
         handles.clear()
+        handle_paths.clear()
 
 
 if __name__ == "__main__":

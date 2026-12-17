@@ -401,3 +401,131 @@ def test_invalid_readonly_roots_rejected(project_env, monkeypatch, raw):
     assert error.value.error_code == "CONFIG_INVALID"
     assert "SSH_READONLY_ROOTS" in str(error.value)
     assert "private" not in json.dumps(error.value.payload())
+
+
+def test_writable_roots_restrict_to_root_and_properties(project_env, monkeypatch):
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+
+    default = Settings.from_env()
+    assert default.writable_roots == ()
+    assert default.restrict_to_root is False
+    assert default.effective_restrict_to_root is False
+    assert default.all_read_roots == ()
+
+    # Precedence for SSH_WRITABLE_ROOTS across .env, .ghosthand.env, and process env.
+    (project_env / ".env").write_text(
+        'SSH_WRITABLE_ROOTS=\'["/var/app", "/opt/data/"]\'\n',
+        encoding="utf-8",
+    )
+    from_dotenv = Settings.from_env()
+    assert from_dotenv.writable_roots == (
+        PurePosixPath("/var/app"),
+        PurePosixPath("/opt/data"),
+    )
+    assert from_dotenv.restrict_to_root is False
+    assert from_dotenv.effective_restrict_to_root is True
+    assert from_dotenv.all_read_roots == from_dotenv.writable_roots
+
+    (project_env / ".ghosthand.env").write_text(
+        "SSH_WRITABLE_ROOTS=\n",
+        encoding="utf-8",
+    )
+    cleared = Settings.from_env()
+    assert cleared.writable_roots == ()
+    assert cleared.effective_restrict_to_root is False
+
+    monkeypatch.setenv("SSH_READONLY_ROOTS", '["/var/log"]')
+    monkeypatch.setenv("SSH_WRITABLE_ROOTS", '["/srv/deploy"]')
+    combined = Settings.from_env()
+    assert combined.effective_restrict_to_root is True
+    assert combined.all_read_roots == (
+        PurePosixPath("/var/log"),
+        PurePosixPath("/srv/deploy"),
+    )
+
+    # Explicit SSH_RESTRICT_TO_ROOT values in SSH and WSL modes.
+    monkeypatch.delenv("SSH_READONLY_ROOTS")
+    monkeypatch.delenv("SSH_WRITABLE_ROOTS")
+    for raw in ("1", "true", "TRUE", "yes", "on", " True "):
+        monkeypatch.setenv("SSH_RESTRICT_TO_ROOT", raw)
+        cfg = Settings.from_env()
+        assert cfg.restrict_to_root is True
+        assert cfg.effective_restrict_to_root is True
+
+    for raw in ("0", "false", "FALSE", "no", "off", ""):
+        monkeypatch.setenv("SSH_RESTRICT_TO_ROOT", raw)
+        cfg = Settings.from_env()
+        assert cfg.restrict_to_root is False
+        assert cfg.effective_restrict_to_root is False
+
+    # WSL branch propagates writable_roots and restrict_to_root.
+    monkeypatch.delenv("SSH_HOST")
+    monkeypatch.delenv("SSH_USER")
+    monkeypatch.setenv("WSL_DISTRO", "Ubuntu-22.04")
+    monkeypatch.setenv("SSH_WRITABLE_ROOTS", '["/opt/wsl-write"]')
+    monkeypatch.setenv("SSH_RESTRICT_TO_ROOT", "1")
+    wsl_cfg = Settings.from_env()
+    assert wsl_cfg.is_wsl
+    assert wsl_cfg.writable_roots == (PurePosixPath("/opt/wsl-write"),)
+    assert wsl_cfg.restrict_to_root is True
+    assert wsl_cfg.effective_restrict_to_root is True
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not-json[",
+        '"/private/dir"',
+        '["/var/app", 123]',
+        '[""]',
+        '["private/relative"]',
+        '["/var/app/../private"]',
+        '["/private\\\\dir"]',
+        '["/private\\u0000dir"]',
+    ],
+)
+def test_invalid_writable_roots_rejected(project_env, monkeypatch, raw):
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    monkeypatch.setenv("SSH_WRITABLE_ROOTS", raw)
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"
+    assert "SSH_WRITABLE_ROOTS" in str(error.value)
+    assert "private" not in json.dumps(error.value.payload())
+
+
+@pytest.mark.parametrize("raw", ["maybe", "2", "truthy"])
+def test_invalid_restrict_to_root_rejected(project_env, monkeypatch, raw):
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    monkeypatch.setenv("SSH_RESTRICT_TO_ROOT", raw)
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"
+    assert "SSH_RESTRICT_TO_ROOT" in str(error.value)
+
+
+@pytest.mark.parametrize("false_raw", ["0", "false", "no", "off"])
+@pytest.mark.parametrize(
+    "allowlist_var", ["SSH_READONLY_ROOTS", "SSH_WRITABLE_ROOTS"]
+)
+def test_restrict_to_root_false_contradicts_allowlists(
+    project_env, monkeypatch, false_raw, allowlist_var
+):
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    monkeypatch.setenv("SSH_RESTRICT_TO_ROOT", false_raw)
+    monkeypatch.setenv(allowlist_var, '["/var/log"]')
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"
+    assert (
+        "SSH_RESTRICT_TO_ROOT=0 cannot be combined with SSH_READONLY_ROOTS or SSH_WRITABLE_ROOTS"
+        in str(error.value)
+    )

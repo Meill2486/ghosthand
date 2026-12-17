@@ -7,6 +7,8 @@ other modules (`daemon`, `init`, `install`, `skill`, `update`) are imported lazi
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import io
 import json
 import shlex
@@ -18,6 +20,7 @@ from typing import Any, TextIO
 
 from .ipc import ClientError, request
 
+_B64_WS = str.maketrans("", "", " \t\r\n")
 _TARGET_ERROR_CODES = frozenset(
     {"CONNECTION_FAILED", "AUTH_FAILED", "HOST_KEY_FAILED", "TIMEOUT"}
 )
@@ -52,8 +55,10 @@ _VALUE_OPTIONS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
                 "--project-dir",
                 "--json",
                 "--stdin",
+                "--stdin-b64",
                 "--from-file",
                 "--content",
+                "--content-b64",
                 "--sha256",
                 "--create-only",
             }
@@ -70,7 +75,9 @@ _VALUE_OPTIONS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
                 "--json",
                 "--sha256",
                 "--stdin",
+                "--stdin-b64",
                 "--edits-file",
+                "--edits-b64",
                 "--old",
                 "--new",
                 "--delete",
@@ -139,6 +146,33 @@ def _read_stdin_text() -> str:
         raise ClientError("INVALID_ARGUMENT", "stdin must be UTF-8 text") from None
 
 
+def _decode_b64_utf8(raw: str, *, source: str, strip_bom: bool = False) -> str:
+    if not raw.isascii():
+        raise ClientError("INVALID_ARGUMENT", f"{source} must be ASCII Base64")
+    # Strip only standard Base64 layout whitespace so ASCII control separators fail validation.
+    compact = raw.translate(_B64_WS)
+    try:
+        decoded = base64.b64decode(compact.encode("ascii"), validate=True)
+    except (ValueError, binascii.Error):
+        raise ClientError("INVALID_ARGUMENT", f"{source} must be valid Base64") from None
+    try:
+        return decoded.decode("utf-8-sig" if strip_bom else "utf-8")
+    except UnicodeDecodeError:
+        raise ClientError(
+            "INVALID_ARGUMENT", f"{source} must decode to valid UTF-8 text"
+        ) from None
+
+
+def _read_stdin_b64(*, strip_bom: bool = False) -> str:
+    # PowerShell may prepend a UTF-8 BOM even when piping ASCII Base64 to native commands.
+    data = sys.stdin.buffer.read().removeprefix(b"\xef\xbb\xbf")
+    try:
+        raw = data.decode("ascii")
+    except UnicodeDecodeError:
+        raise ClientError("INVALID_ARGUMENT", "stdin must be ASCII Base64") from None
+    return _decode_b64_utf8(raw, source="stdin", strip_bom=strip_bom)
+
+
 def _read_local_text(path: str, *, strip_bom: bool = False) -> str:
     try:
         data = Path(path).read_bytes()
@@ -155,25 +189,37 @@ def _read_local_text(path: str, *, strip_bom: bool = False) -> str:
 
 
 def _command_text(args: argparse.Namespace) -> str:
-    words = list(args.command)
-    if words[:1] == ["--"]:
-        words = words[1:]
+    raw_words = list(args.command)
+    words = raw_words[1:] if raw_words[:1] == ["--"] else raw_words
+    stdin_b64 = bool(getattr(args, "stdin_b64", False))
+    command_b64 = getattr(args, "command_b64", None)
     from_file = getattr(args, "from_file", None)
-    has_source = bool(args.stdin or from_file is not None)
-    if has_source == bool(words):
+    has_source = bool(
+        args.stdin or stdin_b64 or command_b64 is not None or from_file is not None
+    )
+    if (has_source and raw_words) or (not has_source and not words):
         raise ClientError(
             "INVALID_ARGUMENT",
-            "Provide the shell command either as arguments, via --stdin, or via --from-file/--script-file",
+            "Provide the shell command either as arguments, via --stdin/--stdin-b64, via --command-b64, or via --from-file/--script-file",
         )
     if args.stdin:
         # PowerShell terminates piped lines with CRLF; a trailing CR breaks POSIX shell parsing.
         return _read_stdin_text().replace("\r\n", "\n")
+    if stdin_b64:
+        return _read_stdin_b64(strip_bom=True).replace("\r\n", "\n")
+    if command_b64 is not None:
+        return _decode_b64_utf8(
+            command_b64, source="--command-b64", strip_bom=True
+        ).replace("\r\n", "\n")
     if from_file is not None:
         return _read_local_text(from_file, strip_bom=True).replace("\r\n", "\n")
     if getattr(args, "argv", False):
         return shlex.join(words)
-    # Words are joined with spaces like ssh does; quote the command, use --argv, or use --stdin.
-    return " ".join(words)
+    if getattr(args, "shell", False):
+        return " ".join(words)
+    if len(words) == 1:
+        return words[0]
+    return shlex.join(words)
 
 
 def _exit_code(result: dict[str, Any]) -> int:
@@ -187,6 +233,7 @@ def _exit_code(result: dict[str, Any]) -> int:
 def _print_exec(result: dict[str, Any]) -> None:
     stdout = result.get("stdout") or ""
     sys.stdout.write(stdout)
+    sys.stdout.flush()
     if result.get("stderr"):
         _write_text(result["stderr"], stream=sys.stderr)
     notes: list[str] = []
@@ -385,8 +432,12 @@ def _print_update(result: dict[str, Any]) -> None:
 def _cmd_write(args: argparse.Namespace) -> int:
     if args.stdin:
         content = _read_stdin_text()
+    elif args.stdin_b64:
+        content = _read_stdin_b64()
     elif args.from_file is not None:
         content = _read_local_text(args.from_file)
+    elif args.content_b64 is not None:
+        content = _decode_b64_utf8(args.content_b64, source="--content-b64")
     else:
         content = args.content
     result = _call(
@@ -418,11 +469,16 @@ def _cmd_patch(args: argparse.Namespace) -> int:
             raise ClientError("INVALID_ARGUMENT", "--new requires --old")
         if args.delete:
             raise ClientError("INVALID_ARGUMENT", "--delete requires --old")
-        text = (
-            _read_stdin_text()
-            if args.stdin
-            else _read_local_text(args.edits_file, strip_bom=True)
-        )
+        if args.stdin:
+            text = _read_stdin_text()
+        elif args.stdin_b64:
+            text = _read_stdin_b64(strip_bom=True)
+        elif args.edits_b64 is not None:
+            text = _decode_b64_utf8(
+                args.edits_b64, source="--edits-b64", strip_bom=True
+            )
+        else:
+            text = _read_local_text(args.edits_file, strip_bom=True)
         try:
             edits = json.loads(text)
         except ValueError:
@@ -505,6 +561,7 @@ def _cmd_exec(args: argparse.Namespace) -> int:
         cwd=args.cwd,
         timeout=args.timeout,
         max_output_chars=args.max_output_chars,
+        merge_stderr=True if args.merge_stderr else None,
     )
     if _wants_json(args):
         _print_json(result)
@@ -826,6 +883,26 @@ def _cmd_skill(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_config(args: argparse.Namespace) -> int:
+    from . import install
+
+    if args.config_command == "path":
+        info = install.config_path_info()
+        if _wants_json(args):
+            _print_json(info)
+        else:
+            print(info["path"])
+        return 0
+    result = install.open_user_config()
+    if _wants_json(args):
+        _print_json(result)
+        return 0
+    if result.get("created"):
+        print(f"Created default config (sudo disabled): {result['path']}")
+    print(f"Opened {result['path']}")
+    return 0
+
+
 def _cmd_version(args: argparse.Namespace) -> int:
     from . import update
 
@@ -975,6 +1052,16 @@ def build_parser() -> argparse.ArgumentParser:
             "--stdin", action="store_true", help="read the shell command from stdin"
         )
         mode.add_argument(
+            "--stdin-b64",
+            action="store_true",
+            help="read an ASCII Base64-encoded UTF-8 shell command from stdin",
+        )
+        mode.add_argument(
+            "--command-b64",
+            metavar="BASE64",
+            help="inline ASCII Base64-encoded UTF-8 shell command",
+        )
+        mode.add_argument(
             "--from-file",
             "--script-file",
             dest="from_file",
@@ -984,15 +1071,22 @@ def build_parser() -> argparse.ArgumentParser:
         mode.add_argument(
             "--argv",
             action="store_true",
-            help="treat trailing words as an argv vector and POSIX-quote each word",
+            help="POSIX-quote trailing words as an argv vector (even a single word)",
+        )
+        mode.add_argument(
+            "--shell",
+            action="store_true",
+            help="join trailing words with spaces for remote shell parsing",
         )
         sub.add_argument(
-            "--cwd", default=".", help="remote working directory relative to the project root"
+            "--cwd",
+            default=".",
+            help="remote working directory: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config (default: .)",
         )
         sub.add_argument(
             "command",
             nargs=argparse.REMAINDER,
-            help="shell command (put options before it; words are joined with spaces unless --argv is set)",
+            help="command (put options before it; 1 word runs as a shell string, 2+ words are POSIX-quoted as argv unless --shell is set)",
         )
 
     def add_skill_scope(sub: argparse.ArgumentParser) -> None:
@@ -1019,7 +1113,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = add(commands, "ls", "List a remote directory", _cmd_ls)
     sub.add_argument(
-        "path", nargs="?", default=".", help="remote directory relative to project root (default: .)"
+        "path",
+        nargs="?",
+        default=".",
+        help="remote directory: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config (default: .)",
     )
     sub.add_argument(
         "--max-entries",
@@ -1066,7 +1163,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub = add(commands, "read", "Read a line range with full-file sha256", _cmd_read)
-    sub.add_argument("path", help="remote file path relative to project root")
+    sub.add_argument(
+        "path",
+        help="remote file path: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config",
+    )
     sub.add_argument(
         "--start-line", type=int, default=1, help="1-based start line inclusive (default: 1)"
     )
@@ -1084,22 +1184,54 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub = add(commands, "write", "Atomically write a whole UTF-8 file", _cmd_write)
-    sub.add_argument("path", help="remote file path relative to project root")
+    sub.add_argument(
+        "path",
+        help="remote file path: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config",
+    )
     source = sub.add_mutually_exclusive_group(required=True)
     source.add_argument("--stdin", action="store_true", help="read content from stdin")
+    source.add_argument(
+        "--stdin-b64",
+        action="store_true",
+        help="read ASCII Base64-encoded UTF-8 content from stdin (exact bytes)",
+    )
     source.add_argument("--from-file", metavar="LOCAL_PATH", help="read content from a local file")
     source.add_argument("--content", metavar="TEXT", help="inline content (short text only)")
+    source.add_argument(
+        "--content-b64",
+        metavar="BASE64",
+        help="inline ASCII Base64-encoded UTF-8 content (exact bytes)",
+    )
     guard = sub.add_mutually_exclusive_group()
     guard.add_argument("--sha256", help="expected current sha256 (optimistic lock)")
     guard.add_argument("--create-only", action="store_true", help="fail if the file exists")
 
     sub = add(commands, "patch", "Apply exact unique text replacements", _cmd_patch)
-    sub.add_argument("path", help="remote file path relative to project root")
+    sub.add_argument(
+        "path",
+        help="remote file path: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config",
+    )
     sub.add_argument("--sha256", required=True, help="current sha256 from `ghosthand read`")
     edits = sub.add_mutually_exclusive_group(required=True)
     edits.add_argument("--stdin", action="store_true", help="read a JSON edits array from stdin")
-    edits.add_argument("--edits-file", metavar="LOCAL_PATH", help="read a JSON edits array from a local file")
-    edits.add_argument("--old", metavar="TEXT", help="single edit: exact text to replace (with --new or --delete)")
+    edits.add_argument(
+        "--stdin-b64",
+        action="store_true",
+        help="read an ASCII Base64-encoded UTF-8 JSON edits array from stdin",
+    )
+    edits.add_argument(
+        "--edits-file", metavar="LOCAL_PATH", help="read a JSON edits array from a local file"
+    )
+    edits.add_argument(
+        "--edits-b64",
+        metavar="BASE64",
+        help="inline ASCII Base64-encoded UTF-8 JSON edits array",
+    )
+    edits.add_argument(
+        "--old",
+        metavar="TEXT",
+        help="single edit: exact text to replace (with --new or --delete)",
+    )
     replacement = sub.add_mutually_exclusive_group()
     replacement.add_argument("--new", metavar="TEXT", help="single edit: replacement text")
     replacement.add_argument(
@@ -1114,7 +1246,10 @@ def build_parser() -> argparse.ArgumentParser:
         "Download a remote file atomically to local disk",
         _cmd_pull,
     )
-    sub.add_argument("remote_path", help="remote file path relative to project root")
+    sub.add_argument(
+        "remote_path",
+        help="remote file path: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config",
+    )
     sub.add_argument(
         "local_path",
         nargs="?",
@@ -1134,7 +1269,10 @@ def build_parser() -> argparse.ArgumentParser:
         _cmd_push,
     )
     sub.add_argument("local_path", help="local source file path")
-    sub.add_argument("remote_path", help="remote file path relative to project root")
+    sub.add_argument(
+        "remote_path",
+        help="remote file path: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config",
+    )
     push_guard = sub.add_mutually_exclusive_group()
     push_guard.add_argument("--sha256", help="expected current sha256 (optimistic lock)")
     push_guard.add_argument(
@@ -1148,6 +1286,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="per-stream preview cap >= 100 (default/max: SSH_MAX_OUTPUT_CHARS)",
+    )
+    sub.add_argument(
+        "--merge-stderr",
+        action="store_true",
+        help="merge remote stderr into stdout chronologically (2>&1)",
     )
     add_command_input(sub)
 
@@ -1238,7 +1381,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = add(commands, "sudo", "Run one command as root after desktop approval", _cmd_sudo)
     sub.add_argument(
-        "--cwd", default=".", help="remote working directory relative to project root (default: .)"
+        "--cwd",
+        default=".",
+        help="remote working directory: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config (default: .)",
     )
     sub.add_argument("--timeout", type=int, default=30, help="seconds (default: 30)")
     sub.add_argument("argv", nargs=argparse.REMAINDER, help="-- /abs/path [args...]")
@@ -1317,6 +1462,30 @@ def build_parser() -> argparse.ArgumentParser:
         project=False,
     )
     add_skill_scope(skill_uninstall)
+
+    config_parser = add(
+        commands,
+        "config",
+        "Locate or open user-level config.toml for manual editing",
+        project=False,
+    )
+    config_commands = config_parser.add_subparsers(
+        dest="config_command", required=True, metavar="<action>"
+    )
+    add(
+        config_commands,
+        "path",
+        "Print the resolved path to user-level config.toml",
+        _cmd_config,
+        project=False,
+    )
+    add(
+        config_commands,
+        "open",
+        "Create default config.toml if missing and open it in an editor",
+        _cmd_config,
+        project=False,
+    )
 
     add(
         commands,

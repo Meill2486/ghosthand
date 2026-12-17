@@ -69,12 +69,26 @@ class Settings:
     identity_files: tuple[str, ...] | None = None
     command_blacklist: tuple[re.Pattern[str], ...] = ()
     readonly_roots: tuple[PurePosixPath, ...] = ()
+    writable_roots: tuple[PurePosixPath, ...] = ()
+    restrict_to_root: bool = False
     wsl_distro: str | None = None
     wsl_user: str | None = None
 
     @property
     def is_wsl(self) -> bool:
         return self.wsl_distro is not None
+
+    @property
+    def effective_restrict_to_root(self) -> bool:
+        return (
+            self.restrict_to_root
+            or bool(self.readonly_roots)
+            or bool(self.writable_roots)
+        )
+
+    @property
+    def all_read_roots(self) -> tuple[PurePosixPath, ...]:
+        return self.readonly_roots + self.writable_roots
 
     def check_command(self, command: str) -> None:
         if any(rule.search(command) for rule in self.command_blacklist):
@@ -219,7 +233,6 @@ class Settings:
                 "CONFIG_INVALID", "SSH_MAX_OUTPUT_CHARS must be >= 100"
             )
 
-        compat_raw = get("SSH_MCP_COMPAT_FULL_CONTENT").strip().lower()
         command_blacklist: list[re.Pattern[str]] = []
         try:
             rules: object = json.loads(get("SSH_COMMAND_BLACKLIST").strip() or "[]")
@@ -235,39 +248,57 @@ class Settings:
                 "SSH_COMMAND_BLACKLIST must be a JSON array of nonempty valid regex strings",
             ) from None
 
-        readonly_roots: list[PurePosixPath] = []
-        try:
-            raw_roots: object = json.loads(get("SSH_READONLY_ROOTS").strip() or "[]")
-            if not isinstance(raw_roots, list):
-                raise TypeError
-            for item in raw_roots:
-                if (
-                    not isinstance(item, str)
-                    or not item.startswith("/")
-                    or "\0" in item
-                    or "\\" in item
-                ):
-                    raise ValueError
-                parsed_root = PurePosixPath(item)
-                if ".." in parsed_root.parts:
-                    raise ValueError
-                readonly_roots.append(parsed_root)
-        except (TypeError, ValueError, OverflowError, RecursionError):
+        def parse_posix_roots(name: str) -> tuple[PurePosixPath, ...]:
+            parsed_roots: list[PurePosixPath] = []
+            try:
+                raw_roots: object = json.loads(get(name).strip() or "[]")
+                if not isinstance(raw_roots, list):
+                    raise TypeError
+                for item in raw_roots:
+                    if (
+                        not isinstance(item, str)
+                        or not item.startswith("/")
+                        or "\0" in item
+                        or "\\" in item
+                    ):
+                        raise ValueError
+                    parsed_root = PurePosixPath(item)
+                    if ".." in parsed_root.parts:
+                        raise ValueError
+                    parsed_roots.append(parsed_root)
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                raise GhosthandError(
+                    "CONFIG_INVALID",
+                    f"{name} must be a JSON array of absolute POSIX paths without '..'",
+                ) from None
+            return tuple(parsed_roots)
+
+        def parse_optional_bool(name: str) -> bool | None:
+            raw = get(name).strip().lower()
+            if not raw:
+                return None
+            if raw in ("1", "true", "yes", "on"):
+                return True
+            if raw in ("0", "false", "no", "off"):
+                return False
             raise GhosthandError(
                 "CONFIG_INVALID",
-                "SSH_READONLY_ROOTS must be a JSON array of absolute POSIX paths without '..'",
-            ) from None
+                f"{name} must be a boolean (1/0, true/false, yes/no, on/off)",
+            )
+
+        readonly_roots = parse_posix_roots("SSH_READONLY_ROOTS")
+        writable_roots = parse_posix_roots("SSH_WRITABLE_ROOTS")
+        explicit_restrict = parse_optional_bool("SSH_RESTRICT_TO_ROOT")
+        if explicit_restrict is False and (readonly_roots or writable_roots):
+            raise GhosthandError(
+                "CONFIG_INVALID",
+                "SSH_RESTRICT_TO_ROOT=0 cannot be combined with SSH_READONLY_ROOTS or SSH_WRITABLE_ROOTS",
+            )
+        restrict_to_root = bool(explicit_restrict)
 
         target_name = get("SSH_TARGET_NAME").strip() or None
-        if not compat_raw or compat_raw in ("1", "true", "yes", "on"):
-            compat_full_content = True
-        elif compat_raw in ("0", "false", "no", "off"):
-            compat_full_content = False
-        else:
-            raise GhosthandError(
-                "CONFIG_INVALID",
-                "SSH_MCP_COMPAT_FULL_CONTENT must be a boolean (1/0, true/false, yes/no, on/off)",
-            )
+        compat_opt = parse_optional_bool("SSH_MCP_COMPAT_FULL_CONTENT")
+        compat_full_content = True if compat_opt is None else compat_opt
 
         if wsl_distro:
             return cls(
@@ -280,7 +311,9 @@ class Settings:
                 target_name=target_name,
                 compat_full_content=compat_full_content,
                 command_blacklist=tuple(command_blacklist),
-                readonly_roots=tuple(readonly_roots),
+                readonly_roots=readonly_roots,
+                writable_roots=writable_roots,
+                restrict_to_root=restrict_to_root,
                 wsl_distro=wsl_distro,
                 wsl_user=wsl_user or None,
             )
@@ -312,7 +345,9 @@ class Settings:
 
         return cls(
             command_blacklist=tuple(command_blacklist),
-            readonly_roots=tuple(readonly_roots),
+            readonly_roots=readonly_roots,
+            writable_roots=writable_roots,
+            restrict_to_root=restrict_to_root,
             jumps=jumps,
             identity_files=identity_files,
             host=host,

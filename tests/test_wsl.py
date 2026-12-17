@@ -829,3 +829,271 @@ async def test_wsl_create_process_oversized_pre_sentinel_line_and_error_prefix(
         await wsl_project.ssh_ls()
     assert conn_err.value.error_code == "CONNECTION_FAILED"
     assert str(conn_err.value).startswith("WSL ")
+
+
+async def test_wsl_fs_uid_gid_and_chown_semantics(tmp_path, monkeypatch):
+    import io
+
+    # 1. _stat_info includes uid/gid on POSIX (os.name != "nt") and omits them on Windows.
+    sample_stat = SimpleNamespace(
+        st_mode=0o100640, st_size=12, st_uid=1001, st_gid=2002
+    )
+    monkeypatch.setattr(os, "name", "posix")
+    posix_info = wsl_fs._stat_info(cast(os.stat_result, sample_stat))
+    assert posix_info["uid"] == 1001
+    assert posix_info["gid"] == 2002
+
+    monkeypatch.setattr(os, "name", "nt")
+    nt_info = wsl_fs._stat_info(cast(os.stat_result, sample_stat))
+    assert "uid" not in nt_info and "gid" not in nt_info
+
+    # 2. wsl_fs op == "chown" delegates to os.chown (mapping None -> -1), maps DrvFs EPERM to unsupported,
+    #    maps non-DrvFs EPERM to permission, and maps missing os.chown to unsupported.
+    def run_wsl_fs_ops(requests: list[dict], *, chown_impl=None, mounts=None):
+        in_buf = io.BytesIO(b"".join(_pack_frame(req) for req in requests))
+        out_buf = io.BytesIO()
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=in_buf))
+        monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=out_buf))
+        monkeypatch.setattr(wsl_fs, "_read_drvfs_mounts", lambda: mounts or [])
+        monkeypatch.setattr(os.path, "realpath", lambda p: p)
+        if chown_impl is None:
+            monkeypatch.delattr(os, "chown", raising=False)
+        else:
+            monkeypatch.setattr(os, "chown", chown_impl, raising=False)
+        wsl_fs.main()
+        out_buf.seek(0)
+        replies = []
+        while (frame := wsl_fs._read_frame(out_buf)) is not None:
+            replies.append(frame[0])
+        return replies
+
+    recorded: list[tuple[str, int, int]] = []
+
+    def fake_chown(path: str, uid: int, gid: int) -> None:
+        recorded.append((path, uid, gid))
+        if path.startswith("/mnt/c/"):
+            raise PermissionError(errno.EPERM, "drvfs")
+        if path.startswith("/home/denied"):
+            raise PermissionError(errno.EPERM, "denied")
+
+    replies = run_wsl_fs_ops(
+        [
+            {"op": "chown", "path": "/home/ok", "uid": 1001, "gid": 2002},
+            {"op": "chown", "path": "/home/uid_only", "uid": 1001, "gid": None},
+            {"op": "chown", "path": "/mnt/c/file", "uid": 1001, "gid": 2002},
+            {"op": "chown", "path": "/home/denied", "uid": 0, "gid": 0},
+        ],
+        chown_impl=fake_chown,
+        mounts=["/mnt/c"],
+    )
+    assert recorded == [
+        ("/home/ok", 1001, 2002),
+        ("/home/uid_only", 1001, -1),
+        ("/mnt/c/file", 1001, 2002),
+        ("/home/denied", 0, 0),
+    ]
+    assert replies[0] == {"ok": True}
+    assert replies[1] == {"ok": True}
+    assert replies[2]["error"] == "unsupported"
+    assert replies[3]["error"] == "permission"
+
+    unsupported_replies = run_wsl_fs_ops(
+        [{"op": "chown", "path": "/home/any", "uid": 1000, "gid": 1000}],
+        chown_impl=None,
+    )
+    assert unsupported_replies == [
+        {"error": "unsupported", "message": "chown is not supported"}
+    ]
+
+    # 3. WSLFileClient parses uid/gid into WSLFileAttrs and sends chown RPCs.
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(
+        _pack_frame({"ok": True, "type": 1, "size": 5, "permissions": 0o640, "uid": 1001, "gid": 2002})
+        + _pack_frame({"ok": True, "type": 1, "size": 5, "permissions": 0o640, "uid": 1001, "gid": 2002})
+        + _pack_frame({"ok": True})
+    )
+    written_frames = bytearray()
+    stdin = SimpleNamespace(
+        write=written_frames.extend,
+        drain=AsyncMock(),
+        can_write_eof=Mock(return_value=True),
+        is_closing=Mock(return_value=False),
+        write_eof=Mock(),
+        close=Mock(),
+    )
+    fake_proc = SimpleNamespace(
+        stdin=stdin,
+        stdout=stdout,
+        stderr=asyncio.StreamReader(),
+        returncode=None,
+        kill=Mock(),
+        wait=AsyncMock(return_value=0),
+    )
+    client = WSLFileClient(cast(asyncio.subprocess.Process, fake_proc))
+    st = await client.stat("/home/app/f")
+    lst = await client.lstat("/home/app/f")
+    assert (st.uid, st.gid) == (1001, 2002)
+    assert (lst.uid, lst.gid) == (1001, 2002)
+    await client.chown("/home/app/f", 1001, 2002)
+    req_stream = io.BytesIO(bytes(written_frames))
+    sent = []
+    while (frame := wsl_fs._read_frame(req_stream)) is not None:
+        sent.append(frame[0])
+    assert sent[-1] == {"op": "chown", "path": "/home/app/f", "uid": 1001, "gid": 2002}
+
+
+async def test_wsl_fs_fchown_and_fchmod_semantics(tmp_path, monkeypatch):
+    import io
+
+    def run_wsl_fs_ops(
+        requests: list[dict],
+        *,
+        fchown_impl=None,
+        fchmod_impl=None,
+        mounts=None,
+        open_impl=None,
+        close_impl=None,
+    ):
+        in_buf = io.BytesIO(b"".join(_pack_frame(req) for req in requests))
+        out_buf = io.BytesIO()
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=in_buf))
+        monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=out_buf))
+        monkeypatch.setattr(wsl_fs, "_read_drvfs_mounts", lambda: mounts or [])
+        monkeypatch.setattr(os.path, "realpath", lambda p: p)
+        if open_impl is not None:
+            monkeypatch.setattr(os, "open", open_impl)
+        if close_impl is not None:
+            monkeypatch.setattr(os, "close", close_impl)
+        if fchown_impl is None:
+            monkeypatch.delattr(os, "fchown", raising=False)
+        else:
+            monkeypatch.setattr(os, "fchown", fchown_impl, raising=False)
+        if fchmod_impl is None:
+            monkeypatch.delattr(os, "fchmod", raising=False)
+        else:
+            monkeypatch.setattr(os, "fchmod", fchmod_impl, raising=False)
+        wsl_fs.main()
+        out_buf.seek(0)
+        replies = []
+        while (frame := wsl_fs._read_frame(out_buf)) is not None:
+            replies.append(frame[0])
+        return replies
+
+    fd_to_path: dict[int, str] = {}
+    next_fd = [100]
+
+    def fake_open(path: str, _flags: int, _mode: int = 0o777) -> int:
+        fd = next_fd[0]
+        next_fd[0] += 1
+        fd_to_path[fd] = path
+        return fd
+
+    fchown_calls: list[tuple[int, int, int]] = []
+    fchmod_calls: list[tuple[int, int]] = []
+
+    def fake_fchown(fd: int, uid: int, gid: int) -> None:
+        fchown_calls.append((fd, uid, gid))
+        path = fd_to_path[fd]
+        if path.startswith("/mnt/c/"):
+            raise PermissionError(errno.EPERM, "drvfs")
+        if path.startswith("/home/denied"):
+            raise PermissionError(errno.EPERM, "denied")
+
+    def fake_fchmod(fd: int, mode: int) -> None:
+        fchmod_calls.append((fd, mode))
+        path = fd_to_path[fd]
+        if path.startswith("/mnt/c/"):
+            raise PermissionError(errno.EPERM, "drvfs")
+        if path.startswith("/home/denied"):
+            raise PermissionError(errno.EPERM, "denied")
+
+    replies = run_wsl_fs_ops(
+        [
+            {"op": "open", "path": "/home/ok", "mode": "xb"},
+            {"op": "open", "path": "/mnt/c/file", "mode": "xb"},
+            {"op": "open", "path": "/home/denied", "mode": "xb"},
+            {"op": "fchown", "fh": 1, "uid": 1001, "gid": 2002},
+            {"op": "fchown", "fh": 1, "uid": 1001, "gid": None},
+            {"op": "fchmod", "fh": 1, "mode": 0o4755},
+            {"op": "fchown", "fh": 2, "uid": 1001, "gid": 2002},
+            {"op": "fchmod", "fh": 2, "mode": 0o640},
+            {"op": "fchown", "fh": 3, "uid": 0, "gid": 0},
+            {"op": "fchmod", "fh": 3, "mode": 0o640},
+            {"op": "close_fh", "fh": 1},
+            {"op": "close_fh", "fh": 2},
+            {"op": "close_fh", "fh": 3},
+        ],
+        fchown_impl=fake_fchown,
+        fchmod_impl=fake_fchmod,
+        mounts=["/mnt/c"],
+        open_impl=fake_open,
+        close_impl=lambda _fd: None,
+    )
+    assert fchown_calls == [
+        (100, 1001, 2002),
+        (100, 1001, -1),
+        (101, 1001, 2002),
+        (102, 0, 0),
+    ]
+    assert fchmod_calls == [(100, 0o4755), (101, 0o640), (102, 0o640)]
+    assert replies[3] == {"ok": True}
+    assert replies[4] == {"ok": True}
+    assert replies[5] == {"ok": True}
+    assert replies[6]["error"] == "unsupported"
+    assert replies[7]["error"] == "unsupported"
+    assert replies[8]["error"] == "permission"
+    assert replies[9]["error"] == "permission"
+
+    # Missing os.fchown / os.fchmod (e.g. Windows) returns unsupported.
+    missing_replies = run_wsl_fs_ops(
+        [
+            {"op": "fchown", "fh": 1, "uid": 1000, "gid": 1000},
+            {"op": "fchmod", "fh": 1, "mode": 0o644},
+        ],
+        fchown_impl=None,
+        fchmod_impl=None,
+    )
+    assert missing_replies == [
+        {"error": "unsupported", "message": "fchown is not supported"},
+        {"error": "unsupported", "message": "fchmod is not supported"},
+    ]
+
+    # _WSLRemoteFile.chown and _WSLRemoteFile.chmod send fchown/fchmod RPCs over the open handle.
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(
+        _pack_frame({"ok": True, "fh": 7})
+        + _pack_frame({"ok": True})
+        + _pack_frame({"ok": True})
+        + _pack_frame({"ok": True})
+    )
+    written_frames = bytearray()
+    stdin = SimpleNamespace(
+        write=written_frames.extend,
+        drain=AsyncMock(),
+        can_write_eof=Mock(return_value=True),
+        is_closing=Mock(return_value=False),
+        write_eof=Mock(),
+        close=Mock(),
+    )
+    fake_proc = SimpleNamespace(
+        stdin=stdin,
+        stdout=stdout,
+        stderr=asyncio.StreamReader(),
+        returncode=None,
+        kill=Mock(),
+        wait=AsyncMock(return_value=0),
+    )
+    client = WSLFileClient(cast(asyncio.subprocess.Process, fake_proc))
+    async with client.open("/home/app/f", "xb") as fh:
+        await fh.chown(1001, 2002)
+        await fh.chmod(0o4755)
+    req_stream = io.BytesIO(bytes(written_frames))
+    sent = []
+    while (frame := wsl_fs._read_frame(req_stream)) is not None:
+        sent.append(frame[0])
+    assert sent == [
+        {"op": "open", "path": "/home/app/f", "mode": "xb"},
+        {"op": "fchown", "fh": 7, "uid": 1001, "gid": 2002},
+        {"op": "fchmod", "fh": 7, "mode": 0o4755},
+        {"op": "close_fh", "fh": 7},
+    ]

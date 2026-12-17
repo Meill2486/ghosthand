@@ -374,7 +374,12 @@ def test_slim_agents_templates_point_to_cli_and_skill(mode):
     text = read_template(mode, "AGENTS.md")
     assert "`ghosthand` CLI" in text and "Skill" in text
     assert "ssh_*" in text and "ghosthand sudo" in text
+    assert "--stdin-b64" in text and "REMOTE_PROJECT_ROOT" in text
     assert len(text.splitlines()) <= 20
+
+    env_example = read_template(mode, ".ghosthand.env.example")
+    for key in ("SSH_RESTRICT_TO_ROOT", "SSH_READONLY_ROOTS", "SSH_WRITABLE_ROOTS"):
+        assert f"# {key}=" in env_example
 
 
 def test_skip_existing_keeps_env_and_creates_missing_files(project_env, capsys):
