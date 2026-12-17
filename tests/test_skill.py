@@ -17,14 +17,21 @@ def home(tmp_path, monkeypatch):
     return home
 
 
-def test_template_has_valid_frontmatter():
+def test_templates_are_concise_and_cross_referenced():
     text = skill.template()
+    ref_text = skill.template("REFERENCE.md")
+    bundle = skill.templates()
+    assert bundle == {"SKILL.md": text, "REFERENCE.md": ref_text}
+    assert len(text) < 4800
+
     match = re.match(r"---\n(.*?)\n---\n", text, re.DOTALL)
     assert match
     fields = dict(line.split(": ", 1) for line in match.group(1).splitlines())
     assert fields["name"] == "ghosthand"
     assert ".ghosthand.env" in fields["description"]
     for needle in (
+        "REFERENCE.md",
+        "12000",
         "--stdin",
         "--stdin-b64",
         "--content-b64",
@@ -32,14 +39,40 @@ def test_template_has_valid_frontmatter():
         "--command-b64",
         "--from-file",
         "--edits-file",
+        "--input-file",
+        "--input-stdin",
+        "--unified",
+        "--max-chars",
         "--shell",
         "--merge-stderr",
-        "SSH_RESTRICT_TO_ROOT",
-        "SSH_WRITABLE_ROOTS",
+        "pwsh",
         "ghosthand <command> --help",
         "sudo",
     ):
         assert needle in text
+
+    for ref_needle in (
+        "SSH_RESTRICT_TO_ROOT",
+        "SSH_READONLY_ROOTS",
+        "SSH_WRITABLE_ROOTS",
+        "ssh_read_files",
+        "CREATE_BREAKAWAY_FROM_JOB",
+        "outputs/<project_hash>",
+    ):
+        assert ref_needle in ref_text
+
+
+def test_templates_differ_supports_str_and_mapping():
+    assert not skill.templates_differ("a\r\n", "a\n\n")
+    assert skill.templates_differ("a\n", "b\n")
+    base = {"SKILL.md": "s1\n", "REFERENCE.md": "r1\n"}
+    assert not skill.templates_differ(
+        base, {"SKILL.md": "s1\r\n", "REFERENCE.md": "\ufeffr1\n\n"}
+    )
+    assert skill.templates_differ(base, {"SKILL.md": "s1\n", "REFERENCE.md": "r2\n"})
+    assert skill.templates_differ({"SKILL.md": "s1\n"}, base)
+    with pytest.raises(TypeError):
+        skill.templates_differ("s1", base)  # pyright: ignore[reportCallIssue, reportArgumentType]
 
 
 @pytest.mark.parametrize(
@@ -54,19 +87,39 @@ def test_template_has_valid_frontmatter():
 )
 def test_scopes_install_status_uninstall(home, tmp_path, capsys, scope, relative):
     args = [a.replace("{tmp}", str(tmp_path)) for a in scope]
-    skill_file = tmp_path / relative / "ghosthand" / "SKILL.md"
+    skill_dir = tmp_path / relative / "ghosthand"
+    skill_file = skill_dir / "SKILL.md"
+    ref_file = skill_dir / "REFERENCE.md"
 
     assert cli.main(["skill", "status", *args, "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["status"] == "not_installed"
+    not_inst = json.loads(capsys.readouterr().out)
+    assert not_inst["status"] == "not_installed"
+    assert not_inst["files"] == {
+        "SKILL.md": "not_installed",
+        "REFERENCE.md": "not_installed",
+    }
+
     assert cli.main(["skill", "install", *args]) == 0
-    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed(
+        skill.template("SKILL.md")
+    )
+    assert ref_file.read_text(encoding="utf-8") == skill.render_managed(
+        skill.template("REFERENCE.md")
+    )
     assert "Skill installed" in capsys.readouterr().out
+
     assert cli.main(["skill", "install", *args]) == 0
     assert "Skill up to date" in capsys.readouterr().out
     assert cli.main(["skill", "status", *args, "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["status"] == "up_to_date"
+    up_to_date = json.loads(capsys.readouterr().out)
+    assert up_to_date["status"] == "up_to_date"
+    assert up_to_date["files"] == {
+        "SKILL.md": "up_to_date",
+        "REFERENCE.md": "up_to_date",
+    }
+
     assert cli.main(["skill", "uninstall", *args]) == 0
-    assert not skill_file.parent.exists()
+    assert not skill_dir.exists()
     assert "Skill removed" in capsys.readouterr().out
     assert cli.main(["skill", "uninstall", *args, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "not_installed"
@@ -79,54 +132,99 @@ def test_project_default_dir_and_global_notice(home, tmp_path, monkeypatch, caps
     assert cli.main(["skill", "install", "--project"]) == 0
     assert "global" not in capsys.readouterr().out
     assert (project / ".agents" / "skills" / "ghosthand" / "SKILL.md").is_file()
+    assert (project / ".agents" / "skills" / "ghosthand" / "REFERENCE.md").is_file()
     skill.install(skill.global_skills_dir())
     skill.uninstall(skill.project_skills_dir(project))
     assert cli.main(["skill", "install", "--project"]) == 0
     assert "a global ghosthand Skill also exists" in capsys.readouterr().out
 
 
-def test_modified_skill_requires_force_and_crlf_counts_as_same(home, capsys):
+@pytest.mark.parametrize("target_name", ["SKILL.md", "REFERENCE.md"])
+def test_modified_skill_or_reference_requires_force_and_crlf_counts_as_same(
+    home, capsys, target_name
+):
     skills_dir = skill.global_skills_dir()
-    skill_file = skills_dir / "ghosthand" / "SKILL.md"
+    skill_dir = skills_dir / "ghosthand"
+    target_file = skill_dir / target_name
     skill.install(skills_dir)
-    # Legacy unmanaged file with CRLF still counts as up_to_date when body matches template.
-    skill_file.write_bytes(skill.template().replace("\n", "\r\n").encode())
-    assert skill.status(skills_dir)["status"] == "up_to_date"
-    # Managed file with CRLF, UTF-8 BOM, and extra trailing blank lines still counts as up_to_date.
-    managed = skill.render_managed()
-    skill_file.write_bytes(b"\xef\xbb\xbf" + (managed + "\n\n").replace("\n", "\r\n").encode())
+
+    # Unmarked file with CRLF still counts as up_to_date when body matches template.
+    raw_tpl = skill.template(target_name)
+    target_file.write_bytes(raw_tpl.replace("\n", "\r\n").encode("utf-8"))
     assert skill.status(skills_dir)["status"] == "up_to_date"
 
-    skill_file.write_text("old content\n", encoding="utf-8")
-    assert skill.status(skills_dir)["status"] == "modified"
+    # Managed file with CRLF, UTF-8 BOM, and extra trailing blank lines still counts as up_to_date.
+    managed = skill.render_managed(raw_tpl)
+    target_file.write_bytes(
+        b"\xef\xbb\xbf" + (managed + "\n\n").replace("\n", "\r\n").encode("utf-8")
+    )
+    assert skill.status(skills_dir)["status"] == "up_to_date"
+
+    target_file.write_text("local custom content\n", encoding="utf-8")
+    st = skill.status(skills_dir)
+    assert st["status"] == "modified"
+    assert st["files"][target_name] == "modified"
+    assert target_name in st["message"]
+
     assert cli.main(["skill", "install"]) == 1
-    assert "ERROR [SKILL_CONFLICT]" in capsys.readouterr().err
-    assert skill_file.read_text(encoding="utf-8") == "old content\n"
+    err = capsys.readouterr().err
+    assert "ERROR [SKILL_CONFLICT]" in err
+    assert target_name in err
+    assert target_file.read_text(encoding="utf-8") == "local custom content\n"
+
     assert cli.main(["skill", "install", "--force"]) == 0
     assert "Skill updated" in capsys.readouterr().out
-    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+    assert target_file.read_text(encoding="utf-8") == skill.render_managed(raw_tpl)
 
 
-def test_outdated_managed_skill_auto_updates_without_force(home, capsys):
+def test_legacy_single_file_install_without_reference_upgrades_without_force(
+    home, capsys
+):
     skills_dir = skill.global_skills_dir()
-    skill_file = skills_dir / "ghosthand" / "SKILL.md"
-    skill_file.parent.mkdir(parents=True)
+    skill_dir = skills_dir / "ghosthand"
+    skill_file = skill_dir / "SKILL.md"
+    ref_file = skill_dir / "REFERENCE.md"
+    skill_dir.mkdir(parents=True)
 
-    # Managed file from an older ghosthand version (even after editor CRLF + BOM + blank lines).
+    # 1) Older managed single-file SKILL.md (no REFERENCE.md present).
     old_managed = skill.render_managed("---\nname: ghosthand\n---\nold v1 body\n")
-    skill_file.write_bytes(b"\xef\xbb\xbf" + (old_managed + "\n\n").replace("\n", "\r\n").encode())
-
-    # YAML frontmatter is untouched and marker sits on the last line.
+    skill_file.write_bytes(
+        b"\xef\xbb\xbf" + (old_managed + "\n\n").replace("\n", "\r\n").encode("utf-8")
+    )
     assert old_managed.startswith("---\nname: ghosthand\n---\n")
-    assert old_managed.strip().splitlines()[-1].startswith("<!-- ghosthand-managed: sha256=")
+    assert (
+        old_managed.strip()
+        .splitlines()[-1]
+        .startswith("<!-- ghosthand-managed: sha256=")
+    )
 
-    assert skill.status(skills_dir)["status"] == "outdated"
+    st = skill.status(skills_dir)
+    assert st["status"] == "outdated"
+    assert st["files"] == {"SKILL.md": "outdated", "REFERENCE.md": "not_installed"}
+
     assert cli.main(["skill", "install"]) == 0
     assert "Skill updated" in capsys.readouterr().out
-    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed(
+        skill.template("SKILL.md")
+    )
+    assert ref_file.read_text(encoding="utf-8") == skill.render_managed(
+        skill.template("REFERENCE.md")
+    )
     assert skill.status(skills_dir)["status"] == "up_to_date"
 
-    # Tampering with body while keeping the old marker hash is detected as modified.
+    # 2) Even if SKILL.md already matches current template, missing REFERENCE.md reports outdated and upgrades cleanly.
+    ref_file.unlink()
+    st_missing_ref = skill.status(skills_dir)
+    assert st_missing_ref["status"] == "outdated"
+    assert st_missing_ref["files"] == {
+        "SKILL.md": "up_to_date",
+        "REFERENCE.md": "not_installed",
+    }
+    report = skill.install(skills_dir)
+    assert report["status"] == "updated"
+    assert ref_file.is_file()
+
+    # 3) Tampering with body while keeping old marker hash is detected as modified.
     tampered = old_managed.replace("old v1 body", "user edited body")
     skill_file.write_text(tampered, encoding="utf-8")
     assert skill.status(skills_dir)["status"] == "modified"
@@ -136,8 +234,10 @@ def test_outdated_managed_skill_auto_updates_without_force(home, capsys):
 
 def test_legacy_template_transitions_unmarked_official_skill(home):
     skills_dir = skill.global_skills_dir()
-    skill_file = skills_dir / "ghosthand" / "SKILL.md"
-    skill_file.parent.mkdir(parents=True)
+    skill_dir = skills_dir / "ghosthand"
+    skill_file = skill_dir / "SKILL.md"
+    ref_file = skill_dir / "REFERENCE.md"
+    skill_dir.mkdir(parents=True)
     legacy_tpl = "---\nname: ghosthand\n---\nlegacy official content\n"
 
     # Without legacy_template an unmarked old copy looks modified; with legacy_template it is outdated.
@@ -148,19 +248,25 @@ def test_legacy_template_transitions_unmarked_official_skill(home):
     report = skill.install(skills_dir, legacy_template=legacy_tpl)
     assert report["status"] == "updated"
     assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+    assert ref_file.read_text(encoding="utf-8") == skill.render_managed(
+        skill.template("REFERENCE.md")
+    )
 
     # A user-edited unmarked copy stays modified even when legacy_template is provided.
     skill_file.write_text(legacy_tpl + "custom note\n", encoding="utf-8")
     assert skill.status(skills_dir, legacy_template=legacy_tpl)["status"] == "modified"
 
 
-def test_known_pre_marker_legacy_hashes_auto_upgrade_across_versions(home, monkeypatch, capsys):
+def test_known_pre_marker_legacy_hashes_auto_upgrade_across_versions(
+    home, monkeypatch, capsys
+):
     skills_dir = skill.global_skills_dir()
-    skill_file = skills_dir / "ghosthand" / "SKILL.md"
-    skill_file.parent.mkdir(parents=True)
+    skill_dir = skills_dir / "ghosthand"
+    skill_file = skill_dir / "SKILL.md"
+    ref_file = skill_dir / "REFERENCE.md"
+    skill_dir.mkdir(parents=True)
 
-    # Simulate an unmodified official pre-marker Skill whose hash is in _LEGACY_UNMARKED_SHA256S
-    # (even across skipped versions where legacy_template is None and with Windows CRLF + UTF-8 BOM).
+    # Simulate an unmodified official pre-marker single-file Skill whose hash is in _LEGACY_UNMARKED_SHA256S.
     historical_tpl = "---\nname: ghosthand\n---\nhistorical official pre-marker v0\n"
     historical_sha = skill._sha256_text(skill._normalize_body(historical_tpl))
     monkeypatch.setattr(
@@ -169,13 +275,17 @@ def test_known_pre_marker_legacy_hashes_auto_upgrade_across_versions(home, monke
         skill._LEGACY_UNMARKED_SHA256S | {historical_sha},
     )
     skill_file.write_bytes(
-        b"\xef\xbb\xbf" + (historical_tpl + "\n\n").replace("\n", "\r\n").encode("utf-8")
+        b"\xef\xbb\xbf"
+        + (historical_tpl + "\n\n").replace("\n", "\r\n").encode("utf-8")
     )
 
     assert skill.status(skills_dir)["status"] == "outdated"
     assert cli.main(["skill", "install"]) == 0
     assert "Skill updated" in capsys.readouterr().out
     assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+    assert ref_file.read_text(encoding="utf-8") == skill.render_managed(
+        skill.template("REFERENCE.md")
+    )
     assert skill.status(skills_dir)["status"] == "up_to_date"
 
     # Tampering with a pre-marker copy still reports modified and blocks overwrite without --force.
@@ -185,21 +295,29 @@ def test_known_pre_marker_legacy_hashes_auto_upgrade_across_versions(home, monke
     assert "ERROR [SKILL_CONFLICT]" in capsys.readouterr().err
 
 
-def test_legacy_unmarked_matching_skill_backfills_marker_on_install(home, monkeypatch):
+def test_unmarked_matching_bundle_backfills_markers_on_install(home, monkeypatch):
     skills_dir = skill.global_skills_dir()
-    skill_file = skills_dir / "ghosthand" / "SKILL.md"
-    skill_file.parent.mkdir(parents=True)
+    skill_dir = skills_dir / "ghosthand"
+    skill_file = skill_dir / "SKILL.md"
+    ref_file = skill_dir / "REFERENCE.md"
+    skill_dir.mkdir(parents=True)
 
-    # Legacy install: exact match with current template, no managed comment marker.
-    skill_file.write_text(skill.template(), encoding="utf-8")
+    # Unmarked copies of both files matching current templates report up_to_date.
+    skill_file.write_text(skill.template("SKILL.md"), encoding="utf-8")
+    ref_file.write_text(skill.template("REFERENCE.md"), encoding="utf-8")
     assert skill.status(skills_dir)["status"] == "up_to_date"
 
-    # Calling install() stays up_to_date while stamping the self-verification marker onto disk.
+    # Calling install() stays up_to_date while stamping markers onto both files.
     report = skill.install(skills_dir)
     assert report["status"] == "up_to_date"
-    assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed(
+        skill.template("SKILL.md")
+    )
+    assert ref_file.read_text(encoding="utf-8") == skill.render_managed(
+        skill.template("REFERENCE.md")
+    )
 
-    # Subsequent template upgrades auto-update without --force thanks to the stamped marker.
+    # Subsequent template upgrades auto-update without --force thanks to the stamped markers.
     new_tpl = "---\nname: ghosthand\n---\nfuture official template v2\n"
     monkeypatch.setattr(skill, "template", lambda: new_tpl)
     assert skill.status(skills_dir)["status"] == "outdated"
@@ -211,38 +329,51 @@ def test_legacy_unmarked_matching_skill_backfills_marker_on_install(home, monkey
 def test_uninstall_keeps_directory_with_other_files(home):
     skills_dir = skill.global_skills_dir()
     skill.install(skills_dir)
-    extra = skills_dir / "ghosthand" / "notes.txt"
+    skill_dir = skills_dir / "ghosthand"
+    extra = skill_dir / "notes.txt"
     extra.write_text("mine", encoding="utf-8")
     assert skill.uninstall(skills_dir)["status"] == "removed"
-    assert extra.is_file() and not (skills_dir / "ghosthand" / "SKILL.md").exists()
+    assert extra.is_file()
+    assert not (skill_dir / "SKILL.md").exists()
+    assert not (skill_dir / "REFERENCE.md").exists()
 
 
-@pytest.mark.parametrize("link", ["dir", "file"])
+@pytest.mark.parametrize("link", ["dir", "SKILL.md", "REFERENCE.md"])
 def test_symlinks_are_refused(home, monkeypatch, capsys, link):
     skills_dir = skill.global_skills_dir()
     skill.install(skills_dir)
-    linked = skills_dir / "ghosthand" if link == "dir" else skills_dir / "ghosthand" / "SKILL.md"
+    skill_dir = skills_dir / "ghosthand"
+    linked = skill_dir if link == "dir" else skill_dir / link
     original = Path.is_symlink
-    monkeypatch.setattr(Path, "is_symlink", lambda self: self == linked or original(self))
+    monkeypatch.setattr(
+        Path, "is_symlink", lambda self: self == linked or original(self)
+    )
     assert skill.status(skills_dir)["status"] == "symlink"
     for command in (["skill", "install", "--force"], ["skill", "uninstall"]):
         assert cli.main(command) == 1
         assert "ERROR [SKILL_SYMLINK]" in capsys.readouterr().err
-    assert (skills_dir / "ghosthand" / "SKILL.md").is_file()
+    assert (skill_dir / "SKILL.md").is_file()
+    assert (skill_dir / "REFERENCE.md").is_file()
 
 
-@pytest.mark.parametrize("kind", ["dir_is_file", "file_is_dir"])
+@pytest.mark.parametrize("kind", ["dir_is_file", "skill_is_dir", "reference_is_dir"])
 def test_type_conflicts_report_conflict_and_reject_mutations(home, capsys, kind):
     skills_dir = skill.global_skills_dir()
     skills_dir.mkdir(parents=True)
     if kind == "dir_is_file":
         (skills_dir / "ghosthand").write_text("not a dir\n", encoding="utf-8")
-    else:
+    elif kind == "skill_is_dir":
         (skills_dir / "ghosthand" / "SKILL.md").mkdir(parents=True)
+    else:
+        (skills_dir / "ghosthand" / "REFERENCE.md").mkdir(parents=True)
 
     report = skill.status(skills_dir)
     assert report["status"] == "conflict"
-    for command in (["skill", "install"], ["skill", "install", "--force"], ["skill", "uninstall"]):
+    for command in (
+        ["skill", "install"],
+        ["skill", "install", "--force"],
+        ["skill", "uninstall"],
+    ):
         assert cli.main(command) == 1
         assert "ERROR [SKILL_CONFLICT]" in capsys.readouterr().err
 
@@ -250,11 +381,11 @@ def test_type_conflicts_report_conflict_and_reject_mutations(home, capsys, kind)
 def test_skill_wraps_unexpected_oserror(home, monkeypatch):
     skills_dir = skill.global_skills_dir()
     skill.install(skills_dir)
-    skill_file = skills_dir / "ghosthand" / "SKILL.md"
+    ref_file = skills_dir / "ghosthand" / "REFERENCE.md"
     original_read_text = Path.read_text
 
     def fail_read_text(self, *args, **kwargs):
-        if self == skill_file:
+        if self == ref_file:
             raise PermissionError("denied")
         return original_read_text(self, *args, **kwargs)
 
@@ -267,7 +398,7 @@ def test_skill_wraps_unexpected_oserror(home, monkeypatch):
     original_unlink = Path.unlink
 
     def fail_unlink(self, *args, **kwargs):
-        if self == skill_file:
+        if self == ref_file:
             raise PermissionError("denied")
         return original_unlink(self, *args, **kwargs)
 
@@ -275,3 +406,64 @@ def test_skill_wraps_unexpected_oserror(home, monkeypatch):
     with pytest.raises(skill.ClientError) as exc_info:
         skill.uninstall(skills_dir)
     assert exc_info.value.error_code == "SKILL_IO_ERROR"
+    assert "REFERENCE.md" in str(exc_info.value)
+
+
+def test_uninstall_preserves_unmanaged_user_reference_file(home):
+    skills_dir = skill.global_skills_dir()
+    skill_dir = skills_dir / "ghosthand"
+    skill_file = skill_dir / "SKILL.md"
+    ref_file = skill_dir / "REFERENCE.md"
+    skill_dir.mkdir(parents=True)
+
+    # Case 1: Only a user-created unmanaged REFERENCE.md exists (Skill never installed).
+    ref_file.write_text("# my custom reference notes\n", encoding="utf-8")
+    report = skill.uninstall(skills_dir)
+    assert report["status"] == "not_installed"
+    assert ref_file.is_file()
+    assert ref_file.read_text(encoding="utf-8") == "# my custom reference notes\n"
+
+    # Case 2: Legacy single-file SKILL.md installed alongside a user-created unmanaged REFERENCE.md.
+    skill_file.write_text(skill.render_managed(skill.template("SKILL.md")), encoding="utf-8")
+    removed = skill.uninstall(skills_dir)
+    assert removed["status"] == "removed"
+    assert not skill_file.exists()
+    assert ref_file.is_file()
+    assert ref_file.read_text(encoding="utf-8") == "# my custom reference notes\n"
+    assert "kept unmanaged" in removed["message"]
+
+
+def test_install_rolls_back_first_file_if_second_file_fails(home, monkeypatch):
+    skills_dir = skill.global_skills_dir()
+    skill_dir = skills_dir / "ghosthand"
+    skill_file = skill_dir / "SKILL.md"
+    ref_file = skill_dir / "REFERENCE.md"
+
+    # Fresh install failure on REFERENCE.md rolls back SKILL.md and names REFERENCE.md.
+    original_replace = skill.os.replace
+
+    def fail_on_ref(src, dst):
+        if Path(dst) == ref_file:
+            raise PermissionError("disk read-only")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(skill.os, "replace", fail_on_ref)
+    with pytest.raises(skill.ClientError) as exc_info:
+        skill.install(skills_dir)
+    assert exc_info.value.error_code == "SKILL_IO_ERROR"
+    assert "REFERENCE.md" in str(exc_info.value)
+    assert not skill_file.exists()
+    assert not ref_file.exists()
+
+    # Update failure on REFERENCE.md restores previous SKILL.md bytes.
+    monkeypatch.setattr(skill.os, "replace", original_replace)
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    old_skill = skill.render_managed("---\nname: ghosthand\n---\nold v1\n")
+    skill_file.write_text(old_skill, encoding="utf-8")
+    monkeypatch.setattr(skill.os, "replace", fail_on_ref)
+    with pytest.raises(skill.ClientError) as exc_info:
+        skill.install(skills_dir)
+    assert exc_info.value.error_code == "SKILL_IO_ERROR"
+    assert "REFERENCE.md" in str(exc_info.value)
+    assert skill_file.read_text(encoding="utf-8") == old_skill
+    assert not ref_file.exists()

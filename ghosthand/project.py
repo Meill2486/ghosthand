@@ -566,6 +566,33 @@ class SSHProject:
                 )
             )
 
+    async def ssh_read_files(
+        self,
+        files: Annotated[
+            list[remote_files.ReadFileSpec],
+            Field(min_length=1, max_length=remote_files.MAX_BATCH_READ_FILES),
+        ],
+        max_chars: Annotated[int, Field(strict=True, ge=100)] | None = None,
+    ) -> dict[str, Any]:
+        """Read multiple UTF-8 files in one request (up to 20 files) with a shared character budget, per-file SHA-256, and partial-failure reporting."""
+        initial_path = (
+            files[0]["path"]
+            if isinstance(files, list)
+            and files
+            and isinstance(files[0], dict)
+            and isinstance(files[0].get("path"), str)
+            else "."
+        )
+        async with self._request("path", initial_path) as details:
+            return self._with_target(
+                await remote_files.read_files(
+                    self,
+                    details,
+                    files,
+                    max_chars=max_chars,
+                )
+            )
+
     async def ssh_write_file(
         self,
         rel_path: str,

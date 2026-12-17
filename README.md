@@ -48,9 +48,9 @@ py -m venv .venv
 If you skipped `--with-skill` during installation, or want a project/custom scope:
 
 ```powershell
-ghosthand skill install                        # global: ~/.agents/skills/ghosthand/SKILL.md
-ghosthand skill install --project .            # project: ./.agents/skills/ghosthand/SKILL.md
-ghosthand skill install --dir .claude/skills   # custom: <dir>/ghosthand/SKILL.md
+ghosthand skill install                        # global: ~/.agents/skills/ghosthand/{SKILL.md,REFERENCE.md}
+ghosthand skill install --project .            # project: ./.agents/skills/ghosthand/{SKILL.md,REFERENCE.md}
+ghosthand skill install --dir .claude/skills   # custom: <dir>/ghosthand/{SKILL.md,REFERENCE.md}
 ghosthand skill status                         # check installation & sync state
 ```
 
@@ -108,22 +108,23 @@ For path confinement (`SSH_RESTRICT_TO_ROOT`, `SSH_READONLY_ROOTS`, `SSH_WRITABL
 
 ## Daily Use & Maintenance
 
-Once the Skill is installed and a project folder contains `.ghosthand.env`, AI agents operate the remote workspace automatically using `ghosthand` (`info`, `ls`, `search`, `read`, `patch`, `write`, `pull`, `push`, `exec`, `output`, `job`, `sudo`). For full command syntax and Agent-specific rules, see [ghosthand/templates/skill/SKILL.md](ghosthand/templates/skill/SKILL.md) or run `ghosthand <command> --help`.
+Once the Skill is installed and a project folder contains `.ghosthand.env`, AI agents operate the remote workspace automatically using `ghosthand` (`info`, `ls`, `search`, `read`, `patch`, `write`, `pull`, `push`, `exec`, `output`, `job`, `sudo`). The managed Skill bundle pairs a concise quick-reference ([SKILL.md](ghosthand/templates/skill/SKILL.md)) with an on-demand detailed reference ([REFERENCE.md](ghosthand/templates/skill/REFERENCE.md)); you can also run `ghosthand <command> --help`.
 
-- `ghosthand info` / `ssh_info`: single read-only round-trip overview of the remote target, transport (`ssh`/`wsl`), resolved `root`, writability, path policy, `sudo_enabled`, `output_limit`, host/user/OS/kernel/shell, and installed tools (`rg`, `git`, `python3`, `sudo`), plus `wsl_distro` in WSL mode.
-- `ghosthand read --tail-lines N` / `--tail-bytes N` (`ssh_read_file`): offset-based tail reads (up to 4 MiB scan/bytes) bypassing the 32 MiB full-read limit and prioritizing the newest trailing content when capped by `SSH_MAX_OUTPUT_CHARS`.
+- `ghosthand info` / `ssh_info`: single read-only round-trip overview of the remote target, transport (`ssh`/`wsl`), resolved `root`, writability, path policy, `sudo_enabled`, `output_limit` (default `SSH_MAX_OUTPUT_CHARS=12000`), host/user/OS/kernel/shell, and installed tools (`rg`, `git`, `python3`, `sudo`), plus `wsl_distro` in WSL mode.
+- `ghosthand read <path...>` (`ssh_read_file` / `ssh_read_files`): supports multi-path batch reads (`ghosthand read a.py b.py [--max-chars N]` / `ssh_read_files`) returning multiple file slices and each file's full `sha256` under a shared character budget (default `12000`, isolating per-file errors without aborting the batch), as well as `--tail-lines N` / `--tail-bytes N` offset-based tail reads (up to 4 MiB scan/bytes) bypassing the 32 MiB full-read limit and prioritizing the newest trailing content when capped.
 - `ghosthand search` / `ssh_search`: supports multiple positional paths (`ghosthand search "pattern" src app.py`; `paths` list on MCP/Daemon, mutually exclusive with non-default `sub_path`), `-e`/`--pattern` (or `--`) for leading-dash patterns, and automatic capability probing for legacy `rg` / `git grep` without extra SSH round-trips.
-- `ghosthand exec` / `ssh_exec` stdin & PowerShell escaping: pass independent UTF-8 stdin data via `--input`, `--input-b64`, `--input-stdin`, `--input-stdin-b64`, or `--input-file` (`stdin` on `ssh_exec`), keeping `--stdin` / `--stdin-b64` strictly for the shell command. Under Windows PowerShell (5.1 and 7), pass any command containing `$` variables, Go templates (`{{...}}`), mixed quotes, `awk`/`jq`, or pipes `|` via `--stdin-b64` or `--command-b64` instead of inline escaping, and pipe stdin data to inline interpreters via `--input-stdin-b64 -- python3 -`. Truncated `exec` output prepends `[truncated ... output_id=...]` before `stdout`, and `output` / `job status` prepend `# ...` pagination headers before content so outer terminal tail truncation never loses `output_id`, `next_offset`, or `state`.
-- `ghosthand output <output_id>`: in Daemon mode, truncated `exec` output (up to 200k ANSI-stripped, credential-redacted chars per stream) is persisted per project under `state_dir()/outputs/<project_hash>/` (atomic `0600` writes, 8-entry FIFO cap, 1-hour TTL), surviving daemon restarts, `daemon reload`, and Windows Job Object termination without reopening SSH.
-- `ghosthand patch`: supports `--old-b64` / `--new-b64` for single-edit exact UTF-8 Base64 values (composable with `--old`, `--new`, `--delete`), and `--unified` with `--stdin` / `--stdin-b64` / `--edits-file` / `--edits-b64` for single-file multi-hunk unified diffs (normalizes CRLF to LF for PowerShell here-strings in both Windows PowerShell 5.1 and PowerShell 7):
+- `ghosthand exec` / `ssh_exec` stdin, LF fidelity & tiered PowerShell passing: pass independent UTF-8 stdin data via `--input`, `--input-b64`, `--input-stdin`, `--input-stdin-b64`, or `--input-file` (`stdin` on `ssh_exec`), keeping `--stdin` / `--stdin-b64` strictly for the shell command. On Windows, the CLI preserves raw remote LF on `stdout`/`stderr` (no `\r\n` translation or `\r\r\n` doubling). Pure ASCII commands (including `$`, `{{...}}`, mixed quotes, `awk`/`jq`, or pipes `|`) and PowerShell 7 (`pwsh`, UTF-8 without BOM by default) can pipe here-strings directly to `--stdin` without Base64 (the CLI strips UTF-8 BOM and normalizes command CRLF to LF); reserve `--stdin-b64` / `--command-b64` or `--from-file` / `--input-file` for Windows PowerShell 5.1 (`powershell.exe`) non-ASCII text or exact-byte payloads (`write`, `exec --input-*`). Truncated `exec` output prepends `[truncated ... output_id=...]` before `stdout`, and `output` / `job status` prepend `# ...` pagination headers before content so outer terminal tail truncation never loses `output_id`, `next_offset`, or `state`.
+- `ghosthand output <output_id>` & `ghosthand job`: in Daemon mode, truncated `exec` output (up to 200k ANSI-stripped, credential-redacted chars per stream) is persisted per project under `state_dir()/outputs/<project_hash>/` (atomic `0600` writes, 8-entry FIFO cap, 1-hour TTL), surviving daemon restarts, `daemon reload`, and Windows Job Object termination without reopening SSH. `ghosthand job start` (`ssh_job_start`) runs commands via the remote login shell (`$SHELL`, falling back to `/bin/sh`) matching `exec`, and `job status --tail-lines` aligns truncation to line boundaries.
+- `ghosthand patch`: supports `--old-b64` / `--new-b64` for single-edit exact UTF-8 Base64 values (composable with `--old`, `--new`, `--delete`), and `--unified` with `--stdin` / `--stdin-b64` / `--edits-file` / `--edits-b64` for single-file multi-hunk unified diffs (`--unified` normalizes input CRLF to LF and targets LF remote files; for remote `eol=crlf` files use JSON edits or `--old-b64`/`--new-b64`):
 
 ```powershell
-[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(@'
+# Pure ASCII or PowerShell 7 (pwsh): pipe directly via --stdin (use --stdin-b64 for PS 5.1 non-ASCII)
+@'
 @@
  context
 -old line
 +new line
-'@)) | ghosthand patch src/app.py --sha256 $sha --unified --stdin-b64
+'@ | ghosthand patch src/app.py --sha256 $sha --unified --stdin
 ```
 
 Common user maintenance commands:
@@ -191,7 +192,7 @@ args = ["D:/ghosthand/server.py"]
 ## Documentation
 
 - [Reference Guide](docs/reference.md) ([简体中文](docs/reference.zh-CN.md)): full environment variable table, path & security policies, daemon/update mechanics, WSL/sudo boundaries, and MCP tool & error-code contracts.
-- [Agent Skill](ghosthand/templates/skill/SKILL.md): Agent-facing CLI workflow, truncation/paging rules, and PowerShell Base64 idioms.
+- [Agent Skill](ghosthand/templates/skill/SKILL.md) & [Skill Reference](ghosthand/templates/skill/REFERENCE.md): Agent-facing CLI quick-reference, detailed edge-case rules, truncation/paging workflow, and tiered PowerShell idioms.
 - Templates: [SSH template](ghosthand/templates/ssh/.ghosthand.env.example) and [WSL template](ghosthand/templates/wsl/.ghosthand.env.example).
 
 ## Verification & Tests

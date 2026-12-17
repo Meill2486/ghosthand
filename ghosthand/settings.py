@@ -20,7 +20,7 @@ from .validation import (
     _valid_wsl_distro,
 )
 
-OUTPUT_LIMIT = 20_000
+OUTPUT_LIMIT = 12_000
 # Project dotenv files in precedence order; the first marks the project root for upward search.
 PROJECT_ENV_FILES = (".ghosthand.env", ".env")
 

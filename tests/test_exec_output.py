@@ -233,11 +233,11 @@ def test_output_cache_line_aligned_paging_and_flexible_length():
     assert "".join(chunks) == data
 
     # Explicit length > 8,000 up to limit works and stays line-aligned.
-    medium = cache.page(oid, "stdout", 0, 15_000, OUTPUT_LIMIT)
-    assert 8_000 < len(medium["content"]) <= 15_000
+    medium = cache.page(oid, "stdout", 0, 10_000, OUTPUT_LIMIT)
+    assert 8_000 < len(medium["content"]) <= 10_000
     assert medium["content"].endswith("\n")
     capped = cache.page(oid, "stdout", 0, 50_000, OUTPUT_LIMIT)
-    assert 15_000 < len(capped["content"]) <= OUTPUT_LIMIT
+    assert 10_000 < len(capped["content"]) <= OUTPUT_LIMIT
     assert capped["content"].endswith("\n")
 
     # Single line longer than page size falls back cleanly to raw slice for forward progress.
@@ -245,8 +245,8 @@ def test_output_cache_line_aligned_paging_and_flexible_length():
     long_buf = PagedOutputBuffer(OUTPUT_LIMIT)
     long_buf.append(long_line, final=True)
     long_oid = cache.store({"stdout": long_buf, "stderr": err_buf})
-    p1 = cache.page(long_oid, "stdout", 0, 15_000, OUTPUT_LIMIT)
-    assert len(p1["content"]) == 15_000 and p1["next_offset"] == 15_000
+    p1 = cache.page(long_oid, "stdout", 0, 10_000, OUTPUT_LIMIT)
+    assert len(p1["content"]) == 10_000 and p1["next_offset"] == 10_000
     p2 = cache.page(long_oid, "stdout", 0, 50_000, OUTPUT_LIMIT)
     assert len(p2["content"]) == OUTPUT_LIMIT and p2["next_offset"] == OUTPUT_LIMIT
 

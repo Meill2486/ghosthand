@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 import difflib
 import inspect
@@ -13,7 +14,7 @@ from contextlib import aclosing, suppress
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from stat import S_IMODE, S_ISGID, S_ISREG, S_ISUID
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, NamedTuple, cast
 from uuid import uuid4
 
 import anyio
@@ -24,7 +25,7 @@ from asyncssh.constants import (
     FILEXFER_TYPE_SYMLINK,
 )
 from pydantic import ConfigDict, Field, with_config
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 from .backend import (
     DirEntry,
@@ -40,6 +41,7 @@ from .errors import (
     MISSING_PATH,
     NOT_A_DIRECTORY,
     PERMISSION_ERRORS,
+    RECONNECT_ERRORS,
     UNSUPPORTED_ERRORS,
     GhosthandError,
 )
@@ -53,6 +55,8 @@ MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_TAIL_BYTES = 4 * 1024 * 1024
 MAX_TAIL_LINES = 100_000
 MAX_TAIL_SCAN_BYTES = 4 * 1024 * 1024
+MAX_BATCH_READ_FILES = 20
+_BATCH_READ_CONCURRENCY = 4
 _SFTP_READ_SIZE = 256 * 1024
 _LS_SCAN_MIN = 2000
 
@@ -221,7 +225,7 @@ async def _read_file_range(
         if bytes_read > MAX_FILE_BYTES:
             raise GhosthandError(
                 "FILE_TOO_LARGE",
-                f"File size ({bytes_read} bytes) exceeds the 32 MiB read limit; use exec with head/tail/sed",
+                f"File size ({bytes_read} bytes) exceeds the 32 MiB read limit; use --tail-lines/--tail-bytes or exec with head/tail/sed",
             )
         if b"\x00" in chunk:
             raise GhosthandError(
@@ -994,12 +998,274 @@ async def read_file(
         if attrs.size is not None and attrs.size > MAX_FILE_BYTES:
             raise GhosthandError(
                 "FILE_TOO_LARGE",
-                f"File size ({attrs.size} bytes) exceeds the 32 MiB read limit; use exec with head/tail/sed",
+                f"File size ({attrs.size} bytes) exceeds the 32 MiB read limit; use --tail-lines/--tail-bytes or exec with head/tail/sed",
             )
         async with sftp.open(resolved, "rb") as file:
             return await _read_file_range(
                 file, start_line, resolved_end_line, project.settings.output_limit
             )
+
+    return {**await project._run_idempotent(_op), **details}
+
+
+@with_config(ConfigDict(extra="forbid"))
+class ReadFileSpec(TypedDict):
+    path: str
+    start_line: NotRequired[Annotated[int, Field(strict=True, ge=1)]]
+    end_line: NotRequired[Annotated[int, Field(strict=True, ge=1)] | None]
+
+
+class _NormalizedReadSpec(NamedTuple):
+    raw_path: str
+    parsed: PurePosixPath
+    start_line: int
+    end_line: int
+
+
+_READ_SPEC_KEYS = frozenset({"path", "start_line", "end_line"})
+
+
+async def read_files(
+    project: ProjectContext,
+    details: dict[str, Any],
+    items: list[ReadFileSpec],
+    max_chars: int | None = None,
+) -> dict[str, Any]:
+    """Read multiple UTF-8 files with bounded concurrency, per-file error isolation, and a shared character budget."""
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH_READ_FILES:
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            f"Expected between 1 and {MAX_BATCH_READ_FILES} files to read",
+            fields=["files"],
+        )
+    if max_chars is not None:
+        if (
+            isinstance(max_chars, bool)
+            or not isinstance(max_chars, int)
+            or max_chars < 100
+        ):
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "max_chars must be an integer >= 100",
+                fields=["max_chars"],
+            )
+        total_budget = min(max_chars, project.settings.output_limit)
+    else:
+        total_budget = project.settings.output_limit
+
+    restrict = project.settings.effective_restrict_to_root
+    read_roots = project.settings.all_read_roots
+    normalized: list[_NormalizedReadSpec] = []
+    for item in items:
+        if (
+            not isinstance(item, dict)
+            or not (set(item) <= _READ_SPEC_KEYS)
+            or "path" not in item
+        ):
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                'Each file entry must be {"path": str, "start_line"?: int >= 1, "end_line"?: int >= 1 | null}',
+                fields=["files"],
+            )
+        raw_path = item["path"]
+        if not isinstance(raw_path, str):
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "Each file entry path must be a string",
+                fields=["files"],
+            )
+        details["path"] = raw_path
+        parsed = parse_read_path(raw_path, read_roots, restrict=restrict)
+        start_line_val: Any = item.get("start_line", 1)
+        if (
+            isinstance(start_line_val, bool)
+            or not isinstance(start_line_val, int)
+            or start_line_val < 1
+        ):
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "Expected 1 <= start_line <= end_line",
+                fields=["files"],
+            )
+        end_line_val: Any = item.get("end_line")
+        if end_line_val is None:
+            resolved_end_line = start_line_val + 199
+        elif isinstance(end_line_val, bool) or not isinstance(end_line_val, int):
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "Expected 1 <= start_line <= end_line",
+                fields=["files"],
+            )
+        else:
+            resolved_end_line = end_line_val
+        if resolved_end_line < start_line_val:
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "Expected 1 <= start_line <= end_line",
+                fields=["files"],
+            )
+        normalized.append(
+            _NormalizedReadSpec(raw_path, parsed, start_line_val, resolved_end_line)
+        )
+    details["path"] = normalized[0].raw_path
+
+    async def _read_one(
+        sftp: RemoteFileSystem,
+        root: PurePosixPath,
+        spec: _NormalizedReadSpec,
+    ) -> dict[str, Any]:
+        current_path = str(spec.parsed if spec.parsed.is_absolute() else root / spec.parsed)
+        try:
+            resolved_path, _ = await resolve_read_path(
+                sftp, root, read_roots, spec.raw_path, restrict=restrict
+            )
+            current_path = str(resolved_path)
+            attrs = await sftp.stat(current_path)
+            if attrs.type == FILEXFER_TYPE_DIRECTORY:
+                raise GhosthandError(
+                    "IS_A_DIRECTORY",
+                    "Path is a directory, not a regular file (use ls)",
+                )
+            if attrs.type != FILEXFER_TYPE_REGULAR:
+                raise GhosthandError("PATH_NOT_FOUND", "Path must be a regular file")
+            if attrs.size is not None and attrs.size > MAX_FILE_BYTES:
+                raise GhosthandError(
+                    "FILE_TOO_LARGE",
+                    f"File size ({attrs.size} bytes) exceeds the 32 MiB read limit; use --tail-lines/--tail-bytes or exec with head/tail/sed",
+                )
+            async with sftp.open(current_path, "rb") as file:
+                data = await _read_file_range(
+                    file, spec.start_line, spec.end_line, total_budget
+                )
+            return {
+                "ok": True,
+                "path": current_path,
+                "requested_path": spec.raw_path,
+                **data,
+            }
+        except RECONNECT_ERRORS + (asyncssh.ChannelOpenError, asyncio.TimeoutError):
+            raise
+        except GhosthandError as exc:
+            return {
+                "ok": False,
+                "path": current_path,
+                "requested_path": spec.raw_path,
+                "error_code": exc.error_code,
+                "message": str(exc),
+            }
+        except MISSING_PATH:
+            return {
+                "ok": False,
+                "path": current_path,
+                "requested_path": spec.raw_path,
+                "error_code": "PATH_NOT_FOUND",
+                "message": "File or directory does not exist",
+            }
+        except NOT_A_DIRECTORY:
+            return {
+                "ok": False,
+                "path": current_path,
+                "requested_path": spec.raw_path,
+                "error_code": "NOT_A_DIRECTORY",
+                "message": "Path is not a directory",
+            }
+        except PERMISSION_ERRORS:
+            return {
+                "ok": False,
+                "path": current_path,
+                "requested_path": spec.raw_path,
+                "error_code": "PERMISSION_DENIED",
+                "message": "Remote file access denied",
+            }
+        except FS_ERRORS:
+            return {
+                "ok": False,
+                "path": current_path,
+                "requested_path": spec.raw_path,
+                "error_code": "IO_ERROR",
+                "message": "Remote file operation failed",
+            }
+
+    async def _op(
+        _connection: RemoteConnection,
+        sftp: RemoteFileSystem,
+        root: PurePosixPath,
+    ) -> dict[str, Any]:
+        sem = asyncio.Semaphore(_BATCH_READ_CONCURRENCY)
+
+        async def _bounded(spec: _NormalizedReadSpec) -> dict[str, Any]:
+            async with sem:
+                return await _read_one(sftp, root, spec)
+
+        tasks = [asyncio.create_task(_bounded(spec)) for spec in normalized]
+        try:
+            raw_results = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        # Apply the shared character budget deterministically in input order while preserving metadata/sha256.
+        remaining_budget = total_budget
+        used_chars = 0
+        results: list[dict[str, Any]] = []
+        for entry in raw_results:
+            if not entry["ok"]:
+                results.append(entry)
+                continue
+            content: str = entry["content"]
+            content_truncated = bool(entry["content_truncated"])
+            start_line: int = entry["start_line"]
+            end_line: int | None = entry["end_line"]
+            budget_exhausted = False
+            if content:
+                if remaining_budget <= 0:
+                    content = ""
+                    content_truncated = True
+                    budget_exhausted = True
+                    end_line = None
+                elif len(content) > remaining_budget:
+                    content = content[:remaining_budget]
+                    used_chars += len(content)
+                    remaining_budget = 0
+                    content_truncated = True
+                    budget_exhausted = True
+                    kept_lines = sum(1 for _ in io.StringIO(content, newline=""))
+                    end_line = start_line + kept_lines - 1
+                else:
+                    used_chars += len(content)
+                    remaining_budget -= len(content)
+                    if content_truncated and remaining_budget <= 0:
+                        budget_exhausted = True
+            item_out: dict[str, Any] = {
+                "ok": True,
+                "path": entry["path"],
+                "requested_path": entry["requested_path"],
+                "content": content,
+                "content_truncated": content_truncated,
+                "start_line": start_line,
+                "end_line": end_line,
+                "total_lines": entry["total_lines"],
+                "eol": entry["eol"],
+                "sha256": entry["sha256"],
+            }
+            if budget_exhausted:
+                item_out["budget_exhausted"] = True
+            results.append(item_out)
+
+        if results:
+            details["path"] = results[0]["path"]
+        return {
+            "files": results,
+            "total_files": len(results),
+            "succeeded": sum(1 for r in results if r["ok"]),
+            "failed": sum(1 for r in results if not r["ok"]),
+            "total_chars": used_chars,
+            "max_chars": total_budget,
+            "truncated": any(r.get("content_truncated") for r in results if r["ok"]),
+        }
 
     return {**await project._run_idempotent(_op), **details}
 

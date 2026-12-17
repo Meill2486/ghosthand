@@ -151,10 +151,21 @@ async def perform(
                     tail_truncated = False
                 else:
                     lines = content.splitlines(keepends=True)
-                    raw_tail = "".join(lines[-tail_lines:])
+                    selected = lines[-tail_lines:]
                     cap = min(settings.output_limit, OUTPUT_PAGE_CHARS * 2)
-                    tail_truncated = len(raw_tail) > cap
-                    tail = raw_tail[-cap:] if tail_truncated else raw_tail
+                    kept: list[str] = []
+                    total_len = 0
+                    tail_truncated = False
+                    for line in reversed(selected):
+                        if total_len + len(line) > cap:
+                            tail_truncated = True
+                            if not kept:
+                                kept.append(line[-cap:])
+                            break
+                        kept.append(line)
+                        total_len += len(line)
+                    kept.reverse()
+                    tail = "".join(kept)
                 result.update(
                     content=tail,
                     offset=len(content) - len(tail),

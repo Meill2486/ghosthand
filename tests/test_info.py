@@ -243,6 +243,7 @@ async def test_wsl_info_root_user_missing_os_release_and_clean_path(monkeypatch)
     assert info["is_root"] is True
     assert info["os"] == "Linux 5.15.167.4-microsoft-standard-WSL2 x86_64"
     assert info["restrict_to_root"] is False
+    assert info["output_limit"] == 12_000
     assert info["readonly_roots"] == []
     assert info["writable_roots"] == []
     assert info["root_writable"] is True
@@ -357,7 +358,7 @@ def test_cli_info_text_and_json_output(monkeypatch, capsys, tmp_path):
         "readonly_roots": ["/var/log"],
         "writable_roots": ["/etc/nginx"],
         "sudo_enabled": True,
-        "output_limit": 20000,
+        "output_limit": 12000,
         "hostname": "devbox",
         "user": "dev",
         "uid": 1000,
@@ -388,7 +389,7 @@ def test_cli_info_text_and_json_output(monkeypatch, capsys, tmp_path):
         "host=devbox user=dev(uid=1000) os=Ubuntu 24.04.1 LTS (Linux 6.6.36 x86_64) shell=/bin/bash",
         (
             "policy=restricted readonly_roots=/var/log writable_roots=/etc/nginx "
-            "output_limit=20000 tools=rg:y,git:y,python3:y,sudo:n"
+            "output_limit=12000 tools=rg:y,git:y,python3:y,sudo:n"
         ),
     ]
 
@@ -472,7 +473,7 @@ def test_info_sanitizes_control_chars_in_cli_text_and_mcp_summary(monkeypatch, c
         "readonly_roots": [],
         "writable_roots": [],
         "sudo_enabled": False,
-        "output_limit": 20000,
+        "output_limit": 12000,
         "hostname": "\x1b]0;pwn\x07prod\r\nbox",
         "user": "dev\tuser",
         "uid": 1000,

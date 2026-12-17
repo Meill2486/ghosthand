@@ -342,7 +342,7 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         mode_parser.add_argument(
             "--with-skill",
             action="store_true",
-            help="Also install the project-level Skill (.agents/skills/ghosthand/SKILL.md); "
+            help="Also install the project-level Skill (.agents/skills/ghosthand/ SKILL.md + REFERENCE.md); "
             "--force overwrites a modified copy",
         )
 
@@ -353,7 +353,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> 
     """CLI entry point for `ghosthand init`, python -m ghosthand.init, and ghosthand-init."""
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
-            stream.reconfigure(errors="backslashreplace")
+            stream.reconfigure(errors="backslashreplace", newline="\n")
     parser = _build_parser(prog)
     try:
         args = parser.parse_args(argv)

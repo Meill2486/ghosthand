@@ -2107,6 +2107,24 @@ def test_help_documents_remote_project_root_and_absolute_paths(capsys):
     patch_help = capsys.readouterr().out
     for flag in ("--old-b64", "--new-b64", "--unified"):
         assert flag in patch_help
+    compact_patch_help = " ".join(patch_help.split())
+    assert "normalizes input CRLF to LF and matches LF remote files" in compact_patch_help
+    assert "--old-b64/--new-b64" in compact_patch_help
+
+    compact_exec_help = " ".join(exec_help.split())
+    assert "pure ASCII or PowerShell 7 `pwsh` can pipe directly" in compact_exec_help
+    assert "use --stdin-b64 for non-ASCII in Windows PowerShell 5.1" in compact_exec_help
+
+    assert cli.main(["output", "--help"]) == 0
+    output_help = capsys.readouterr().out
+    compact_output_help = " ".join(output_help.split())
+    assert "up to SSH_MAX_OUTPUT_CHARS, default 12000" in compact_output_help
+    assert "20000" not in compact_output_help
+
+    assert cli.main(["job", "status", "--help"]) == 0
+    job_status_help = capsys.readouterr().out
+    compact_job_status_help = " ".join(job_status_help.split())
+    assert "up to SSH_MAX_OUTPUT_CHARS, default 12000" in compact_job_status_help
 
 
 def test_patch_old_and_new_base64(monkeypatch, capsys, tmp_path):
@@ -2735,3 +2753,111 @@ def test_sudo_cli_event_notice_flushes_and_handles_timeout_variants(monkeypatch)
         "[ghosthand] sudo approved; running remote command...",
     ]
     assert sum(1 for kind, _ in ops if kind == "flush") == 5
+
+
+def test_cli_main_preserves_raw_lf_and_remote_crlf_without_windows_translation(
+    monkeypatch,
+):
+    class TrackingTextIOWrapper(io.TextIOWrapper):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.reconfigure_calls: list[dict[str, object]] = []
+
+        def reconfigure(self, **kwargs):
+            self.reconfigure_calls.append(dict(kwargs))
+            return super().reconfigure(**kwargs)
+
+    def make_streams(*, encoding: str = "utf-8", newline: str | None = None):
+        out_buf = io.BytesIO()
+        err_buf = io.BytesIO()
+        out_stream = TrackingTextIOWrapper(
+            out_buf, encoding=encoding, errors="strict", newline=newline
+        )
+        err_stream = TrackingTextIOWrapper(
+            err_buf, encoding=encoding, errors="strict", newline=newline
+        )
+        monkeypatch.setattr(sys, "stdout", out_stream)
+        monkeypatch.setattr(sys, "stderr", err_stream)
+        return out_buf, err_buf, out_stream, err_stream
+
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "exec": {
+                "stdout": "a\nb\n",
+                "stderr": "e1\ne2\n",
+                "exit_code": 0,
+                "process_state": "exited",
+                "duration_ms": 2,
+                "timed_out": False,
+            }
+        },
+    )
+
+    for initial_newline in (None, "\r\n"):
+        # 1. Remote LF stays raw LF (no Windows \r\n translation) on both stdout and stderr.
+        fake.results["exec"] = {
+            "stdout": "a\nb\n",
+            "stderr": "e1\ne2\n",
+            "exit_code": 0,
+            "process_state": "exited",
+            "duration_ms": 2,
+            "timed_out": False,
+        }
+        out_buf, err_buf, out_stream, err_stream = make_streams(newline=initial_newline)
+        assert cli.main(["exec", "true"]) == 0
+        out_stream.flush()
+        err_stream.flush()
+        assert out_stream.reconfigure_calls == [
+            {"errors": "backslashreplace", "newline": "\n"}
+        ]
+        assert err_stream.reconfigure_calls == [
+            {"errors": "backslashreplace", "newline": "\n"}
+        ]
+        assert out_buf.getvalue() == b"a\nb\n"
+        assert err_buf.getvalue() == b"e1\ne2\n"
+
+        # 2. Remote CRLF stays exact CRLF (no \r\r\n double-CR corruption).
+        fake.results["exec"] = {
+            "stdout": "a\r\nb\r\n",
+            "stderr": "e1\r\ne2\r\n",
+            "exit_code": 0,
+            "process_state": "exited",
+            "duration_ms": 2,
+            "timed_out": False,
+        }
+        out_buf, err_buf, out_stream, err_stream = make_streams(newline=initial_newline)
+        assert cli.main(["exec", "true"]) == 0
+        out_stream.flush()
+        err_stream.flush()
+        assert out_buf.getvalue() == b"a\r\nb\r\n"
+        assert err_buf.getvalue() == b"e1\r\ne2\r\n"
+
+        # 3. --json output (success on stdout and error on stderr) emits clean LF bytes only.
+        out_buf, err_buf, out_stream, err_stream = make_streams(newline=initial_newline)
+        assert cli.main(["exec", "--json", "true"]) == 0
+        out_stream.flush()
+        raw_json = out_buf.getvalue()
+        assert b"\n" in raw_json and b"\r\n" not in raw_json
+        assert json.loads(raw_json.decode("utf-8"))["stdout"] == "a\r\nb\r\n"
+
+        out_buf, err_buf, out_stream, err_stream = make_streams(newline=initial_newline)
+        assert cli.main(["--json", "-V", "extra"]) == 1
+        err_stream.flush()
+        raw_err = err_buf.getvalue()
+        assert b"\n" in raw_err and b"\r\n" not in raw_err
+        assert json.loads(raw_err.decode("utf-8"))["error_code"] == "INVALID_ARGUMENT"
+
+    # 4. Legacy cp1252 stream combines backslashreplace with raw LF preservation.
+    fake.results["exec"] = {
+        "stdout": "中文\nline2\n",
+        "stderr": "",
+        "exit_code": 0,
+        "process_state": "exited",
+        "duration_ms": 1,
+        "timed_out": False,
+    }
+    out_buf, _, out_stream, _ = make_streams(encoding="cp1252", newline="\r\n")
+    assert cli.main(["exec", "true"]) == 0
+    out_stream.flush()
+    assert out_buf.getvalue() == b"\\u4e2d\\u6587\nline2\n"

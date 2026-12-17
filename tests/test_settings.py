@@ -10,6 +10,7 @@ import pytest
 from ghosthand.errors import GhosthandError
 from ghosthand.project import SSHProject
 from ghosthand.settings import (
+    OUTPUT_LIMIT,
     Settings,
     config_fingerprint,
     file_fingerprint,
@@ -68,6 +69,8 @@ async def test_settings_merge_project_files_and_process_env(project_env, monkeyp
     monkeypatch.setenv("SSH_USER", "process-user")
 
     settings = Settings.from_env()
+    assert OUTPUT_LIMIT == 12_000
+    assert settings.output_limit == 12_000
     assert settings.host == "project.example"
     assert settings.user == "process-user"
     assert settings.root == PurePosixPath("/fallback")
@@ -110,6 +113,7 @@ def test_wsl_settings_explicit_default_and_empty_override(project_env, monkeypat
     )
     settings = Settings.from_env()
     assert settings.is_wsl
+    assert settings.output_limit == 12_000
     assert settings.wsl_distro == "Ubuntu-22.04"
     assert settings.wsl_user is None
     assert settings.target == "wsl:Ubuntu-22.04"

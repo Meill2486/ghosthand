@@ -19,6 +19,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -802,7 +803,7 @@ def _run_smoke_test(repo_dir: Path) -> str:
 
 def _sync_global_skill(
     *,
-    old_template: str | None,
+    old_templates: Mapping[str, str] | None,
     with_skill: bool,
     no_skill: bool,
     force: bool,
@@ -810,13 +811,14 @@ def _sync_global_skill(
     if no_skill:
         return {"status": "skipped", "message": "Skill sync skipped (--no-skill)"}, False
 
-    new_template = skill.template()
+    new_templates = skill.templates()
     template_changed = (
-        old_template is not None and skill.templates_differ(old_template, new_template)
+        old_templates is not None
+        and skill.templates_differ(old_templates, new_templates)
     )
     global_dir = skill.global_skills_dir()
     try:
-        current = skill.status(global_dir, legacy_template=old_template)
+        current = skill.status(global_dir, legacy_templates=old_templates)
     except ClientError as exc:
         return {
             "status": "error",
@@ -837,7 +839,9 @@ def _sync_global_skill(
         if not with_skill:
             return current, template_changed
         try:
-            report = skill.install(global_dir, force=force, legacy_template=old_template)
+            report = skill.install(
+                global_dir, force=force, legacy_templates=old_templates
+            )
         except ClientError as exc:
             return {
                 "path": current["path"],
@@ -848,9 +852,11 @@ def _sync_global_skill(
         return report, template_changed
 
     if state == "up_to_date":
-        # Re-run install() so legacy unmarked files matching the template get stamped with the marker.
+        # Re-run install() so legacy unmarked files matching the templates get stamped with the marker.
         try:
-            report = skill.install(global_dir, force=False, legacy_template=old_template)
+            report = skill.install(
+                global_dir, force=False, legacy_templates=old_templates
+            )
         except ClientError as exc:
             return {
                 "path": current["path"],
@@ -862,7 +868,9 @@ def _sync_global_skill(
 
     if state == "outdated":
         try:
-            report = skill.install(global_dir, force=False, legacy_template=old_template)
+            report = skill.install(
+                global_dir, force=False, legacy_templates=old_templates
+            )
         except ClientError as exc:
             return {
                 "path": current["path"],
@@ -874,19 +882,31 @@ def _sync_global_skill(
 
     # state == "modified"
     if not force:
+        raw_files = current.get("files")
+        skill_dir = Path(str(current["path"])).parent
+        modified_paths = (
+            [
+                str(skill_dir / name)
+                for name in skill.SKILL_FILES
+                if raw_files.get(name) == "modified"  # pyright: ignore[reportUnknownMemberType]
+            ]
+            if isinstance(raw_files, dict)
+            else []
+        )
+        target_label = ", ".join(modified_paths) if modified_paths else str(current["path"])
         warning = (
-            f"Global Skill at {current['path']} was modified locally and was kept unchanged; "
+            f"Global Skill at {target_label} was modified locally and was kept unchanged; "
             "run `ghosthand skill install --force` to overwrite it."
         )
         return {
             "path": current["path"],
             "status": "modified_skipped",
             "warning": warning,
-            "message": f"Skill modified (skipped): {current['path']}",
+            "message": f"Skill modified (skipped): {target_label}",
         }, template_changed
 
     try:
-        report = skill.install(global_dir, force=True, legacy_template=old_template)
+        report = skill.install(global_dir, force=True, legacy_templates=old_templates)
     except ClientError as exc:
         return {
             "path": current["path"],
@@ -945,9 +965,9 @@ def run_update(
     current_sha = _current_head(repo_dir)
 
     # Step 2: pre-update Skill baseline and explicit --with-skill symlink/conflict preflight
-    old_template: str | None = None
+    old_templates: dict[str, str] | None = None
     if not no_skill:
-        old_template = skill.template()
+        old_templates = skill.templates()
         if with_skill:
             skill.preflight_writable(skill.global_skills_dir())
 
@@ -978,7 +998,7 @@ def run_update(
 
     if pinned_sha == current_sha:
         skill_report, template_changed = _sync_global_skill(
-            old_template=old_template,
+            old_templates=old_templates,
             with_skill=with_skill,
             no_skill=no_skill,
             force=force,
@@ -1109,7 +1129,7 @@ def run_update(
 
     # Step 6: Skill sync finalization (after daemon.lock is released)
     skill_report, template_changed = _sync_global_skill(
-        old_template=old_template,
+        old_templates=old_templates,
         with_skill=with_skill,
         no_skill=no_skill,
         force=force,

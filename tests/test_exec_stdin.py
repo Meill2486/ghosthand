@@ -226,7 +226,7 @@ async def test_exec_stdin_merge_stderr_places_redir_after_ready_marker(remote):
     match = _MARKER_RE.search(wrapper)
     assert match is not None
     marker_pos = wrapper.index(match.group(0))
-    exec_pos = wrapper.index('exec "${SHELL:-/bin/sh}" -c "$1" 2>&1')
+    exec_pos = wrapper.index('exec "$sh_bin" -c "$1" 2>&1')
     assert marker_pos < exec_pos
 
 

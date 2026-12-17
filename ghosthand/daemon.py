@@ -35,6 +35,7 @@ from .ipc import (
     user_config_path,
 )
 from .project import SSHProject
+from .remote_files import MAX_BATCH_READ_FILES
 from .settings import Settings, config_fingerprint, file_fingerprint, find_project_dir
 
 if sys.version_info >= (3, 11):
@@ -75,6 +76,13 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
             "end_line": ((int, _NONE), None),
             "tail_lines": ((int, _NONE), None),
             "tail_bytes": ((int, _NONE), None),
+        },
+    ),
+    "read_files": (
+        "ssh_read_files",
+        {
+            "files": ((list,), _REQUIRED),
+            "max_chars": ((int, _NONE), None),
         },
     ),
     "write": (
@@ -169,6 +177,7 @@ _CANCELLABLE_ACTIONS = frozenset(
         "ls",
         "search",
         "read",
+        "read_files",
         "pull",
         "exec",
         "output",
@@ -293,6 +302,48 @@ def _arguments(action: str, params: object) -> dict[str, Any]:
             "tail_lines and tail_bytes cannot be combined with start_line or end_line",
             fields=["start_line", "end_line", "tail_lines", "tail_bytes"],
         )
+    if action == "read_files":
+        files = arguments["files"]
+        if not 1 <= len(files) <= MAX_BATCH_READ_FILES:
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                f"files must contain between 1 and {MAX_BATCH_READ_FILES} items",
+                fields=["files"],
+            )
+        for item in files:
+            if (
+                not isinstance(item, dict)
+                or not (set(item) <= {"path", "start_line", "end_line"})
+                or not isinstance(item.get("path"), str)
+                or (
+                    "start_line" in item
+                    and (
+                        isinstance(item["start_line"], bool)
+                        or not isinstance(item["start_line"], int)
+                        or item["start_line"] < 1
+                    )
+                )
+                or (
+                    "end_line" in item
+                    and item["end_line"] is not None
+                    and (
+                        isinstance(item["end_line"], bool)
+                        or not isinstance(item["end_line"], int)
+                        or item["end_line"] < 1
+                    )
+                )
+            ):
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    'files must be a list of {"path": str, "start_line"?: int >= 1, "end_line"?: int >= 1 | null}',
+                    fields=["files"],
+                )
+        if arguments["max_chars"] is not None and arguments["max_chars"] < 100:
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "max_chars must be an integer >= 100",
+                fields=["max_chars"],
+            )
     if action == "output" and arguments["stream"] not in ("stdout", "stderr"):
         raise GhosthandError(
             "INVALID_ARGUMENT", "stream must be stdout or stderr", fields=["stream"]

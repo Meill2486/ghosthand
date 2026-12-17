@@ -1276,10 +1276,12 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
     )
     dir_res = await project.ssh_search("timeout", "/var/log")
     dir_outer_cmd = connection.create_process.call_args.args[0]
-    assert dir_outer_cmd.startswith(
-        'cd -P /var/log && [ "$PWD" = /var/log ] || exit 125; exec setsid --wait '
+    dir_tokens = shlex.split(dir_outer_cmd)
+    assert dir_tokens[:2] == ["/bin/sh", "-c"]
+    assert dir_tokens[2].startswith(
+        'cd -P /var/log && [ "$PWD" = /var/log ] || exit 125; exec setsid --wait /bin/sh -c '
     )
-    dir_inner_cmd = shlex.split(dir_outer_cmd)[-1]
+    dir_inner_cmd = dir_tokens[-1]
     assert (
         'rg ${rg_cfg:+"$rg_cfg"} --color=never --null -n -H -F ${rg_req:+"$rg_req"} -- timeout .'
         in dir_inner_cmd
@@ -1294,10 +1296,12 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
     connection.create_process.return_value = process("./app.conf\x003:token_ref\n")
     file_res = await project.ssh_search("token_ref", "/etc/.secret_conf/app.conf")
     file_outer_cmd = connection.create_process.call_args.args[0]
-    assert file_outer_cmd.startswith(
-        'cd -P /etc/.secret_conf && [ "$PWD" = /etc/.secret_conf ] || exit 125; exec setsid --wait '
+    file_tokens = shlex.split(file_outer_cmd)
+    assert file_tokens[:2] == ["/bin/sh", "-c"]
+    assert file_tokens[2].startswith(
+        'cd -P /etc/.secret_conf && [ "$PWD" = /etc/.secret_conf ] || exit 125; exec setsid --wait /bin/sh -c '
     )
-    file_inner_cmd = shlex.split(file_outer_cmd)[-1]
+    file_inner_cmd = file_tokens[-1]
     assert (
         'rg ${rg_cfg:+"$rg_cfg"} ${rg_req:+"$rg_req"} --hidden -g \'!.git/\' --max-depth 1 --files -0 .'
         in file_inner_cmd
@@ -1528,7 +1532,7 @@ async def test_exec_max_output_chars_narrowing_clamping_paging_and_validation(
     assert exc.value.error_code == "INVALID_ARGUMENT"
 
     # Narrowing below settings.output_limit truncates preview while caching full output for paging.
-    lines = "".join(f"line-{i:04d} payload\n" for i in range(300))  # 5,400 chars < 20,000
+    lines = "".join(f"line-{i:04d} payload\n" for i in range(300))  # 5,400 chars < 12,000
     assert len(lines) < project.settings.output_limit
     connection.create_process.side_effect = None
     connection.create_process.return_value = process(lines, "err\n", 0)
@@ -2332,7 +2336,7 @@ async def test_exec_merge_stderr_wrapper_and_validation(remote, process):
     default_cmd = connection.create_process.call_args.args[0]
     default_wrapper = shlex.split(default_cmd)[-3]
     assert 'printf "%s\\n" "$$" >&2;' in default_wrapper
-    assert default_wrapper.endswith('exec "${SHELL:-/bin/sh}" -c "$1"')
+    assert default_wrapper.endswith('exec "$sh_bin" -c "$1"')
     assert "2>&1" not in default_wrapper
 
     # merge_stderr=True appends 2>&1 AFTER the PGID handshake.
@@ -2340,13 +2344,53 @@ async def test_exec_merge_stderr_wrapper_and_validation(remote, process):
     merged_cmd = connection.create_process.call_args.args[0]
     merged_wrapper = shlex.split(merged_cmd)[-3]
     assert 'printf "%s\\n" "$$" >&2;' in merged_wrapper
-    assert merged_wrapper.endswith('exec "${SHELL:-/bin/sh}" -c "$1" 2>&1')
+    assert merged_wrapper.endswith('exec "$sh_bin" -c "$1" 2>&1')
 
     # Non-bool merge_stderr rejected before connecting.
     connect.reset_mock()
     with pytest.raises(GhosthandError) as bad_err:
         await project.ssh_exec("echo hi", merge_stderr=cast(bool, "true"))
     assert bad_err.value.error_code == "INVALID_ARGUMENT"
+
+
+async def test_run_command_search_uses_bin_sh_while_exec_uses_user_shell(
+    remote, process, remote_root
+):
+    project, _, connection, _ = remote
+    connection.create_process.side_effect = lambda *_a, **_kw: process("out\n", "", 0)
+
+    await run_command(
+        project,
+        connection,
+        "export PATH=/usr/bin; rg needle",
+        remote_root,
+        timeout=10,
+        search=True,
+        merge_stderr=True,
+    )
+    search_cmd = connection.create_process.call_args.args[0]
+    search_tokens = shlex.split(search_cmd)
+    # Outer launch must invoke /bin/sh -c directly so non-POSIX login shells (csh/fish) never parse cd/&&.
+    assert search_tokens[:2] == ["/bin/sh", "-c"]
+    assert search_tokens[-1] == "export PATH=/usr/bin; rg needle"
+    search_prelude = search_tokens[2]
+    search_wrapper = shlex.split(search_prelude)[-3]
+    assert search_wrapper.endswith('exec /bin/sh -c "$1"')
+    assert "${SHELL" not in search_wrapper
+    assert "2>&1" not in search_wrapper
+
+    await run_command(
+        project,
+        connection,
+        "echo hi",
+        remote_root,
+        timeout=10,
+        search=False,
+    )
+    exec_cmd = connection.create_process.call_args.args[0]
+    exec_wrapper = shlex.split(exec_cmd)[-3]
+    assert "sh_bin=/bin/sh;" in exec_wrapper
+    assert 'exec "$sh_bin" -c "$1"' in exec_wrapper
 
 
 async def test_exec_merge_stderr_chronological_linux_shell(linux_shell):

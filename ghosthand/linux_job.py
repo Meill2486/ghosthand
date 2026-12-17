@@ -54,6 +54,36 @@ def inspect(directory: Path) -> dict[str, Any]:
     return record
 
 
+# Known POSIX-compatible shells supporting `-c` and `shlex.join` quoting (matches remote_exec.py).
+_POSIX_SHELLS = frozenset(
+    {
+        "sh",
+        "dash",
+        "bash",
+        "zsh",
+        "ash",
+        "ksh",
+        "ksh93",
+        "mksh",
+        "pdksh",
+        "yash",
+        "oksh",
+    }
+)
+
+
+def _job_shell() -> str:
+    shell = os.environ.get("SHELL", "").strip()
+    if (
+        shell.startswith("/")
+        and os.path.basename(shell) in _POSIX_SHELLS
+        and os.path.isfile(shell)
+        and os.access(shell, os.X_OK)
+    ):
+        return shell
+    return "/bin/sh"
+
+
 def supervise(
     directory: Path, command: str, cwd: str, ready: int, job_umask: int
 ) -> None:
@@ -65,7 +95,7 @@ def supervise(
     started = time.monotonic()
     with (directory / "log").open("xb", buffering=0) as log:
         child = subprocess.Popen(
-            ["/bin/sh", "-c", command],
+            [_job_shell(), "-c", command],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,

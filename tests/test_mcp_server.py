@@ -192,6 +192,7 @@ async def test_stdio_lists_default_tools(project_env, remote_root, server_script
             "ssh_search",
             "ssh_ls",
             "ssh_read_file",
+            "ssh_read_files",
             "ssh_write_file",
             "ssh_patch_file",
         }
@@ -243,6 +244,7 @@ async def test_stdio_lists_sudo_guidance_when_enabled(project_env, server_script
         "ssh_search",
         "ssh_ls",
         "ssh_read_file",
+        "ssh_read_files",
         "ssh_write_file",
         "ssh_sudo_exec",
         "ssh_patch_file",
@@ -287,6 +289,7 @@ async def test_stdio_defers_missing_settings_until_tool_call(
         "ssh_search": {"pattern": "needle"},
         "ssh_ls": {},
         "ssh_read_file": {"rel_path": "file.txt"},
+        "ssh_read_files": {"files": [{"path": "file.txt"}]},
         "ssh_write_file": {"rel_path": "file.txt", "content": "text"},
         "ssh_patch_file": {
             "rel_path": "file.txt",
@@ -337,7 +340,7 @@ async def test_stdio_loads_project_dotenv_with_precedence(
     ):
         await session.initialize()
         tools = await session.list_tools()
-        assert len(tools.tools) == 13
+        assert len(tools.tools) == 14
         result = await session.call_tool("ssh_read_file", {"rel_path": "../outside"})
         assert result.isError
         assert result.structuredContent is not None
@@ -478,7 +481,7 @@ async def test_mcp_ssh_output_omitted_only_and_flexible_length(remote, process):
     # omitted_only=True with explicit length > 8,000 reads only the omitted middle cleanly.
     page = await server.call_tool(
         "ssh_output",
-        {"output_id": oid, "omitted_only": True, "length": 15_000},
+        {"output_id": oid, "omitted_only": True, "length": 10_000},
     )
     assert isinstance(page, CallToolResult) and not page.isError
     payload = page.structuredContent
@@ -487,7 +490,7 @@ async def test_mcp_ssh_output_omitted_only_and_flexible_length(remote, process):
     assert payload["omitted_start"] == omitted_start
     assert payload["omitted_end"] == omitted_end
     assert payload["omitted_only"] is True
-    assert 8_000 < len(payload["content"]) <= 15_000
+    assert 8_000 < len(payload["content"]) <= 10_000
     assert payload["content"].endswith("\n")
 
 
@@ -740,7 +743,7 @@ async def test_exec_mcp_schema_and_merge_stderr(remote, process):
     assert ok.structuredContent is not None
     assert ok.structuredContent["stdout"] == "merged\n"
     wrapper = shlex.split(connection.create_process.call_args.args[0])[-3]
-    assert wrapper.endswith('exec "${SHELL:-/bin/sh}" -c "$1" 2>&1')
+    assert wrapper.endswith('exec "$sh_bin" -c "$1" 2>&1')
 
 
 async def test_mcp_writable_roots_allow_read_write_exec_and_block_outside(

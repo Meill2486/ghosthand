@@ -380,6 +380,8 @@ def test_slim_agents_templates_point_to_cli_and_skill(mode):
     env_example = read_template(mode, ".ghosthand.env.example")
     for key in ("SSH_RESTRICT_TO_ROOT", "SSH_READONLY_ROOTS", "SSH_WRITABLE_ROOTS"):
         assert f"# {key}=" in env_example
+    assert "# SSH_MAX_OUTPUT_CHARS=12000" in env_example
+    assert "20000" not in env_example
 
 
 def test_skip_existing_keeps_env_and_creates_missing_files(project_env, capsys):
@@ -467,20 +469,71 @@ def test_init_cli_has_clean_stderr_and_no_heavy_imports():
     assert report == {"code": 0, "heavy": []}
 
 
-def test_init_main_reconfigures_legacy_console_encoding(project_env, monkeypatch):
+def test_init_main_reconfigures_legacy_console_encoding_and_preserves_lf(
+    project_env, monkeypatch
+):
     import io
     import sys
 
-    out_buf = io.BytesIO()
-    err_buf = io.BytesIO()
-    out_stream = io.TextIOWrapper(out_buf, encoding="cp1252", errors="strict")
-    err_stream = io.TextIOWrapper(err_buf, encoding="cp1252", errors="strict")
-    monkeypatch.setattr(sys, "stdout", out_stream)
-    monkeypatch.setattr(sys, "stderr", err_stream)
+    class TrackingTextIOWrapper(io.TextIOWrapper):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.reconfigure_calls: list[dict[str, object]] = []
 
-    target = project_env / "项目"
-    assert main(["wsl", str(target)]) == 0
-    out_stream.flush()
-    assert out_stream.errors == "backslashreplace"
-    assert err_stream.errors == "backslashreplace"
-    assert "Initialized ghosthand (wsl)" in out_buf.getvalue().decode("cp1252")
+        def reconfigure(self, **kwargs):
+            self.reconfigure_calls.append(dict(kwargs))
+            return super().reconfigure(**kwargs)
+
+    for idx, initial_newline in enumerate((None, "\r\n")):
+        out_buf = io.BytesIO()
+        err_buf = io.BytesIO()
+        out_stream = TrackingTextIOWrapper(
+            out_buf, encoding="cp1252", errors="strict", newline=initial_newline
+        )
+        err_stream = TrackingTextIOWrapper(
+            err_buf, encoding="cp1252", errors="strict", newline=initial_newline
+        )
+        monkeypatch.setattr(sys, "stdout", out_stream)
+        monkeypatch.setattr(sys, "stderr", err_stream)
+
+        target = project_env / f"项目-{idx}"
+        assert main(["wsl", str(target)]) == 0
+        out_stream.flush()
+        assert out_stream.reconfigure_calls == [
+            {"errors": "backslashreplace", "newline": "\n"}
+        ]
+        assert err_stream.reconfigure_calls == [
+            {"errors": "backslashreplace", "newline": "\n"}
+        ]
+        assert out_stream.errors == "backslashreplace"
+        assert err_stream.errors == "backslashreplace"
+        raw_out = out_buf.getvalue()
+        assert b"\n" in raw_out and b"\r\n" not in raw_out
+        assert "Initialized ghosthand (wsl)" in raw_out.decode("cp1252")
+
+        # Verify LF stays raw LF and explicit CRLF is never doubled into \r\r\n.
+        sample_out = io.BytesIO()
+        sample_err = io.BytesIO()
+        s_out = TrackingTextIOWrapper(
+            sample_out, encoding="utf-8", errors="strict", newline=initial_newline
+        )
+        s_err = TrackingTextIOWrapper(
+            sample_err, encoding="utf-8", errors="strict", newline=initial_newline
+        )
+        monkeypatch.setattr(sys, "stdout", s_out)
+        monkeypatch.setattr(sys, "stderr", s_err)
+        assert main(["ssh", str(target), "--root", "relative"]) == 1
+        s_err.flush()
+        assert b"\n" in sample_err.getvalue() and b"\r\n" not in sample_err.getvalue()
+
+        sample_out.seek(0)
+        sample_out.truncate(0)
+        s_out.write("a\nb\n")
+        s_out.flush()
+        assert sample_out.getvalue() == b"a\nb\n"
+
+        sample_out.seek(0)
+        sample_out.truncate(0)
+        s_out.write("a\r\nb\r\n")
+        s_out.flush()
+        assert sample_out.getvalue() == b"a\r\nb\r\n"

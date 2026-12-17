@@ -157,12 +157,24 @@ async def run_command(
         nonlocal process, group
         # Wait for the isolated process group ID before starting the command.
         redir = " 2>&1" if merge_stderr and not search else ""
+        # Use the remote POSIX-compatible login shell when available and executable, else fall back to /bin/sh.
+        # Kept identical to linux_job._POSIX_SHELLS so exec and job start share the same shell policy.
+        posix_shell_exec = (
+            'sh_bin=/bin/sh; '
+            'case "${SHELL:-}" in /*) '
+            'case "${SHELL##*/}" in '
+            'sh|dash|bash|zsh|ash|ksh|ksh93|mksh|pdksh|yash|oksh) '
+            '[ -f "$SHELL" ] && [ -x "$SHELL" ] && sh_bin=$SHELL ;; '
+            'esac ;; esac; '
+            f'exec "$sh_bin" -c "$1"{redir}'
+        )
+        shell_exec = 'exec /bin/sh -c "$1"' if search else posix_shell_exec
         if stdin is None:
             ready_marker: str | None = None
             wrapper = (
                 'printf "%s\\n" "$$" >&2; '
                 'IFS= read -r start && [ "$start" = start ] || exit 125; '
-                f'exec "${{SHELL:-/bin/sh}}" -c "$1"{redir}'
+                f"{shell_exec}"
             )
         else:
             # Two-step stderr handshake guarantees `read -r start` finishes before any stdin bytes are sent.
@@ -171,13 +183,27 @@ async def run_command(
                 'printf "%s\\n" "$$" >&2; '
                 'IFS= read -r start && [ "$start" = start ] || exit 125; '
                 f'printf "%s\\n" "{ready_marker}" >&2; '
-                f'exec "${{SHELL:-/bin/sh}}" -c "$1"{redir}'
+                f"{shell_exec}"
             )
         # setsid --wait keeps the session leader alive so PGID stays pinned until the command exits.
         q_cwd = shlex.quote(str(cwd))
+        if search:
+            # Run the outer search launcher through explicit /bin/sh so non-POSIX login shells
+            # (csh/tcsh/fish) never parse the cd/setsid/test prelude.
+            search_prelude = (
+                f'cd -P {q_cwd} && [ "$PWD" = {q_cwd} ] || exit 125; '
+                f'exec setsid --wait /bin/sh -c {shlex.quote(wrapper)} sh "$1"'
+            )
+            launch_cmd = (
+                f"/bin/sh -c {shlex.quote(search_prelude)} sh {shlex.quote(command)}"
+            )
+        else:
+            launch_cmd = (
+                f'cd -P {q_cwd} && [ "$PWD" = {q_cwd} ] || exit 125; '
+                f"exec setsid --wait sh -c {shlex.quote(wrapper)} sh {shlex.quote(command)}"
+            )
         process = await connection.create_process(
-            f'cd -P {q_cwd} && [ "$PWD" = {q_cwd} ] || exit 125; '
-            f"exec setsid --wait sh -c {shlex.quote(wrapper)} sh {shlex.quote(command)}",
+            launch_cmd,
             request_pty=False,
             encoding="utf-8",
             errors="replace",

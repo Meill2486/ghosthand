@@ -845,3 +845,73 @@ def test_update_already_up_to_date_skips_merge_and_daemon_stop(isolated_env, mon
     assert res_backfill["status"] == "up_to_date"
     assert res_backfill["skill"]["status"] == "up_to_date"
     assert skill_file.read_text(encoding="utf-8") == skill.render_managed()
+
+
+def test_update_detects_reference_md_changes_and_guards_modified_reference(
+    isolated_env, monkeypatch, capsys
+):
+    _, home, _, repo, _ = isolated_env
+    _patch_editable_info(monkeypatch, repo)
+    skill_dir = home / ".agents" / "skills" / "ghosthand"
+    skill_file = skill_dir / "SKILL.md"
+    ref_file = skill_dir / "REFERENCE.md"
+
+    unchanged_skill = "---\nname: ghosthand\n---\nsame concise skill\n"
+    old_ref = "# Reference v1\nold details\n"
+    new_ref = "# Reference v2\nnew details\n"
+    bundle_state = {
+        "SKILL.md": unchanged_skill,
+        "REFERENCE.md": old_ref,
+    }
+    monkeypatch.setattr(skill, "templates", lambda: dict(bundle_state))
+    monkeypatch.setattr(
+        skill, "template", lambda filename="SKILL.md": bundle_state[filename]
+    )
+    monkeypatch.setattr(update, "_run_smoke_test", lambda _repo: "0.2.0")
+
+    # Install baseline v1 bundle (both SKILL.md and REFERENCE.md).
+    skill.install(home / ".agents" / "skills")
+
+    def run_ref_update(argv: list[str]):
+        bundle_state["REFERENCE.md"] = old_ref
+        stub = GitStub(
+            repo,
+            _default_git_responses(
+                diff_files="ghosthand/templates/skill/REFERENCE.md\n"
+            ),
+        )
+
+        def on_merge(_args):
+            stub.responses[("rev-parse", "HEAD")] = (0, f"{NEW_SHA}\n", "")
+            bundle_state["REFERENCE.md"] = new_ref
+
+        stub.on_merge = on_merge
+        monkeypatch.setattr(update, "_run_git", stub)
+        rc = cli.main(argv)
+        captured = capsys.readouterr()
+        return rc, captured.out, captured.err
+
+    # 1) Only REFERENCE.md changed upstream -> template_changed=True and global Skill auto-updates.
+    rc, out, _ = run_ref_update(["update", "--json"])
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["template_changed"] is True
+    assert payload["skill"]["status"] == "updated"
+    assert "project_skill_hint" in payload
+    assert skill_file.read_text(encoding="utf-8") == skill.render_managed(
+        unchanged_skill
+    )
+    assert ref_file.read_text(encoding="utf-8") == skill.render_managed(new_ref)
+
+    # 2) Locally modified REFERENCE.md without --force -> kept unchanged with warning naming REFERENCE.md.
+    ref_file.write_text("user customized reference\n", encoding="utf-8")
+    rc, out, _ = run_ref_update(["update"])
+    assert rc == 0
+    assert ref_file.read_text(encoding="utf-8") == "user customized reference\n"
+    assert "WARNING:" in out and "REFERENCE.md" in out
+
+    # 3) Locally modified REFERENCE.md WITH --force -> overwritten cleanly.
+    rc, out, _ = run_ref_update(["update", "--force", "--json"])
+    assert rc == 0
+    assert json.loads(out)["skill"]["status"] == "updated"
+    assert ref_file.read_text(encoding="utf-8") == skill.render_managed(new_ref)

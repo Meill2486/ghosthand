@@ -545,8 +545,127 @@ def _cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_read_range_item(
+    item: dict[str, Any],
+    *,
+    start_line: int,
+    end_line_arg: int | None,
+    line_numbers: bool,
+) -> None:
+    item_start = item.get("start_line", start_line)
+    if item_start > item["total_lines"]:
+        shown_end: int | None = None
+        lines_label = "empty"
+    else:
+        if "end_line" in item:
+            shown_end = item["end_line"]
+        else:
+            default_end = (
+                item_start + 199 if end_line_arg is None else end_line_arg
+            )
+            shown_end = min(default_end, item["total_lines"])
+        if shown_end is None:
+            lines_label = (
+                "empty (truncated)" if item.get("content_truncated") else "empty"
+            )
+        elif item.get("content_truncated"):
+            lines_label = f"{item_start}-{shown_end} (truncated)"
+        else:
+            lines_label = f"{item_start}-{shown_end}"
+    eol = item.get("eol")
+    eol_suffix = f" eol={eol}" if eol in ("crlf", "mixed") else ""
+    budget_suffix = " budget_exhausted=true" if item.get("budget_exhausted") else ""
+    print(
+        f"# path={item['path']} lines={lines_label} "
+        f"total_lines={item['total_lines']} sha256={item['sha256']}"
+        f"{eol_suffix}{budget_suffix}"
+    )
+    raw_content = item["content"]
+    content = raw_content
+    if line_numbers and content:
+        lines = list(io.StringIO(content, newline=""))
+        width = len(str(item_start + len(lines) - 1))
+        content = "".join(
+            f"{line_no:>{width}} | {line}"
+            for line_no, line in enumerate(lines, item_start)
+        )
+    _write_text(content)
+    if item.get("content_truncated"):
+        if item.get("budget_exhausted"):
+            requested = item.get("requested_path") or item["path"]
+            if shown_end is not None:
+                resume = (
+                    shown_end + 1 if raw_content.endswith(("\n", "\r")) else shown_end
+                )
+                print(
+                    f"[content truncated at batch character budget; raise --max-chars or read individually with ghosthand read {requested} --start-line {resume}]"
+                )
+            else:
+                print(
+                    f"[content skipped: batch character budget exhausted; read individually with ghosthand read {requested} --start-line {item_start}]"
+                )
+        elif shown_end is not None:
+            resume = (
+                shown_end + 1 if raw_content.endswith(("\n", "\r")) else shown_end
+            )
+            if resume == item_start:
+                print(
+                    f"[content truncated at output limit; line {shown_end} exceeds output limit; "
+                    f"skip with --start-line {shown_end + 1} or slice with ghosthand exec]"
+                )
+            else:
+                print(
+                    f"[content truncated at output limit; continue with --start-line {resume} or read a narrower range]"
+                )
+        else:
+            print("[content truncated at output limit; read a narrower line range]")
+
+
 def _cmd_read(args: argparse.Namespace) -> int:
     tail_mode = args.tail_lines is not None or args.tail_bytes is not None
+    paths = list(args.paths)
+
+    if len(paths) > 1:
+        if tail_mode:
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                "--tail-lines/--tail-bytes only supports a single file path",
+            )
+        if args.max_chars is not None and args.max_chars < 100:
+            raise ClientError("INVALID_ARGUMENT", "--max-chars must be >= 100")
+        item_range: dict[str, Any] = {}
+        if args.start_line is not None:
+            item_range["start_line"] = args.start_line
+        if args.end_line is not None:
+            item_range["end_line"] = args.end_line
+        files = [{"path": p, **item_range} for p in paths]
+        result = _call(args, "read_files", files=files, max_chars=args.max_chars)
+        if _wants_json(args):
+            _print_json(result)
+            return 0 if result.get("failed", 0) == 0 else 1
+        start_line = 1 if args.start_line is None else args.start_line
+        for index, item in enumerate(result["files"]):
+            if index > 0:
+                print()
+            if not item.get("ok"):
+                print(
+                    f"# path={item['path']} error={item['error_code']} message={item['message']}"
+                )
+            else:
+                _print_read_range_item(
+                    item,
+                    start_line=start_line,
+                    end_line_arg=args.end_line,
+                    line_numbers=args.line_numbers,
+                )
+        return 0 if result.get("failed", 0) == 0 else 1
+
+    path = paths[0]
+    if args.max_chars is not None:
+        raise ClientError(
+            "INVALID_ARGUMENT",
+            "--max-chars is only supported when reading multiple files",
+        )
     if tail_mode:
         if args.tail_lines is not None and args.tail_bytes is not None:
             raise ClientError(
@@ -565,7 +684,7 @@ def _cmd_read(args: argparse.Namespace) -> int:
         result = _call(
             args,
             "read",
-            rel_path=args.path,
+            rel_path=path,
             tail_lines=args.tail_lines,
             tail_bytes=args.tail_bytes,
         )
@@ -592,62 +711,19 @@ def _cmd_read(args: argparse.Namespace) -> int:
     result = _call(
         args,
         "read",
-        rel_path=args.path,
+        rel_path=path,
         start_line=start_line,
         end_line=args.end_line,
     )
     if _wants_json(args):
         _print_json(result)
         return 0
-    if start_line > result["total_lines"]:
-        shown_end: int | None = None
-        lines_label = "empty"
-    else:
-        if "end_line" in result:
-            shown_end = result["end_line"]
-        else:
-            default_end = (
-                start_line + 199 if args.end_line is None else args.end_line
-            )
-            shown_end = min(default_end, result["total_lines"])
-        if shown_end is None:
-            lines_label = "empty"
-        elif result.get("content_truncated"):
-            lines_label = f"{start_line}-{shown_end} (truncated)"
-        else:
-            lines_label = f"{start_line}-{shown_end}"
-    eol = result.get("eol")
-    eol_suffix = f" eol={eol}" if eol in ("crlf", "mixed") else ""
-    print(
-        f"# path={result['path']} lines={lines_label} "
-        f"total_lines={result['total_lines']} sha256={result['sha256']}{eol_suffix}"
+    _print_read_range_item(
+        result,
+        start_line=start_line,
+        end_line_arg=args.end_line,
+        line_numbers=args.line_numbers,
     )
-    raw_content = result["content"]
-    content = raw_content
-    if args.line_numbers and content:
-        lines = list(io.StringIO(content, newline=""))
-        width = len(str(start_line + len(lines) - 1))
-        content = "".join(
-            f"{line_no:>{width}} | {line}"
-            for line_no, line in enumerate(lines, start_line)
-        )
-    _write_text(content)
-    if result.get("content_truncated"):
-        if shown_end is not None:
-            resume = (
-                shown_end + 1 if raw_content.endswith(("\n", "\r")) else shown_end
-            )
-            if resume == start_line:
-                print(
-                    f"[content truncated at output limit; line {shown_end} exceeds output limit; "
-                    f"skip with --start-line {shown_end + 1} or slice with ghosthand exec]"
-                )
-            else:
-                print(
-                    f"[content truncated at output limit; continue with --start-line {resume} or read a narrower range]"
-                )
-        else:
-            print("[content truncated at output limit; read a narrower line range]")
     return 0
 
 
@@ -1481,7 +1557,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
             print(skill_info["message"])
     if result.get("template_changed"):
         print(
-            "Note: SKILL.md template changed; sync project-level Skills with "
+            "Note: Skill templates (SKILL.md / REFERENCE.md) changed; sync project-level Skills with "
             "`ghosthand skill install --project .` in each project directory."
         )
     return 0
@@ -1543,7 +1619,9 @@ def build_parser() -> argparse.ArgumentParser:
     def add_command_input(sub: argparse.ArgumentParser) -> None:
         mode = sub.add_mutually_exclusive_group()
         mode.add_argument(
-            "--stdin", action="store_true", help="read the shell command from stdin"
+            "--stdin",
+            action="store_true",
+            help="read the shell command from stdin (pure ASCII or PowerShell 7 `pwsh` can pipe directly; use --stdin-b64 for non-ASCII in Windows PowerShell 5.1)",
         )
         mode.add_argument(
             "--stdin-b64",
@@ -1602,7 +1680,7 @@ def build_parser() -> argparse.ArgumentParser:
         scope.add_argument(
             "--dir",
             metavar="PATH",
-            help="custom skills directory: <PATH>/ghosthand/SKILL.md",
+            help="custom skills directory: <PATH>/ghosthand/ (SKILL.md + REFERENCE.md)",
         )
 
     add(
@@ -1679,12 +1757,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = add(
         commands,
         "read",
-        "Read a line range with full-file sha256, or the tail of a file",
+        "Read one or more UTF-8 files (line range with full-file sha256), or the tail of a single file",
         _cmd_read,
     )
     sub.add_argument(
-        "path",
-        help="remote file path: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config",
+        "paths",
+        nargs="+",
+        metavar="path",
+        help="remote file path(s): relative to REMOTE_PROJECT_ROOT or absolute POSIX path(s) unless restricted by config (up to 20 files per batch)",
     )
     sub.add_argument(
         "--start-line",
@@ -1699,18 +1779,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="end line inclusive (default: start_line + 199; mutually exclusive with --tail-lines/--tail-bytes)",
     )
     sub.add_argument(
+        "--max-chars",
+        type=int,
+        default=None,
+        metavar="N",
+        help="shared total character budget >= 100 for multi-file reads, clamped to SSH_MAX_OUTPUT_CHARS",
+    )
+    sub.add_argument(
         "--tail-lines",
         type=int,
         default=None,
         metavar="N",
-        help="read the last N lines (bypasses 32 MiB limit; mutually exclusive with --tail-bytes/--start-line/--end-line/-n)",
+        help="read the last N lines of a single file (bypasses 32 MiB limit; mutually exclusive with --tail-bytes/--start-line/--end-line/-n)",
     )
     sub.add_argument(
         "--tail-bytes",
         type=int,
         default=None,
         metavar="N",
-        help="read the last N bytes, up to 4 MiB (bypasses 32 MiB limit; mutually exclusive with --tail-lines/--start-line/--end-line/-n)",
+        help="read the last N bytes of a single file, up to 4 MiB (bypasses 32 MiB limit; mutually exclusive with --tail-lines/--start-line/--end-line/-n)",
     )
     sub.add_argument(
         "-n",
@@ -1794,7 +1881,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument(
         "--unified",
         action="store_true",
-        help="parse --stdin/--stdin-b64/--edits-file/--edits-b64 input as a single-file unified diff instead of JSON",
+        help="parse --stdin/--stdin-b64/--edits-file/--edits-b64 input as a single-file unified diff instead of JSON (normalizes input CRLF to LF and matches LF remote files; for remote CRLF files, use JSON edits or --old-b64/--new-b64)",
     )
 
     sub = add(
@@ -1838,10 +1925,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = add(commands, "exec", "Run a non-interactive shell command", _cmd_exec)
     sub.epilog = (
-        "PowerShell tip: for commands containing $, Go templates ({{...}}), mixed quotes, "
-        "pipes (|), or non-ASCII text, pass the command via --stdin-b64 or --command-b64. "
-        "To feed stdin data into a command (e.g. `python3 -`), use --input-stdin-b64, "
-        "--input-b64, --input-stdin, --input-file, or --input."
+        "PowerShell tip: pure ASCII commands (including $, {{...}}, quotes, pipes) and PowerShell 7 "
+        "(`pwsh`) can pipe directly via --stdin; use --stdin-b64 or --command-b64 for non-ASCII "
+        "commands in Windows PowerShell 5.1. To feed stdin data into a command (e.g. `python3 -`), "
+        "use --input-stdin-b64, --input-b64, --input-stdin, --input-file, or --input."
     )
     sub.add_argument("--timeout", type=int, default=30, help="seconds (default: 30)")
     sub.add_argument(
@@ -1901,7 +1988,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument(
         "--length",
         type=int,
-        help="maximum characters to return per page (default: 8000, up to SSH_MAX_OUTPUT_CHARS, default: 20000)",
+        help="maximum characters to return per page (default: 8000, up to SSH_MAX_OUTPUT_CHARS, default 12000)",
     )
     sub.add_argument(
         "--omitted-only",
@@ -1924,7 +2011,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--length",
         type=int,
         default=None,
-        help="maximum characters to return per page (default: 8000; mutually exclusive with --tail-lines)",
+        help="maximum characters to return per page (default: 8000, up to SSH_MAX_OUTPUT_CHARS, default 12000; mutually exclusive with --tail-lines)",
     )
     sub.add_argument(
         "--tail-lines",
@@ -2278,9 +2365,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Console entry point for `ghosthand`."""
     arguments = list(sys.argv[1:] if argv is None else argv)
     for stream in (sys.stdout, sys.stderr):
-        # Remote text may not fit a legacy console/pipe code page; escape instead of crashing.
+        # Remote text may not fit a legacy console/pipe code page; preserve remote LF without Windows CRLF translation.
         if isinstance(stream, io.TextIOWrapper):
-            stream.reconfigure(errors="backslashreplace")
+            stream.reconfigure(errors="backslashreplace", newline="\n")
     rest = _skip_global_options(arguments)
     if rest[:1] in (["-V"], ["--version"]):
         prefix = arguments[: len(arguments) - len(rest)]

@@ -143,6 +143,13 @@ def _summarize_result(name: str, payload: dict[str, Any]) -> str:
             f"total_lines={payload['total_lines']} sha256={payload['sha256']} "
             f"content_truncated={payload['content_truncated']}"
         )
+    if name == "ssh_read_files":
+        return (
+            f"target={payload['target']} total_files={payload['total_files']} "
+            f"succeeded={payload['succeeded']} failed={payload['failed']} "
+            f"total_chars={payload['total_chars']} max_chars={payload['max_chars']} "
+            f"truncated={payload['truncated']}"
+        )
     if name in ("ssh_write_file", "ssh_patch_file"):
         return (
             f"target={payload['target']} path={payload['path']} "
@@ -180,6 +187,16 @@ class GhosthandMCP(FastMCP):
                     name,
                     [{"type": "bool_type", "loc": ("merge_stderr",), "input": None}],
                 )
+            if name == "ssh_read_files":
+                if isinstance(arguments.get("files"), str):
+                    raise ValidationError.from_exception_data(
+                        name, [{"type": "list_type", "loc": ("files",), "input": None}]
+                    )
+                if isinstance(arguments.get("max_chars"), str):
+                    raise ValidationError.from_exception_data(
+                        name,
+                        [{"type": "int_type", "loc": ("max_chars",), "input": None}],
+                    )
             if name == "ssh_read_file":
                 for int_field in ("start_line", "end_line", "tail_lines", "tail_bytes"):
                     if isinstance(arguments.get(int_field), str):
@@ -234,8 +251,20 @@ class GhosthandMCP(FastMCP):
                     "ssh_output": ("output_id", "output_id", None),
                     "ssh_search": ("path", "sub_path", "."),
                     "ssh_ls": ("path", "rel_path", "."),
+                    "ssh_read_files": ("path", "files", None),
                 }.get(name, ("path", "rel_path", None))
-                value = arguments.get(parameter, default)
+                if name == "ssh_read_files":
+                    raw_files = arguments.get("files")
+                    first_path = (
+                        raw_files[0].get("path")
+                        if isinstance(raw_files, list)
+                        and raw_files
+                        and isinstance(raw_files[0], dict)
+                        else None
+                    )
+                    value = first_path if isinstance(first_path, str) else None
+                else:
+                    value = arguments.get(parameter, default)
                 details = self.project._request_details(
                     location, value if isinstance(value, str) else None, load=True
                 )
@@ -332,6 +361,7 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
         target.ssh_search,
         target.ssh_ls,
         target.ssh_read_file,
+        target.ssh_read_files,
         target.ssh_write_file,
         target.ssh_patch_file,
     ]

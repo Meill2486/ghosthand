@@ -335,12 +335,13 @@ async def test_job_status_tail_lines_validation_and_reconnect(remote, mock_files
     assert zero["next_offset"] == len(log_data)
     assert zero["available_chars"] == len(log_data)
 
-    # Cap oversized tail to min(output_limit, OUTPUT_PAGE_CHARS * 2) from the end.
+    # Cap oversized tail to min(output_limit, OUTPUT_PAGE_CHARS * 2) aligned to a line boundary.
     project.settings = replace(project.settings, output_limit=10)
     capped = await project.ssh_job_status(job_id, tail_lines=4)
-    assert capped["content"] == log_data.decode()[-10:]
-    assert capped["offset"] == len(log_data) - 10
+    assert capped["content"] == "line 4\n"
+    assert capped["offset"] == len(log_data) - len("line 4\n")
     assert capped["next_offset"] == len(log_data)
+    assert capped["available_chars"] == len(log_data)
     assert capped["log_truncated"] is True
 
 
@@ -391,11 +392,11 @@ async def test_job_status_line_aligned_paging_and_flexible_length(remote):
     assert "".join(collected) == multiline
 
     # Explicit length > 8,000 up to output_limit is honored and line-aligned.
-    medium = await project.ssh_job_status(job_id, offset=0, length=15_000)
-    assert 8_000 < len(medium["content"]) <= 15_000
+    medium = await project.ssh_job_status(job_id, offset=0, length=10_000)
+    assert 8_000 < len(medium["content"]) <= 10_000
     assert medium["content"].endswith("\n")
     capped = await project.ssh_job_status(job_id, offset=0, length=50_000)
-    assert 15_000 < len(capped["content"]) <= OUTPUT_LIMIT
+    assert 10_000 < len(capped["content"]) <= OUTPUT_LIMIT
     assert capped["content"].endswith("\n")
 
     # Single line longer than page size falls back to raw slice for forward progress.
@@ -575,3 +576,150 @@ def test_linux_job_start_cwd_toctou_and_root_checks(tmp_path, monkeypatch):
             )
     finally:
         orig_chdir(orig_cwd)
+
+
+async def test_job_status_tail_lines_line_alignment(remote):
+    from contextlib import asynccontextmanager
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    project, _, connection, sftp = remote
+
+    def serve_log(job_id: str, raw: bytes) -> None:
+        async def read_offset(size=-1, offset=None):
+            start = 0 if offset is None else offset
+            return raw[start:] if size < 0 else raw[start : start + size]
+
+        @asynccontextmanager
+        async def open_log(_path, _mode, **_kwargs):
+            yield SimpleNamespace(read=read_offset)
+
+        sftp.open.side_effect = open_log
+        connection.run = AsyncMock(
+            return_value=SimpleNamespace(
+                exit_status=0,
+                stdout=json.dumps(
+                    {
+                        "state": "exited",
+                        "exit_code": 0,
+                        "duration_ms": 5,
+                        "log_path": f"/logs/{job_id}/log",
+                        "log_size": len(raw),
+                    }
+                ),
+            )
+        )
+
+    # 1. Capped tail mid-line advances past the partial prefix to the next complete line.
+    mid_job = "1" * 32
+    mid_raw = b"alpha\nbeta-line\ngamma\ndelta\n"  # 6 + 10 + 6 + 6 = 28 bytes
+    serve_log(mid_job, mid_raw)
+    project.settings = replace(project.settings, output_limit=16)
+    mid_res = await project.ssh_job_status(mid_job, tail_lines=4)
+    # raw_tail[-16:] = "line\ngamma\ndelta\n" -> aligns to "gamma\ndelta\n"
+    assert mid_res["content"] == "gamma\ndelta\n"
+    assert mid_res["offset"] == len(mid_raw) - len("gamma\ndelta\n")
+    assert mid_res["next_offset"] == len(mid_raw)
+    assert mid_res["available_chars"] == len(mid_raw)
+    assert mid_res["log_truncated"] is True
+
+    # 2. Exact boundary (char right before -cap is '\n') keeps the full line cleanly.
+    exact_job = "2" * 32
+    exact_raw = b"aaaa\nbbbb\ncccc\n"  # 5 + 5 + 5 = 15 bytes
+    serve_log(exact_job, exact_raw)
+    project.settings = replace(project.settings, output_limit=10)
+    exact_res = await project.ssh_job_status(exact_job, tail_lines=3)
+    assert exact_res["content"] == "bbbb\ncccc\n"
+    assert exact_res["offset"] == 5
+    assert exact_res["next_offset"] == len(exact_raw)
+    assert exact_res["available_chars"] == len(exact_raw)
+    assert exact_res["log_truncated"] is True
+
+    # 3. Single line longer than cap falls back to character slicing without returning empty text.
+    long_job = "3" * 32
+    long_raw = b"0123456789abcdefghij"  # 20 bytes, no newline
+    serve_log(long_job, long_raw)
+    project.settings = replace(project.settings, output_limit=10)
+    long_res = await project.ssh_job_status(long_job, tail_lines=1)
+    assert long_res["content"] == "abcdefghij"
+    assert long_res["offset"] == 10
+    assert long_res["next_offset"] == len(long_raw)
+    assert long_res["available_chars"] == len(long_raw)
+    assert long_res["log_truncated"] is True
+
+    # Single long line ending with '\n' also keeps non-empty character slice.
+    long_nl_job = "4" * 32
+    long_nl_raw = b"0123456789abcdefghij\n"  # 21 bytes
+    serve_log(long_nl_job, long_nl_raw)
+    long_nl_res = await project.ssh_job_status(long_nl_job, tail_lines=1)
+    assert long_nl_res["content"] == "bcdefghij\n"
+    assert long_nl_res["offset"] == 11
+    assert long_nl_res["next_offset"] == len(long_nl_raw)
+    assert long_nl_res["available_chars"] == len(long_nl_raw)
+    assert long_nl_res["log_truncated"] is True
+
+    # 4. CR-delimited lines do not leave a partial prefix of the earlier line when capped.
+    cr_job = "5" * 32
+    first_cr = "a" * 90 + "\r"  # 91 chars
+    second_cr = "b" * 50  # 50 chars
+    cr_raw = (first_cr + second_cr).encode()
+    serve_log(cr_job, cr_raw)
+    project.settings = replace(project.settings, output_limit=100)
+    cr_res = await project.ssh_job_status(cr_job, tail_lines=2)
+    assert cr_res["content"] == second_cr
+    assert cr_res["offset"] == len(first_cr)
+    assert cr_res["next_offset"] == len(cr_raw)
+    assert cr_res["available_chars"] == len(cr_raw)
+    assert cr_res["log_truncated"] is True
+
+
+def test_linux_job_shell_selection(monkeypatch):
+    from ghosthand import linux_job
+
+    valid_shells = {
+        "/bin/bash",
+        "/usr/bin/zsh",
+        "/usr/sbin/nologin",
+        "/bin/false",
+        "/bin/true",
+        "/usr/bin/fish",
+        "/bin/csh",
+    }
+    exec_shells = set(valid_shells)
+
+    monkeypatch.setattr(linux_job.os.path, "isfile", lambda p: p in valid_shells)
+    monkeypatch.setattr(
+        linux_job.os,
+        "access",
+        lambda p, mode: mode == os.X_OK and p in exec_shells,
+    )
+
+    monkeypatch.setenv("SHELL", "  /bin/bash  ")
+    assert linux_job._job_shell() == "/bin/bash"
+
+    monkeypatch.setenv("SHELL", "/usr/bin/zsh")
+    assert linux_job._job_shell() == "/usr/bin/zsh"
+
+    # Fallbacks to /bin/sh for unset, blank, relative, missing, non-executable, non-POSIX, and non-shell binaries.
+    monkeypatch.delenv("SHELL", raising=False)
+    assert linux_job._job_shell() == "/bin/sh"
+
+    for invalid in (
+        "",
+        "   ",
+        "bash",
+        "./bash",
+        "/nonexistent/shell",
+        "/usr/sbin/nologin",
+        "/bin/false",
+        "/bin/true",
+        "/usr/bin/fish",
+        "/bin/csh",
+    ):
+        monkeypatch.setenv("SHELL", invalid)
+        assert linux_job._job_shell() == "/bin/sh"
+
+    # Non-regular or non-executable file falls back to /bin/sh.
+    valid_shells.add("/tmp/not-exec")
+    monkeypatch.setenv("SHELL", "/tmp/not-exec")
+    assert linux_job._job_shell() == "/bin/sh"
