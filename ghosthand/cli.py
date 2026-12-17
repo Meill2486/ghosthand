@@ -1261,11 +1261,58 @@ def _daemon_request(action: str) -> Any:
         raise
 
 
+def _print_daemon_status(result: dict[str, Any]) -> None:
+    idle_part = (
+        f" idle={result['idle_seconds']}s"
+        if "idle_seconds" in result
+        else ""
+    )
+    version_part = f" version={result['version']}" if result.get("version") else ""
+    print(
+        f"running pid={result['pid']} port={result['port']} uptime={result['uptime_seconds']}s"
+        f"{idle_part} idle_timeout={result['idle_timeout_seconds']}s config={result['config_path']}{version_part}"
+    )
+    if result.get("config_error"):
+        print(f"WARNING: config_error={result['config_error']}")
+    for session in result["sessions"]:
+        sudo = "on" if session["sudo_enabled"] else "off"
+        conn_part = (
+            f"  {'connected' if session['connected'] else 'idle'}"
+            if "connected" in session
+            else ""
+        )
+        print(
+            f"  {session['project_dir']}  target={session['target']}  sudo={sudo}{conn_part}"
+        )
+    from ._git import read_git_commit
+    from ._version import __version__
+
+    has_version = isinstance(result.get("version"), str)
+    daemon_ver = result.get("version") if has_version else None
+    daemon_commit = (
+        result.get("git_commit")
+        if isinstance(result.get("git_commit"), str)
+        else None
+    )
+    if (not has_version) or ((daemon_ver, daemon_commit) != (__version__, read_git_commit())):
+        print(
+            "WARNING: running daemon version/commit differs from installed code; "
+            "run 'ghosthand daemon stop'"
+        )
+
+
 def _cmd_daemon(args: argparse.Namespace) -> int:
     if args.daemon_command == "run":
         from .daemon import main as run_daemon
 
         return run_daemon()
+    if args.daemon_command == "start":
+        result = request("daemon.status", start=True)
+        if _wants_json(args):
+            _print_json({"running": True, **result})
+        else:
+            _print_daemon_status(result)
+        return 0
     result = _daemon_request(f"daemon.{args.daemon_command}")
     if _wants_json(args):
         _print_json({"running": False} if result is None else {"running": True, **result})
@@ -1273,43 +1320,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     if result is None:
         print("daemon not running")
     elif args.daemon_command == "status":
-        idle_part = (
-            f" idle={result['idle_seconds']}s"
-            if "idle_seconds" in result
-            else ""
-        )
-        version_part = f" version={result['version']}" if result.get("version") else ""
-        print(
-            f"running pid={result['pid']} port={result['port']} uptime={result['uptime_seconds']}s"
-            f"{idle_part} idle_timeout={result['idle_timeout_seconds']}s config={result['config_path']}{version_part}"
-        )
-        if result.get("config_error"):
-            print(f"WARNING: config_error={result['config_error']}")
-        for session in result["sessions"]:
-            sudo = "on" if session["sudo_enabled"] else "off"
-            conn_part = (
-                f"  {'connected' if session['connected'] else 'idle'}"
-                if "connected" in session
-                else ""
-            )
-            print(
-                f"  {session['project_dir']}  target={session['target']}  sudo={sudo}{conn_part}"
-            )
-        from ._git import read_git_commit
-        from ._version import __version__
-
-        has_version = isinstance(result.get("version"), str)
-        daemon_ver = result.get("version") if has_version else None
-        daemon_commit = (
-            result.get("git_commit")
-            if isinstance(result.get("git_commit"), str)
-            else None
-        )
-        if (not has_version) or ((daemon_ver, daemon_commit) != (__version__, read_git_commit())):
-            print(
-                "WARNING: running daemon version/commit differs from installed code; "
-                "run 'ghosthand daemon stop'"
-            )
+        _print_daemon_status(result)
     elif args.daemon_command == "stop":
         print("daemon stopped")
     else:
@@ -1986,8 +1997,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     daemon.add_argument(
         "daemon_command",
-        choices=("status", "stop", "reload", "run"),
-        help="status: show daemon and sessions; stop: shut down daemon; "
+        choices=("start", "status", "stop", "reload", "run"),
+        help="start: ensure background daemon is running; "
+        "status: show daemon and sessions; stop: shut down daemon; "
         "reload: reload config.toml and close sessions; run: run daemon in foreground",
     )
 

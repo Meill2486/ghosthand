@@ -8,7 +8,7 @@ description: 通过 ghosthand CLI 操作位于远端 SSH 主机或本机 WSL 中
 ## 触发与定位
 - 当前目录或上级目录存在 `.ghosthand.env`：真实源码与运行环境位于 `REMOTE_PROJECT_ROOT`（远端 Linux 或本机 WSL），本地目录只是控制入口，不要在本地查找或修改源码。
 - 相对路径基于 `REMOTE_PROJECT_ROOT` 解析（仍阻止 `..` 与符号链接越界）；默认也允许在 `ls`/`read`/`search`/`pull`/`write`/`patch`/`push` 与 `--cwd` 中使用显式绝对 POSIX 路径（如 `/etc/caddy/Caddyfile`，无 `..`、`\`、`\0`，受远端 Linux 用户权限约束；`write`/`patch`/`push` 均拒绝目标符号链接、原子替换并尽力保留原属主与权限，其中 `patch` 强制要求 `--sha256`，`write`/`push` 仅在显式传入 `--sha256`/`--create-only` 时启用防覆盖校验）。若 `.ghosthand.env` 配置了 `SSH_RESTRICT_TO_ROOT=1`、`SSH_READONLY_ROOTS` 或 `SSH_WRITABLE_ROOTS`，则工具路径与 `--cwd` 受限：项目内请使用相对路径，显式绝对路径须命中对应白名单根目录（不构成命令执行沙箱）。
-- `ghosthand` 自动向上查找 `.ghosthand.env`，也可用 `-C <本地项目目录>` 指定；首次调用会在后台拉起本地 Daemon 并复用连接。
+- `ghosthand` 自动向上查找 `.ghosthand.env`，也可用 `-C <本地项目目录>` 指定；首次调用会在后台拉起本地 Daemon 并复用连接（Windows 下优先尝试 `CREATE_BREAKAWAY_FROM_JOB` 脱离外层 Job Object 保持常驻，被宿主禁止时自动回退；若严格沙箱在每次命令结束后回收子进程，可由用户在外部终端预启动 `ghosthand daemon start` 或 `ghosthand daemon run` 保持 SSH 会话常热）。
 
 ## 核心工作流
 ```shell
@@ -44,7 +44,7 @@ ghosthand job prune --keep 20
 - `-C` 与 `--json` 可写在子命令前后，但 `exec` / `job start` / `sudo` 的所有选项必须写在远端命令（及 `--`）之前；`exec` 退出码透传远端命令，脚本需严格区分远端退出码与 ghosthand 报错时应使用 `--json`（失败时 stderr 输出 `ERROR [error_code]: ...` 且退出码非零）。
 - `exec` / `job start` 参数规则：单个位置参数默认按远端 shell 字符串执行（除非传 `--argv`）；多个位置参数默认按 argv 模式逐词 POSIX 引用（`shlex.join`），避免 PowerShell/bash 引号丢失；需多词拼成 shell 命令时显式传 `--shell`。默认分离 stdout/stderr 且 CLI 先刷新 stdout 再输出 stderr；`exec` 需要远端按时间顺序合并输出（`2>&1`）时传 `--merge-stderr`（不适用于 `job start` 或 `sudo`）。
 - `exec` 独立标准输入数据：传给远端命令的数据流使用 `--input TEXT`、`--input-b64 BASE64`、`--input-stdin`、`--input-stdin-b64` 或 `--input-file LOCAL_PATH`（五者互斥；`--input-stdin`/`--input-stdin-b64` 不可与命令侧 `--stdin`/`--stdin-b64` 同用）。`--stdin`/`--stdin-b64` 仅用于提供 Shell 命令本身，若同时附带命令参数会报错并提示改用 `--input-stdin`/`--input-stdin-b64`。
-- `exec` 与 `output`/`job status` 分页按行边界对齐（仅单行超限时按字符回退）：`exec` 仅在输出被截断时于 `stdout` 首行之前额外打印 `[truncated ... output_id=...]` 并在底部保留 `[exit_code=...]`（未截断且 `exit_code=0` 时保持纯原始 `stdout`）；`output` 与 `job status` 均在正文前首行打印 `# ...` 摘要头（并在底部保留 `[...]`），确保外层终端尾部截断不会丢失 `output_id`、`next_offset` 或 `state`。截断提示中的 `omitted=<start>..<end>` 可用 `ghosthand output <output_id> [--stream stderr] --omitted-only` 只读中间省略段（`--length` 默认 `8000`，最高到 `SSH_MAX_OUTPUT_CHARS`，默认 `20000`），后续页传 `--offset <next_offset>` 直到 `next_offset` 为空/EOF；`job status` 可对照 `available_chars` 与任务状态续页轮询。若当前 Agent 宿主会在低于 20KB 时截断输出，可在 `.ghosthand.env` 调低 `SSH_MAX_OUTPUT_CHARS` 或按次传 `exec --max-output-chars <N>`（`>= 100` 且受限于 `SSH_MAX_OUTPUT_CHARS`），仍会缓存前 200k 字符供 `output --omitted-only` 续读。
+- `exec` 与 `output`/`job status` 分页按行边界对齐（仅单行超限时按字符回退）：`exec` 仅在输出被截断时于 `stdout` 首行之前额外打印 `[truncated ... output_id=...]` 并在底部保留 `[exit_code=...]`（未截断且 `exit_code=0` 时保持纯原始 `stdout`）；`output` 与 `job status` 均在正文前首行打印 `# ...` 摘要头（并在底部保留 `[...]`），确保外层终端尾部截断不会丢失 `output_id`、`next_offset` 或 `state`。截断提示中的 `omitted=<start>..<end>` 可用 `ghosthand output <output_id> [--stream stderr] --omitted-only` 只读中间省略段（`--length` 默认 `8000`，最高到 `SSH_MAX_OUTPUT_CHARS`，默认 `20000`），后续页传 `--offset <next_offset>` 直到 `next_offset` 为空/EOF；`job status` 可对照 `available_chars` 与任务状态续页轮询。若当前 Agent 宿主会在低于 20KB 时截断输出，可在 `.ghosthand.env` 调低 `SSH_MAX_OUTPUT_CHARS` 或按次传 `exec --max-output-chars <N>`（`>= 100` 且受限于 `SSH_MAX_OUTPUT_CHARS`），仍会缓存前 200k 字符供 `output --omitted-only` 续读。Daemon 模式下 `output_id` 缓存在 `state_dir()/outputs/<project_hash>/` 落盘（去 ANSI 与凭据脱敏后原子 `0600` 写入，按项目隔离、8 条 FIFO 上限、1 小时 TTL），跨 Daemon 重启、`daemon reload` 或 Windows Job Object 回收后仍可直接分页读取而无需重开 SSH。
 - 长耗时任务用 `job start`，配合 `job list`、`job status`、`job kill`、`job prune` 管理（绝不删运行中任务）。
 
 ## PowerShell 传参范式
@@ -90,4 +90,4 @@ ghosthand exec --from-file .\tmp\run.sh --timeout 300
 - 禁止读取、回显、记录或提交 `.ghosthand.env`、`.env`、私钥与口令。
 - `ghosthand sudo -- /abs/path args...` 仅在用户级 `config.toml` 已允许且确需 root 时使用（未启用时 `SUDO_DISABLED` 会给出确切 `config.toml` 路径）；每次都会弹出 Windows 审批窗口，由用户本人核对并输入密码，绝不在命令、参数或对话中传递密码。默认文本模式下，审批弹窗打开后 CLI 会向 `stderr` 输出 `[ghosthand] waiting for Windows sudo approval (timeout 120s)...`，批准后输出 `[ghosthand] sudo approved; running remote command...`；`--json` 模式下 `stderr` 保持纯 JSON（无纯文本提示）。
 - 出现 `process_state=unknown`、超时或连接中断时，先用只读命令核查远端实际状态再决定是否重试；`job start`、写入、`push` 与提权操作不要自动重试。
-- 完整参数见 `ghosthand <command> --help`；修改 `.ghosthand.env` 或 `~/.ssh/config` 后 Daemon 会自动重建会话，也可执行 `ghosthand daemon reload`，用 `ghosthand daemon status` 查看状态。
+- 完整参数见 `ghosthand <command> --help`；修改 `.ghosthand.env` 或 `~/.ssh/config` 后 Daemon 会自动重建会话，也可用 `ghosthand daemon start|status|reload|stop|run` 管理后台或前台 Daemon。

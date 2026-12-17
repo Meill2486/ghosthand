@@ -7,6 +7,7 @@ only from the user-level config.toml, never from CLI flags, caller env vars, or 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import math
@@ -182,6 +183,11 @@ _LOCK_RETRY_INTERVAL = 0.02
 
 def _canonical(path: Path) -> str:
     return os.path.normcase(str(path.resolve()))
+
+
+def _output_cache_dir(project_root: Path) -> Path:
+    scope = hashlib.sha256(_canonical(project_root).encode("utf-8")).hexdigest()[:16]
+    return state_dir() / "outputs" / scope
 
 
 @dataclass(frozen=True)
@@ -456,6 +462,7 @@ class Daemon:
                 project = SSHProject(
                     settings,
                     sudo_enabled=config.sudo_allowed(root),
+                    output_cache_dir=_output_cache_dir(root),
                 )
                 self.sessions[root] = ManagedSession(
                     project,

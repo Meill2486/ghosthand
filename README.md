@@ -114,6 +114,7 @@ Once the Skill is installed and a project folder contains `.ghosthand.env`, AI a
 - `ghosthand read --tail-lines N` / `--tail-bytes N` (`ssh_read_file`): offset-based tail reads (up to 4 MiB scan/bytes) bypassing the 32 MiB full-read limit and prioritizing the newest trailing content when capped by `SSH_MAX_OUTPUT_CHARS`.
 - `ghosthand search` / `ssh_search`: supports multiple positional paths (`ghosthand search "pattern" src app.py`; `paths` list on MCP/Daemon, mutually exclusive with non-default `sub_path`), `-e`/`--pattern` (or `--`) for leading-dash patterns, and automatic capability probing for legacy `rg` / `git grep` without extra SSH round-trips.
 - `ghosthand exec` / `ssh_exec` stdin & PowerShell escaping: pass independent UTF-8 stdin data via `--input`, `--input-b64`, `--input-stdin`, `--input-stdin-b64`, or `--input-file` (`stdin` on `ssh_exec`), keeping `--stdin` / `--stdin-b64` strictly for the shell command. Under Windows PowerShell (5.1 and 7), pass any command containing `$` variables, Go templates (`{{...}}`), mixed quotes, `awk`/`jq`, or pipes `|` via `--stdin-b64` or `--command-b64` instead of inline escaping, and pipe stdin data to inline interpreters via `--input-stdin-b64 -- python3 -`. Truncated `exec` output prepends `[truncated ... output_id=...]` before `stdout`, and `output` / `job status` prepend `# ...` pagination headers before content so outer terminal tail truncation never loses `output_id`, `next_offset`, or `state`.
+- `ghosthand output <output_id>`: in Daemon mode, truncated `exec` output (up to 200k ANSI-stripped, credential-redacted chars per stream) is persisted per project under `state_dir()/outputs/<project_hash>/` (atomic `0600` writes, 8-entry FIFO cap, 1-hour TTL), surviving daemon restarts, `daemon reload`, and Windows Job Object termination without reopening SSH.
 - `ghosthand patch`: supports `--old-b64` / `--new-b64` for single-edit exact UTF-8 Base64 values (composable with `--old`, `--new`, `--delete`), and `--unified` with `--stdin` / `--stdin-b64` / `--edits-file` / `--edits-b64` for single-file multi-hunk unified diffs (normalizes CRLF to LF for PowerShell here-strings in both Windows PowerShell 5.1 and PowerShell 7):
 
 ```powershell
@@ -130,14 +131,18 @@ Common user maintenance commands:
 ```powershell
 ghosthand config path                     # print resolved path to user config.toml
 ghosthand config open                     # create (if missing) and open config.toml in an editor
+ghosthand daemon start                    # ensure background daemon is running (idempotent)
 ghosthand daemon status                   # inspect daemon, sessions, and config errors
 ghosthand daemon reload                   # reload config.toml and reset pooled sessions
 ghosthand daemon stop                     # stop background daemon
+ghosthand daemon run                      # run daemon in the foreground
 ghosthand skill status                    # check Skill sync state (also: install / uninstall)
 ghosthand version                         # install diagnostics (or fast `ghosthand --version`)
 ghosthand update --check                  # check remote main without mutating
 ghosthand update                          # in-place fast-forward update (editable checkout)
 ```
+
+On Windows, background daemon launch tries `CREATE_BREAKAWAY_FROM_JOB` first so the daemon persists across Agent tool calls (falling back cleanly if the host Job Object disallows breakaway). In strict sandboxes that block Job breakaway, pre-start `ghosthand daemon start` or `ghosthand daemon run` in an external terminal to keep SSH sessions warm.
 
 User-level policy lives in `%APPDATA%\ghosthand\config.toml` (POSIX: `$XDG_CONFIG_HOME/ghosthand/config.toml` or `~/.config/ghosthand/config.toml`; run `ghosthand config open` to edit it directly):
 

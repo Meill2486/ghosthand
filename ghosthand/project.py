@@ -7,7 +7,7 @@ import logging
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, TypeVar
 from uuid import uuid4
 
@@ -39,7 +39,11 @@ class SSHProject:
     """Single multiplexed SSH/WSL session + persistent filesystem channel scoped to REMOTE_PROJECT_ROOT."""
 
     def __init__(
-        self, settings: Settings | None = None, *, sudo_enabled: bool | None = None
+        self,
+        settings: Settings | None = None,
+        *,
+        sudo_enabled: bool | None = None,
+        output_cache_dir: Path | None = None,
     ):
         self._settings: Settings | None = None
         self._slots: asyncio.Semaphore | None = None
@@ -62,7 +66,7 @@ class SSHProject:
         self._root: PurePosixPath | None = None
         self._resolved_target: str | None = None
         self._resolved_wsl: tuple[str, str, int] | None = None
-        self.outputs = OutputCache()
+        self.outputs = OutputCache(storage_dir=output_cache_dir)
         # Bounded (8-entry) append-only raw log prefix cache shared across ssh_job_status polls.
         self._job_logs: dict[str, bytes] = {}
 

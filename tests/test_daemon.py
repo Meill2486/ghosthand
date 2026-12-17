@@ -24,9 +24,10 @@ class FakeProject:
     instances: ClassVar[list["FakeProject"]] = []
     behavior: ClassVar[dict[str, BaseException | asyncio.Event | Callable[..., Awaitable[Any]]]] = {}
 
-    def __init__(self, settings, *, sudo_enabled=None):
+    def __init__(self, settings, *, sudo_enabled=None, output_cache_dir=None):
         self.settings = settings
         self.sudo_enabled = sudo_enabled
+        self.output_cache_dir = output_cache_dir
         self.closed = False
         self.calls = []
         self._connection: Any = None

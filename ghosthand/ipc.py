@@ -20,6 +20,14 @@ STATE_FILE = "daemon.json"
 LOCK_FILE = "daemon.lock"
 _CONNECT_TIMEOUT = 2.0
 _START_TIMEOUT = 15.0
+_DETACHED_PROCESS: int = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+_CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_CREATE_NEW_PROCESS_GROUP: int = getattr(
+    subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+)
+_CREATE_BREAKAWAY_FROM_JOB: int = getattr(
+    subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000
+)
 
 
 class ClientError(Exception):
@@ -44,7 +52,7 @@ def state_dir() -> Path:
     """Per-user runtime directory holding daemon.json and the single-instance lock."""
     override = os.environ.get("GHOSTHAND_STATE_DIR")
     if override:
-        return Path(override)
+        return Path(override).resolve()
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA")
         return (Path(base) if base else Path.home() / "AppData" / "Local") / "ghosthand"
@@ -135,28 +143,57 @@ def _spawn() -> subprocess.Popen[bytes]:
     directory = state_dir()
     directory.mkdir(parents=True, exist_ok=True)
     python = Path(sys.executable)
-    creationflags = 0
+    cmd = [str(python), "-m", "ghosthand.daemon"]
+    env: dict[str, str] | None = None
+    if os.environ.get("GHOSTHAND_STATE_DIR"):
+        env = dict(os.environ)
+        env["GHOSTHAND_STATE_DIR"] = str(directory)
     if os.name == "nt":
         # pythonw (GUI subsystem) never allocates a console window, even through the venv
         # redirector. DETACHED_PROCESS drops the caller's console but keeps the interactive
         # desktop session, so the sudo Tk approval dialog can still appear.
         windowless = python.with_name("pythonw.exe")
         if windowless.is_file():
-            python = windowless
-        creationflags = (
-            subprocess.DETACHED_PROCESS
-            | subprocess.CREATE_NO_WINDOW
-            | subprocess.CREATE_NEW_PROCESS_GROUP
+            cmd[0] = str(windowless)
+        base_flags = _DETACHED_PROCESS | _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
+        # Break out of an outer Job Object (e.g. agent shell runners) when permitted so the
+        # background daemon survives the shell exiting; fall back cleanly if the Job denies it.
+        try:
+            return subprocess.Popen(
+                cmd,
+                cwd=directory,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=base_flags | _CREATE_BREAKAWAY_FROM_JOB,
+                start_new_session=False,
+            )
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and getattr(
+                exc, "winerror", None
+            ) != 5:
+                raise
+        return subprocess.Popen(
+            cmd,
+            cwd=directory,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=base_flags,
+            start_new_session=False,
         )
     # cwd=state dir so the daemon never pins (and blocks deletion of) a project directory.
     return subprocess.Popen(
-        [str(python), "-m", "ghosthand.daemon"],
+        cmd,
         cwd=directory,
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=creationflags,
-        start_new_session=os.name != "nt",
+        creationflags=0,
+        start_new_session=True,
     )
 
 
@@ -167,14 +204,20 @@ def _start_daemon() -> tuple[socket.socket, str]:
         connected = _connect_running()
         if connected is not None:
             return connected
-        if child is None and not daemon_running():
-            child = _spawn()
-        elif child is not None and child.poll() is not None and not daemon_running():
+        try:
+            if child is None and not daemon_running():
+                child = _spawn()
+            elif child is not None and child.poll() is not None and not daemon_running():
+                raise ClientError(
+                    "DAEMON_START_FAILED",
+                    f"Ghosthand daemon exited during startup (exit code {child.returncode}); "
+                    "run `ghosthand daemon run` to see the error",
+                )
+        except OSError as exc:
             raise ClientError(
                 "DAEMON_START_FAILED",
-                f"Ghosthand daemon exited during startup (exit code {child.returncode}); "
-                "run `ghosthand daemon run` to see the error",
-            )
+                f"Failed to start ghosthand daemon: {exc}",
+            ) from exc
         time.sleep(0.05)
     raise ClientError(
         "DAEMON_START_FAILED",

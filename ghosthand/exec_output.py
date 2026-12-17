@@ -6,14 +6,31 @@ import asyncio
 import errno
 import inspect
 import io
+import json
+import logging
+import math
+import os
 import re
+import stat
+import time
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
 from .errors import GhosthandError
 
+logger = logging.getLogger("ghosthand")
+
 _OUTPUT_CAPTURE_CHARS = 200_000
 _OUTPUT_CACHE_SIZE = 8
+_OUTPUT_CACHE_TTL_SECONDS = 3600
+_STALE_TMP_SECONDS = 300
+_MAX_CACHE_FILE_BYTES = 4 * 1024 * 1024
+_FUTURE_CLOCK_SKEW_SECONDS = 60.0
+_OUTPUT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_TEMP_FILE_RE = re.compile(r"^[0-9a-f]{32}\.[0-9]+\.[0-9a-f]{8}\.tmp$")
 _FRAME_LIMIT = 64 * 1024
 _STDIN_CHUNK_CHARS = 16_384
 OUTPUT_PAGE_CHARS = 8_000
@@ -21,8 +38,10 @@ _PRIVATE_KEY_BEGIN = re.compile(
     r"-----BEGIN ([A-Z0-9 -]{0,64}PRIVATE KEY(?: BLOCK)?)-----"
 )
 _CREDENTIAL_PREFIX = re.compile(
-    r"(?<=[^a-z0-9])(?:bearer[ \t]|(?:aws_secret_access_key|openai_api_key|"
-    r"""anthropic_api_key|github_token|password|secret(?:_key)?)['"]?[ \t]*[:=])""",
+    r"(?<=[^a-z0-9])(?:bearer[ \t]|"
+    r"""authorization['"]?[ \t]*:[ \t]*basic[ \t]|"""
+    r"(?:aws_secret_access_key|openai_api_key|anthropic_api_key|"
+    r"""github_token|api_token|access_token|password|secret(?:_key)?)['"]?[ \t]*[:=])""",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -333,23 +352,493 @@ async def collect_streams(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-class OutputCache:
-    """In-memory FIFO cache of recent oversized ssh_exec outputs for paginated ssh_output reads."""
+_StreamSnapshot = tuple[str, int, tuple[int, int] | None]
 
-    def __init__(self):
-        self._entries: dict[
-            str, dict[str, tuple[str, int, tuple[int, int] | None]]
-        ] = {}
+
+@dataclass(frozen=True)
+class _CachedOutput:
+    streams: dict[str, _StreamSnapshot]
+    created_at: float
+    seq: int = 0
+
+
+def _is_junction(path: Path) -> bool:
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            return bool(isjunction(path))
+        except OSError:
+            return False
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        if reparse_tag:
+            return bool(reparse_tag == mount_tag)
+    return False
+
+
+def _is_owned_by_current_user(st: os.stat_result) -> bool:
+    if os.name == "nt":
+        return True
+    getuid = getattr(os, "getuid", None)
+    if not callable(getuid):
+        return True
+    return bool(st.st_uid == getuid())
+
+
+def _storage_ancestors(storage_dir: Path) -> tuple[Path, ...]:
+    """Return [grandparent (state_dir), parent (outputs/), storage_dir] top-down, deduplicated."""
+    chain: list[Path] = []
+    for candidate in (storage_dir.parent.parent, storage_dir.parent, storage_dir):
+        if candidate not in chain:
+            chain.append(candidate)
+    return tuple(chain)
+
+
+def _parse_cached_output(raw: object, *, now: float) -> _CachedOutput | None:
+    """Strictly validate a persisted OutputCache JSON object before serving it."""
+    if not isinstance(raw, dict):
+        return None
+    version = raw.get("version")
+    if type(version) is not int or version != 1:
+        return None
+    created_at = raw.get("created_at")
+    if not isinstance(created_at, (int, float)) or isinstance(created_at, bool):
+        return None
+    try:
+        created_at_f = float(created_at)
+    except OverflowError:
+        return None
+    if not math.isfinite(created_at_f) or created_at_f > now + _FUTURE_CLOCK_SKEW_SECONDS:
+        return None
+    seq_raw = raw.get("seq", 0)
+    if isinstance(seq_raw, bool) or not isinstance(seq_raw, int) or seq_raw < 0:
+        return None
+    streams_raw = raw.get("streams")
+    if not isinstance(streams_raw, dict):
+        return None
+    parsed_streams: dict[str, _StreamSnapshot] = {}
+    for name in ("stdout", "stderr"):
+        item = streams_raw.get(name)
+        if not isinstance(item, dict):
+            return None
+        content = item.get("content")
+        total = item.get("total")
+        omitted = item.get("omitted_range")
+        if (
+            not isinstance(content, str)
+            or not isinstance(total, int)
+            or isinstance(total, bool)
+            or total < len(content)
+        ):
+            return None
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        if omitted is None:
+            omitted_tuple: tuple[int, int] | None = None
+        elif isinstance(omitted, list) and len(omitted) == 2:
+            start, end = omitted
+            if (
+                not isinstance(start, int)
+                or isinstance(start, bool)
+                or not isinstance(end, int)
+                or isinstance(end, bool)
+                or start < 0
+                or end < start
+                or end > total
+            ):
+                return None
+            omitted_tuple = (start, end)
+        else:
+            return None
+        parsed_streams[name] = (content, total, omitted_tuple)
+    return _CachedOutput(streams=parsed_streams, created_at=created_at_f, seq=seq_raw)
+
+
+class OutputCache:
+    """Bounded FIFO + TTL cache of redacted ssh_exec outputs, optionally persisted to disk."""
+
+    def __init__(
+        self,
+        storage_dir: Path | None = None,
+        *,
+        max_entries: int = _OUTPUT_CACHE_SIZE,
+        ttl_seconds: float = _OUTPUT_CACHE_TTL_SECONDS,
+    ) -> None:
+        if (
+            isinstance(max_entries, bool)
+            or not isinstance(max_entries, int)
+            or max_entries < 1
+        ):
+            raise ValueError("max_entries must be an int >= 1")
+        if (
+            isinstance(ttl_seconds, bool)
+            or not isinstance(ttl_seconds, (int, float))
+            or not math.isfinite(ttl_seconds)
+            or ttl_seconds <= 0
+        ):
+            raise ValueError("ttl_seconds must be a finite number > 0")
+        self._storage_dir = storage_dir
+        self._max_entries = max_entries
+        self._ttl_seconds = float(ttl_seconds)
+        self._entries: dict[str, _CachedOutput] = {}
+        self._next_seq = 1
+        self._seq_initialized = storage_dir is None
+
+    def _evict_memory_if_full(self) -> None:
+        while len(self._entries) >= self._max_entries:
+            oldest_id = min(
+                self._entries,
+                key=lambda oid: (
+                    self._entries[oid].created_at,
+                    self._entries[oid].seq,
+                    oid,
+                ),
+            )
+            del self._entries[oldest_id]
+
+    @staticmethod
+    def _validate_existing_dir(storage_dir: Path) -> bool:
+        for ancestor in _storage_ancestors(storage_dir):
+            try:
+                st = os.lstat(ancestor)
+            except OSError:
+                return False
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or ancestor.is_symlink()
+                or _is_junction(ancestor)
+                or not stat.S_ISDIR(st.st_mode)
+            ):
+                return False
+            if ancestor == storage_dir and not _is_owned_by_current_user(st):
+                return False
+        return True
+
+    @staticmethod
+    def _ensure_storage_dir(storage_dir: Path) -> bool:
+        ancestors = _storage_ancestors(storage_dir)
+        # Validate every existing ancestor before creating directories or changing permissions.
+        for ancestor in ancestors:
+            try:
+                st = os.lstat(ancestor)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or ancestor.is_symlink()
+                or _is_junction(ancestor)
+                or not stat.S_ISDIR(st.st_mode)
+            ):
+                return False
+
+        for idx, ancestor in enumerate(ancestors):
+            created = False
+            try:
+                st = os.lstat(ancestor)
+            except FileNotFoundError:
+                try:
+                    ancestor.mkdir(mode=0o700, parents=(idx == 0), exist_ok=True)
+                    st = os.lstat(ancestor)
+                except OSError:
+                    return False
+                created = True
+            except OSError:
+                return False
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or ancestor.is_symlink()
+                or _is_junction(ancestor)
+                or not stat.S_ISDIR(st.st_mode)
+            ):
+                return False
+            if os.name != "nt" and (ancestor == storage_dir or created):
+                if not _is_owned_by_current_user(st):
+                    return False
+                try:
+                    os.chmod(ancestor, 0o700)
+                except OSError:
+                    return False
+        return True
+
+    @staticmethod
+    def _read_disk_entry(path: Path, now: float) -> _CachedOutput | None:
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            return None
+        try:
+            with os.fdopen(fd, "rb") as file:
+                st = os.fstat(file.fileno())
+                if not stat.S_ISREG(st.st_mode) or not _is_owned_by_current_user(st):
+                    return None
+                if st.st_size > _MAX_CACHE_FILE_BYTES:
+                    return None
+                data = file.read(_MAX_CACHE_FILE_BYTES + 1)
+            if len(data) > _MAX_CACHE_FILE_BYTES:
+                return None
+            raw = json.loads(data.decode("utf-8"))
+            return _parse_cached_output(raw, now=now)
+        except (ValueError, OverflowError, RecursionError, OSError, UnicodeError):
+            return None
+
+    def _init_next_seq(self, now: float) -> None:
+        if self._seq_initialized:
+            return
+        self._seq_initialized = True
+        storage_dir = self._storage_dir
+        if storage_dir is None or not self._validate_existing_dir(storage_dir):
+            return
+        max_seq = 0
+        try:
+            with os.scandir(storage_dir) as entries:
+                for item in entries:
+                    name = item.name
+                    if not name.endswith(".json"):
+                        continue
+                    stem = name[:-5]
+                    if _OUTPUT_ID_RE.fullmatch(stem) is None:
+                        continue
+                    path = Path(item.path)
+                    try:
+                        st = item.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if (
+                        stat.S_ISLNK(st.st_mode)
+                        or path.is_symlink()
+                        or _is_junction(path)
+                        or not stat.S_ISREG(st.st_mode)
+                        or not _is_owned_by_current_user(st)
+                    ):
+                        continue
+                    parsed = self._read_disk_entry(path, now)
+                    if parsed is not None and parsed.seq > max_seq:
+                        max_seq = parsed.seq
+        except OSError:
+            return
+        if max_seq >= self._next_seq:
+            self._next_seq = max_seq + 1
+
+    def _load_from_disk(self, output_id: str, now: float) -> _CachedOutput | None:
+        storage_dir = self._storage_dir
+        if storage_dir is None or not self._validate_existing_dir(storage_dir):
+            return None
+        file_path = storage_dir / f"{output_id}.json"
+        try:
+            file_stat = os.lstat(file_path)
+        except OSError:
+            return None
+        if (
+            stat.S_ISLNK(file_stat.st_mode)
+            or file_path.is_symlink()
+            or _is_junction(file_path)
+            or not stat.S_ISREG(file_stat.st_mode)
+            or not _is_owned_by_current_user(file_stat)
+        ):
+            return None
+        parsed = self._read_disk_entry(file_path, now)
+        if parsed is None:
+            return None
+        if now - parsed.created_at > self._ttl_seconds:
+            with suppress(OSError):
+                file_path.unlink()
+            return None
+        return parsed
+
+    def _unlink_disk_entry(self, output_id: str) -> None:
+        storage_dir = self._storage_dir
+        if storage_dir is None or not self._validate_existing_dir(storage_dir):
+            return
+        try:
+            file_path = storage_dir / f"{output_id}.json"
+            file_stat = os.lstat(file_path)
+            if (
+                stat.S_ISLNK(file_stat.st_mode)
+                or file_path.is_symlink()
+                or _is_junction(file_path)
+                or not stat.S_ISREG(file_stat.st_mode)
+                or not _is_owned_by_current_user(file_stat)
+            ):
+                return
+            file_path.unlink()
+        except OSError:
+            pass
+
+    def _prune_disk(self, storage_dir: Path, now: float) -> None:
+        if not self._validate_existing_dir(storage_dir):
+            return
+        valid: list[tuple[float, int, str, str, Path]] = []
+        with os.scandir(storage_dir) as entries:
+            for item in entries:
+                name = item.name
+                path = Path(item.path)
+                try:
+                    st = item.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if (
+                    stat.S_ISLNK(st.st_mode)
+                    or path.is_symlink()
+                    or _is_junction(path)
+                    or not stat.S_ISREG(st.st_mode)
+                    or not _is_owned_by_current_user(st)
+                ):
+                    continue
+                if name.endswith(".tmp"):
+                    if (
+                        _TEMP_FILE_RE.fullmatch(name) is not None
+                        and now - st.st_mtime > _STALE_TMP_SECONDS
+                    ):
+                        with suppress(OSError):
+                            path.unlink()
+                    continue
+                if not name.endswith(".json"):
+                    continue
+                stem = name[:-5]
+                if _OUTPUT_ID_RE.fullmatch(stem) is None:
+                    continue
+                parsed = self._read_disk_entry(path, now)
+                if parsed is None:
+                    if now - st.st_mtime > self._ttl_seconds:
+                        with suppress(OSError):
+                            path.unlink()
+                    continue
+                if now - parsed.created_at > self._ttl_seconds:
+                    with suppress(OSError):
+                        path.unlink()
+                    self._entries.pop(stem, None)
+                    continue
+                valid.append((parsed.created_at, parsed.seq, name, stem, path))
+
+        if len(valid) > self._max_entries:
+            valid.sort(key=lambda row: (row[0], row[1], row[2]))
+            for _, _, _, stem, path in valid[: len(valid) - self._max_entries]:
+                with suppress(OSError):
+                    path.unlink()
+                self._entries.pop(stem, None)
+
+    def _persist_to_disk(
+        self, output_id: str, entry: _CachedOutput, now: float
+    ) -> None:
+        storage_dir = self._storage_dir
+        if storage_dir is None:
+            return
+        try:
+            if not self._ensure_storage_dir(storage_dir):
+                logger.warning(
+                    "Skipping output cache disk write: unsafe directory %s", storage_dir
+                )
+                return
+
+            final_path = storage_dir / f"{output_id}.json"
+            try:
+                final_stat = os.lstat(final_path)
+            except FileNotFoundError:
+                pass
+            else:
+                if (
+                    stat.S_ISLNK(final_stat.st_mode)
+                    or final_path.is_symlink()
+                    or _is_junction(final_path)
+                    or not stat.S_ISREG(final_stat.st_mode)
+                    or not _is_owned_by_current_user(final_stat)
+                ):
+                    logger.warning(
+                        "Skipping output cache disk write: unsafe target %s", final_path
+                    )
+                    return
+
+            payload = {
+                "version": 1,
+                "created_at": entry.created_at,
+                "seq": entry.seq,
+                "streams": {
+                    name: {
+                        "content": content,
+                        "total": total,
+                        "omitted_range": (
+                            [omitted_range[0], omitted_range[1]]
+                            if omitted_range is not None
+                            else None
+                        ),
+                    }
+                    for name, (content, total, omitted_range) in entry.streams.items()
+                },
+            }
+            tmp_path = storage_dir / f"{output_id}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
+            created = False
+            try:
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                )
+                fd = os.open(tmp_path, flags, 0o600)
+                created = True
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump(payload, file, ensure_ascii=False)
+                attempts = 5 if os.name == "nt" else 1
+                for attempt in range(attempts):
+                    try:
+                        os.replace(tmp_path, final_path)
+                        break
+                    except PermissionError:
+                        if attempt + 1 == attempts:
+                            raise
+                        time.sleep(0.02)
+            except BaseException:
+                if created:
+                    with suppress(OSError):
+                        tmp_path.unlink()
+                raise
+
+            self._prune_disk(storage_dir, now)
+        except OSError as exc:
+            logger.warning(
+                "Failed to persist output cache entry %s: %s", output_id, exc
+            )
 
     def store(self, streams: dict[str, PagedOutputBuffer]) -> str:
-        # shortcut: fixed 8-entry in-memory FIFO cache, switch to LRU or disk-backed storage if long-lived sessions need deeper history.
-        if len(self._entries) >= _OUTPUT_CACHE_SIZE:
-            del self._entries[next(iter(self._entries))]
+        now = time.time()
+        expired = [
+            oid
+            for oid, item in self._entries.items()
+            if now - item.created_at > self._ttl_seconds
+        ]
+        for oid in expired:
+            del self._entries[oid]
+        if self._storage_dir is not None and not self._seq_initialized:
+            self._init_next_seq(now)
+        self._evict_memory_if_full()
         output_id = uuid4().hex
-        self._entries[output_id] = {
-            name: (stream.capture.getvalue(), stream.total, stream.omitted_range())
-            for name, stream in streams.items()
-        }
+        seq = self._next_seq
+        self._next_seq += 1
+        entry = _CachedOutput(
+            streams={
+                name: (stream.capture.getvalue(), stream.total, stream.omitted_range())
+                for name, stream in streams.items()
+            },
+            created_at=now,
+            seq=seq,
+        )
+        self._entries[output_id] = entry
+        if self._storage_dir is not None:
+            self._persist_to_disk(output_id, entry, now)
         return output_id
 
     def page(
@@ -366,12 +855,28 @@ class OutputCache:
             raise GhosthandError(
                 "INVALID_ARGUMENT", "Expected offset >= 0 and length >= 1"
             )
-        entry = self._entries.get(output_id)
-        if entry is None:
+        if not isinstance(output_id, str) or _OUTPUT_ID_RE.fullmatch(output_id) is None:
             raise GhosthandError(
                 "OUTPUT_NOT_FOUND", "Output ID is unknown or no longer cached"
             )
-        content, total, omitted_range = entry[stream]
+        now = time.time()
+        entry = self._entries.get(output_id)
+        if entry is not None:
+            if now - entry.created_at > self._ttl_seconds:
+                del self._entries[output_id]
+                self._unlink_disk_entry(output_id)
+                raise GhosthandError(
+                    "OUTPUT_NOT_FOUND", "Output ID is unknown or no longer cached"
+                )
+        else:
+            entry = self._load_from_disk(output_id, now)
+            if entry is None:
+                raise GhosthandError(
+                    "OUTPUT_NOT_FOUND", "Output ID is unknown or no longer cached"
+                )
+            self._evict_memory_if_full()
+            self._entries[output_id] = entry
+        content, total, omitted_range = entry.streams[stream]
         if omitted_only:
             if omitted_range is None:
                 return {
