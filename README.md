@@ -108,7 +108,19 @@ For path confinement (`SSH_RESTRICT_TO_ROOT`, `SSH_READONLY_ROOTS`, `SSH_WRITABL
 
 ## Daily Use & Maintenance
 
-Once the Skill is installed and a project folder contains `.ghosthand.env`, AI agents operate the remote workspace automatically using `ghosthand` (`ls`, `search`, `read`, `patch`, `write`, `pull`, `push`, `exec`, `output`, `job`, `sudo`). For command syntax and Agent-specific rules, see [ghosthand/templates/skill/SKILL.md](ghosthand/templates/skill/SKILL.md) or run `ghosthand <command> --help`.
+Once the Skill is installed and a project folder contains `.ghosthand.env`, AI agents operate the remote workspace automatically using `ghosthand` (`ls`, `search`, `read`, `patch`, `write`, `pull`, `push`, `exec`, `output`, `job`, `sudo`). For full command syntax and Agent-specific rules, see [ghosthand/templates/skill/SKILL.md](ghosthand/templates/skill/SKILL.md) or run `ghosthand <command> --help`.
+
+- `ghosthand search` / `ssh_search`: supports multiple positional paths (`ghosthand search "pattern" src app.py`; `paths` list on MCP/Daemon, mutually exclusive with non-default `sub_path`), `-e`/`--pattern` (or `--`) for leading-dash patterns, and automatic capability probing for legacy `rg` / `git grep` without extra SSH round-trips.
+- `ghosthand patch`: supports `--old-b64` / `--new-b64` for single-edit exact UTF-8 Base64 values (composable with `--old`, `--new`, `--delete`), and `--unified` with `--stdin` / `--stdin-b64` / `--edits-file` / `--edits-b64` for single-file multi-hunk unified diffs (normalizes CRLF to LF for PowerShell here-strings in both Windows PowerShell 5.1 and PowerShell 7):
+
+```powershell
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(@'
+@@
+ context
+-old line
++new line
+'@)) | ghosthand patch src/app.py --sha256 $sha --unified --stdin-b64
+```
 
 Common user maintenance commands:
 
@@ -137,7 +149,7 @@ CLI `sudo` is enabled only when `enable_sudo = true` or the project root matches
 ## Privilege Escalation (`sudo`)
 
 - Unattended recurring tasks: configure narrow `NOPASSWD` sudoers rules for dedicated wrapper scripts on the host and run `sudo -n` via `exec`.
-- One-time root commands (`ghosthand sudo` / `ssh_sudo_exec`): enable in `config.toml` (CLI) or trusted MCP client env `SSH_MCP_ENABLE_SUDO=1` (MCP) on an interactive Windows desktop with `tkinter`. Every invocation opens a local approval window showing the real target, `cwd`, absolute-path `argv`, and timeout for manual confirmation.
+- One-time root commands (`ghosthand sudo` / `ssh_sudo_exec`): enable in `config.toml` (CLI) or trusted MCP client env `SSH_MCP_ENABLE_SUDO=1` (MCP) on an interactive Windows desktop with `tkinter`. Every invocation opens a local approval window showing the real target, `cwd`, absolute-path `argv`, and timeout for manual confirmation. In CLI text mode, `stderr` prints `[ghosthand] waiting for Windows sudo approval (timeout 120s)...` when the dialog opens and `[ghosthand] sudo approved; running remote command...` once approved; `--json` mode keeps `stderr` pure JSON.
 
 | Dark Theme | Light Theme |
 | --- | --- |

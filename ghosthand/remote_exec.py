@@ -657,13 +657,27 @@ def _truncate_match_text(
     return f"{prefix}{text}{suffix}"
 
 
+# Probe optional rg / git grep flags inline in pure POSIX sh (no external grep) so legacy
+# ripgrep (< 13, lacking --no-require-git) and git (< 2.19, lacking --no-column) stay compatible
+# with zero extra SSH round-trips.
+_RG_CAPABILITY_PROBE = (
+    'rg_help=$(rg --help 2>&1); rg_cfg=""; rg_req=""; '
+    'case "$rg_help" in *--no-config*) rg_cfg=--no-config;; esac; '
+    'case "$rg_help" in *--no-require-git*) rg_req=--no-require-git;; esac; '
+)
+_GIT_GREP_CAPABILITY_PROBE = (
+    'git_nocol=""; '
+    """case "$(git grep -h 2>&1)" in *--column*|*'--[no-]column'*) git_nocol=--no-column;; esac; """
+)
+
+
 def _rg_single_file_producer(
     rg: str, rg_opts: str, needle: str, q_parent: str, scope: str
 ) -> str:
     # Explicit rg file paths bypass ignore/glob rules; probe only the parent dir
     # at depth 1 so subdirectories are never traversed and ignore/glob semantics stay intact.
     return (
-        f"( chk=$( {{ rg --no-config {rg_opts} --max-depth 1 --files -0 {q_parent}; "
+        f'( chk=$( {{ rg ${{rg_cfg:+"$rg_cfg"}} {rg_opts} --max-depth 1 --files -0 {q_parent}; '
         r"""printf '\0__RC__=%s\0' "$?"; } | """
         f"GHOSTHAND_SCOPE={scope} awk {_SEARCH_AWK_SINGLE_FILE} ); "
         'case "$chk" in '
@@ -673,6 +687,179 @@ def _rg_single_file_producer(
         '"1 "*) exit "${chk#1 }" ;; '
         "*) exit 2 ;; esac )"
     )
+
+
+def _build_search_command(
+    connection: RemoteConnection,
+    root: PurePosixPath,
+    resolved: PurePosixPath,
+    *,
+    is_absolute: bool,
+    kind: int,
+    needle: str,
+    include_hidden: bool,
+    regex: bool,
+    ignore_case: bool,
+    active_globs: list[str],
+) -> tuple[str, PurePosixPath]:
+    fixed = "" if regex else " -F"
+    icase = " -i" if ignore_case else ""
+    glob_opts = "".join(f" -g {shlex.quote(g)}" for g in active_globs)
+    rg = f'rg ${{rg_cfg:+"$rg_cfg"}} --color=never --null -n -H{fixed}{icase}'
+    if not is_absolute:
+        rel = resolved.relative_to(root)
+        effective_hidden = include_hidden or any(
+            part.startswith(".") and part not in (".", "..") for part in rel.parts
+        )
+        hidden = " --hidden" if effective_hidden else ""
+        git_exclude = (
+            " -g '!.git/'" if effective_hidden and ".git" not in rel.parts else ""
+        )
+        rg_opts = f'${{rg_req:+"$rg_req"}}{hidden}{glob_opts}{git_exclude}'
+        if rel == PurePosixPath("."):
+            rg_producer = f"{rg} {rg_opts} -- {needle} ."
+        elif _dir_scope_excluded(
+            rel, is_file=(kind == FILEXFER_TYPE_REGULAR), globs=active_globs
+        ):
+            rg_producer = "false"
+        elif kind == FILEXFER_TYPE_DIRECTORY:
+            scope = shlex.quote(f"./{rel}")
+            rg_producer = f"{rg} {rg_opts} -- {needle} {scope}"
+        else:
+            parent = "." if rel.parent == PurePosixPath(".") else f"./{rel.parent}"
+            q_parent = shlex.quote(parent)
+            scope = shlex.quote(f"./{rel}")
+            rg_producer = _rg_single_file_producer(
+                rg, rg_opts, needle, q_parent, scope
+            )
+        git_rel = rel
+        search_cwd = root
+    else:
+        effective_hidden = include_hidden or any(
+            part.startswith(".") and part not in (".", "..") for part in resolved.parts
+        )
+        hidden = " --hidden" if effective_hidden else ""
+        git_exclude = (
+            " -g '!.git/'"
+            if effective_hidden and ".git" not in resolved.parts
+            else ""
+        )
+        rg_opts = f'${{rg_req:+"$rg_req"}}{hidden}{glob_opts}{git_exclude}'
+        if kind == FILEXFER_TYPE_DIRECTORY:
+            rg_producer = f"{rg} {rg_opts} -- {needle} ."
+            git_rel = PurePosixPath(".")
+            search_cwd = resolved
+        else:
+            target_file = shlex.quote(f"./{resolved.name}")
+            git_rel = PurePosixPath(resolved.name)
+            search_cwd = resolved.parent
+            rg_producer = _rg_single_file_producer(
+                rg, rg_opts, needle, ".", target_file
+            )
+    rg_command = _wrap_search_window(
+        rg_producer, needle, regex=regex, ignore_case=ignore_case
+    )
+    git_mode = "-E" if regex else "-F"
+    git_icase = " -i" if ignore_case else ""
+    git_pathspecs = " ".join(
+        shlex.quote(spec)
+        for spec in _git_grep_pathspecs(
+            git_rel,
+            is_file=(kind == FILEXFER_TYPE_REGULAR),
+            effective_hidden=effective_hidden,
+            globs=active_globs,
+        )
+    )
+    git_grep = (
+        'git grep --no-index --exclude-standard --no-color ${git_nocol:+"$git_nocol"} '
+        f"--null -n {git_mode}{git_icase} -I -e {needle} -- {git_pathspecs}"
+    )
+    git = _wrap_search_window(git_grep, needle, regex=regex, ignore_case=ignore_case)
+    # Prefer Linux rg/git on WSL rather than Windows binaries on DrvFs PATH.
+    clean_path = getattr(connection, "clean_path", None)
+    path_setup = f"export PATH={shlex.quote(clean_path)}; " if clean_path else ""
+    command = (
+        f"{path_setup}"
+        f"if command -v rg >/dev/null 2>&1; then {_RG_CAPABILITY_PROBE}{rg_command}; "
+        f"elif command -v git >/dev/null 2>&1; then {_GIT_GREP_CAPABILITY_PROBE}{git}; "
+        f"else exit {_SEARCH_BACKEND_UNAVAILABLE}; fi"
+    )
+    return command, search_cwd
+
+
+def _parse_search_output(
+    output: str,
+    *,
+    output_truncated: bool,
+    root: PurePosixPath,
+    resolved: PurePosixPath,
+    is_absolute: bool,
+    kind: int,
+    pattern: str,
+    regex: bool,
+    ignore_case: bool,
+    max_results: int,
+    matches: list[dict[str, Any]],
+    seen_matches: set[tuple[str, int]] | None = None,
+) -> None:
+    # Collect up to max_results+1 records to detect truncation; normalize rg (path\0line:text) and git grep (path\0line\0text).
+    while output and len(matches) <= max_results:
+        filename, separator, record = output.partition("\0")
+        row, newline, output = record.partition("\n")
+        if not separator:
+            break
+        partial_eof = not newline
+        if partial_eof and not output_truncated:
+            break
+        line, sep, text = row.replace("\0", ":", 1).partition(":")
+        # Skip malformed or non-UTF-8 (replacement-char) filenames from remote output.
+        if (
+            sep
+            and line.isdecimal()
+            and "\\" not in filename
+            and "\ufffd" not in filename
+        ):
+            if not is_absolute:
+                match_path: str | None = str(PurePosixPath(filename))
+            elif kind == FILEXFER_TYPE_REGULAR:
+                match_path = str(resolved)
+            else:
+                rel_match = PurePosixPath(filename)
+                if ".." in rel_match.parts or (
+                    rel_match.is_absolute() and not rel_match.is_relative_to(resolved)
+                ):
+                    match_path = None
+                else:
+                    match_path = str(resolved / rel_match)
+            if match_path is not None:
+                line_no = int(line)
+                if seen_matches is not None:
+                    canon_path = (
+                        str(PurePosixPath(match_path))
+                        if is_absolute
+                        else str(root / match_path)
+                    )
+                    key = (canon_path, line_no)
+                    if key in seen_matches:
+                        if partial_eof:
+                            break
+                        continue
+                    seen_matches.add(key)
+                matches.append(
+                    {
+                        "path": match_path,
+                        "line": line_no,
+                        "text": _truncate_match_text(
+                            text,
+                            pattern,
+                            partial_eof=partial_eof,
+                            regex=regex,
+                            ignore_case=ignore_case,
+                        ),
+                    }
+                )
+        if partial_eof:
+            break
 
 
 async def search(
@@ -686,10 +873,44 @@ async def search(
     regex: bool = False,
     ignore_case: bool = False,
     globs: list[str] | None = None,
+    paths: list[str] | None = None,
 ) -> dict[str, Any]:
     restrict = project.settings.effective_restrict_to_root
     read_roots = project.settings.all_read_roots
-    parsed = parse_read_path(sub_path, read_roots, restrict=restrict)
+    if paths is not None:
+        raw_paths: object = paths
+        if not isinstance(raw_paths, list) or not raw_paths:
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "paths must be a nonempty list of path strings",
+                fields=["paths"],
+            )
+        target_paths: list[str] = []
+        for item in raw_paths:
+            if not isinstance(item, str):
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    "paths must be a nonempty list of path strings",
+                    fields=["paths"],
+                )
+            target_paths.append(item)
+        if sub_path != ".":
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "Cannot combine paths with sub_path; pass either sub_path or paths",
+                fields=["sub_path", "paths"],
+            )
+    else:
+        target_paths = [sub_path]
+
+    parsed_targets: list[tuple[str, PurePosixPath]] = []
+    for raw_target in target_paths:
+        details["path"] = raw_target
+        parsed_targets.append(
+            (raw_target, parse_read_path(raw_target, read_roots, restrict=restrict))
+        )
+    details["path"] = target_paths[0]
+
     if not pattern or "\0" in pattern or "\n" in pattern or max_results < 1:
         raise GhosthandError(
             "INVALID_ARGUMENT",
@@ -731,169 +952,162 @@ async def search(
         connection: RemoteConnection,
         sftp: RemoteFileSystem,
         root: PurePosixPath,
-    ) -> tuple[dict[str, Any], PurePosixPath, bool, int]:
-        details["path"] = str(parsed if parsed.is_absolute() else root / parsed)
-        resolved, is_absolute = await resolve_read_path(
-            sftp, root, read_roots, sub_path, restrict=restrict
-        )
-        details["path"] = str(resolved)
-        kind = (await sftp.stat(str(resolved))).type
-        if kind not in (FILEXFER_TYPE_REGULAR, FILEXFER_TYPE_DIRECTORY):
-            raise GhosthandError(
-                "INVALID_ARGUMENT",
-                "sub_path must be a regular file or directory",
+    ) -> dict[str, Any]:
+        details.pop("paths", None)
+        resolved_targets: list[tuple[PurePosixPath, bool, int]] = []
+        seen_targets: set[PurePosixPath] = set()
+        for raw_target, parsed in parsed_targets:
+            details["path"] = str(parsed if parsed.is_absolute() else root / parsed)
+            resolved, is_absolute = await resolve_read_path(
+                sftp, root, read_roots, raw_target, restrict=restrict
             )
-        fixed = "" if regex else " -F"
-        icase = " -i" if ignore_case else ""
-        glob_opts = "".join(f" -g {shlex.quote(g)}" for g in active_globs)
-        rg = f"rg --no-config --color=never --null -n -H{fixed}{icase}"
-        if not is_absolute:
-            rel = resolved.relative_to(root)
-            effective_hidden = include_hidden or any(
-                part.startswith(".") and part not in (".", "..") for part in rel.parts
-            )
-            hidden = " --hidden" if effective_hidden else ""
-            git_exclude = (
-                " -g '!.git/'" if effective_hidden and ".git" not in rel.parts else ""
-            )
-            rg_opts = f"--no-require-git{hidden}{glob_opts}{git_exclude}"
-            if rel == PurePosixPath("."):
-                rg_producer = f"{rg} {rg_opts} -- {needle} ."
-            elif _dir_scope_excluded(
-                rel, is_file=(kind == FILEXFER_TYPE_REGULAR), globs=active_globs
-            ):
-                rg_producer = "false"
-            elif kind == FILEXFER_TYPE_DIRECTORY:
-                scope = shlex.quote(f"./{rel}")
-                rg_producer = f"{rg} {rg_opts} -- {needle} {scope}"
-            else:
-                parent = "." if rel.parent == PurePosixPath(".") else f"./{rel.parent}"
-                q_parent = shlex.quote(parent)
-                scope = shlex.quote(f"./{rel}")
-                rg_producer = _rg_single_file_producer(
-                    rg, rg_opts, needle, q_parent, scope
+            details["path"] = str(resolved)
+            kind = (await sftp.stat(str(resolved))).type
+            if kind not in (FILEXFER_TYPE_REGULAR, FILEXFER_TYPE_DIRECTORY):
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    "Search target must be a regular file or directory"
+                    if paths is not None
+                    else "sub_path must be a regular file or directory",
                 )
-            git_rel = rel
-            search_cwd = root
-        else:
-            effective_hidden = include_hidden or any(
-                part.startswith(".") and part not in (".", "..")
-                for part in resolved.parts
-            )
-            hidden = " --hidden" if effective_hidden else ""
-            git_exclude = (
-                " -g '!.git/'"
-                if effective_hidden and ".git" not in resolved.parts
-                else ""
-            )
-            rg_opts = f"--no-require-git{hidden}{glob_opts}{git_exclude}"
-            if kind == FILEXFER_TYPE_DIRECTORY:
-                rg_producer = f"{rg} {rg_opts} -- {needle} ."
-                git_rel = PurePosixPath(".")
-                search_cwd = resolved
-            else:
-                target_file = shlex.quote(f"./{resolved.name}")
-                git_rel = PurePosixPath(resolved.name)
-                search_cwd = resolved.parent
-                rg_producer = _rg_single_file_producer(
-                    rg, rg_opts, needle, ".", target_file
-                )
-        rg_command = _wrap_search_window(
-            rg_producer, needle, regex=regex, ignore_case=ignore_case
-        )
-        git_mode = "-E" if regex else "-F"
-        git_icase = " -i" if ignore_case else ""
-        git_pathspecs = " ".join(
-            shlex.quote(spec)
-            for spec in _git_grep_pathspecs(
-                git_rel,
-                is_file=(kind == FILEXFER_TYPE_REGULAR),
-                effective_hidden=effective_hidden,
-                globs=active_globs,
-            )
-        )
-        git_grep = (
-            "git grep --no-index --exclude-standard --no-color --no-column "
-            f"--null -n {git_mode}{git_icase} -I -e {needle} -- {git_pathspecs}"
-        )
-        git = _wrap_search_window(
-            git_grep, needle, regex=regex, ignore_case=ignore_case
-        )
-        # Prefer Linux rg/git on WSL rather than Windows binaries on DrvFs PATH.
-        clean_path = getattr(connection, "clean_path", None)
-        path_setup = f"export PATH={shlex.quote(clean_path)}; " if clean_path else ""
-        command = (
-            f"{path_setup}"
-            f"if command -v rg >/dev/null 2>&1; then {rg_command}; "
-            f"elif command -v git >/dev/null 2>&1; then {git}; "
-            f"else exit {_SEARCH_BACKEND_UNAVAILABLE}; fi"
-        )
-        return (
-            await run_command(
-                project, connection, command, search_cwd, timeout=30, search=True
-            ),
-            resolved,
-            is_absolute,
-            kind,
-        )
+            if resolved not in seen_targets:
+                seen_targets.add(resolved)
+                resolved_targets.append((resolved, is_absolute, kind))
 
-    result, resolved, is_absolute, kind = await project._run_idempotent(_op)
-    if result["exit_code"] == _SEARCH_BACKEND_UNAVAILABLE:
-        raise GhosthandError(
-            "SEARCH_BACKEND_MISSING",
-            "Remote search requires ripgrep (rg) or Git",
-        )
-    output = result.pop("stdout")
-    truncated = result.pop("stdout_truncated")
-    matches = []
-    # Collect up to max_results+1 records to detect truncation; normalize rg (path\0line:text) and git grep (path\0line\0text).
-    while output and len(matches) <= max_results:
-        filename, separator, record = output.partition("\0")
-        row, newline, output = record.partition("\n")
-        if not separator:
-            break
-        partial_eof = not newline
-        if partial_eof and not truncated:
-            break
-        line, sep, text = row.replace("\0", ":", 1).partition(":")
-        # Skip malformed or non-UTF-8 (replacement-char) filenames from remote output.
-        if (
-            sep
-            and line.isdecimal()
-            and "\\" not in filename
-            and "\ufffd" not in filename
-        ):
-            if not is_absolute:
-                match_path: str | None = str(PurePosixPath(filename))
-            elif kind == FILEXFER_TYPE_REGULAR:
-                match_path = str(resolved)
-            else:
-                rel_match = PurePosixPath(filename)
-                if ".." in rel_match.parts or (
-                    rel_match.is_absolute() and not rel_match.is_relative_to(resolved)
-                ):
-                    match_path = None
-                else:
-                    match_path = str(resolved / rel_match)
-            if match_path is not None:
-                matches.append(
-                    {
-                        "path": match_path,
-                        "line": int(line),
-                        "text": _truncate_match_text(
-                            text,
-                            pattern,
-                            partial_eof=partial_eof,
-                            regex=regex,
-                            ignore_case=ignore_case,
-                        ),
-                    }
+        details["path"] = str(resolved_targets[0][0])
+        if paths is None:
+            resolved, is_absolute, kind = resolved_targets[0]
+            command, search_cwd = _build_search_command(
+                connection,
+                root,
+                resolved,
+                is_absolute=is_absolute,
+                kind=kind,
+                needle=needle,
+                include_hidden=include_hidden,
+                regex=regex,
+                ignore_case=ignore_case,
+                active_globs=active_globs,
+            )
+            result = await run_command(
+                project, connection, command, search_cwd, timeout=30, search=True
+            )
+            if result["exit_code"] == _SEARCH_BACKEND_UNAVAILABLE:
+                raise GhosthandError(
+                    "SEARCH_BACKEND_MISSING",
+                    "Remote search requires ripgrep (rg) or Git",
                 )
-        if partial_eof:
-            break
-    if not matches and not truncated and result["exit_code"] == 0:
-        result["exit_code"] = 1
-    result["matches"] = matches[:max_results]
-    result["output_truncated"] = truncated
-    result["truncated"] = truncated or len(matches) > max_results
+            output = result.pop("stdout")
+            truncated = result.pop("stdout_truncated")
+            matches: list[dict[str, Any]] = []
+            _parse_search_output(
+                output,
+                output_truncated=truncated,
+                root=root,
+                resolved=resolved,
+                is_absolute=is_absolute,
+                kind=kind,
+                pattern=pattern,
+                regex=regex,
+                ignore_case=ignore_case,
+                max_results=max_results,
+                matches=matches,
+            )
+            if not matches and not truncated and result["exit_code"] == 0:
+                result["exit_code"] = 1
+            result["matches"] = matches[:max_results]
+            result["output_truncated"] = truncated
+            result["truncated"] = truncated or len(matches) > max_results
+            return result
+
+        details["paths"] = [str(r) for r, _, _ in resolved_targets]
+        matches = []
+        seen_matches: set[tuple[str, int]] = set()
+        total_duration_ms = 0
+        any_output_truncated = False
+        any_stderr_truncated = False
+        stderr_buf = OutputBuffer(project.settings.output_limit)
+        stderr_ended_with_newline = True
+        failed_result: dict[str, Any] | None = None
+        last_process_state = "exited"
+
+        for resolved, is_absolute, kind in resolved_targets:
+            details["path"] = str(resolved)
+            command, search_cwd = _build_search_command(
+                connection,
+                root,
+                resolved,
+                is_absolute=is_absolute,
+                kind=kind,
+                needle=needle,
+                include_hidden=include_hidden,
+                regex=regex,
+                ignore_case=ignore_case,
+                active_globs=active_globs,
+            )
+            target_result = await run_command(
+                project, connection, command, search_cwd, timeout=30, search=True
+            )
+            if target_result["exit_code"] == _SEARCH_BACKEND_UNAVAILABLE:
+                raise GhosthandError(
+                    "SEARCH_BACKEND_MISSING",
+                    "Remote search requires ripgrep (rg) or Git",
+                )
+            total_duration_ms += target_result["duration_ms"]
+            last_process_state = target_result["process_state"]
+            target_output = target_result.pop("stdout")
+            target_truncated = target_result.pop("stdout_truncated")
+            any_output_truncated = any_output_truncated or target_truncated
+            any_stderr_truncated = (
+                any_stderr_truncated or target_result["stderr_truncated"]
+            )
+            if target_result["stderr"]:
+                if stderr_buf.total > 0 and not stderr_ended_with_newline:
+                    stderr_buf.append("\n")
+                stderr_buf.append(target_result["stderr"])
+                stderr_ended_with_newline = target_result["stderr"].endswith("\n")
+            _parse_search_output(
+                target_output,
+                output_truncated=target_truncated,
+                root=root,
+                resolved=resolved,
+                is_absolute=is_absolute,
+                kind=kind,
+                pattern=pattern,
+                regex=regex,
+                ignore_case=ignore_case,
+                max_results=max_results,
+                matches=matches,
+                seen_matches=seen_matches,
+            )
+            if target_result["exit_code"] not in (0, 1):
+                failed_result = target_result
+                break
+            if len(matches) > max_results:
+                break
+
+        truncated = any_output_truncated or len(matches) > max_results
+        if failed_result is not None:
+            final_exit_code = failed_result["exit_code"]
+            timed_out = failed_result["timed_out"]
+            process_state = failed_result["process_state"]
+        else:
+            details["path"] = str(resolved_targets[0][0])
+            final_exit_code = 0 if (matches or truncated) else 1
+            timed_out = False
+            process_state = last_process_state
+
+        return {
+            "exit_code": final_exit_code,
+            "stderr": stderr_buf.display(),
+            "stderr_truncated": any_stderr_truncated or stderr_buf.total > stderr_buf.limit,
+            "duration_ms": total_duration_ms,
+            "timed_out": timed_out,
+            "process_state": process_state,
+            "matches": matches[:max_results],
+            "output_truncated": any_output_truncated,
+            "truncated": truncated,
+        }
+
+    result = await project._run_idempotent(_op)
     return with_exec_details(result, details)

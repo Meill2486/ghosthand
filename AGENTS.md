@@ -8,6 +8,7 @@
 ## 项目结构与边界
 - 技术栈为 Python >= 3.10（AsyncSSH + MCP），核心代码在 `ghosthand/`，服务入口为 `server.py`，测试在 `tests/`，辅助脚本在 `scripts/`。
 - 涉及 MCP 工具签名、返回结构、SSH/WSL 命令拼接或 sudo 交互变更时，同步检查对应测试（如 `tests/test_mcp_server.py`、`tests/test_sudo*.py`、`tests/test_wsl*.py`）及受影响的 `README.md` 说明。
+- 涉及 CLI 参数解析、引号/编码/BOM/CRLF、`--stdin`/`--*-b64`/`--argv`/`--shell` 或 PowerShell 调用示例变更时，同步检查 `tests/test_cli.py`、`ghosthand/templates/skill/SKILL.md` 与 `README*.md`，并在 Windows 上分别用 Windows PowerShell 5.1（`powershell.exe -NoProfile`）和 PowerShell 7（`pwsh.exe -NoProfile`）实测关键传参、管道与中文场景，避免仅在 PS7 下通过而破坏 PS 5.1 兼容性。
 - `.ghosthand.env`、SSH 私钥与主机配置属于本机敏感文件，仅可在明确需要时读取必要信息，禁止在回复、日志、测试夹具或提交内容中泄露凭据与主机隐私。
 
 ## Python 静态检查与格式化

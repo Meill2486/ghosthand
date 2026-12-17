@@ -503,12 +503,25 @@ async def test_search_mcp_schema_and_invocation(remote, process):
     assert props["ignore_case"]["type"] == "boolean"
     assert props["ignore_case"]["default"] is False
     assert props["globs"]["default"] is None
+    assert "paths" in props
+    assert props["paths"]["default"] is None
 
-    # Invalid globs rejected before touching SSH.
+    # Invalid globs and invalid paths (including JSON-parseable strings) rejected before touching SSH.
     for bad_globs in ([123], ["*.py", ""], ["!"]):
         invalid = await server.call_tool(
             "ssh_search", {"pattern": "needle", "globs": bad_globs}
         )
+        assert isinstance(invalid, CallToolResult) and invalid.isError
+        assert invalid.structuredContent is not None
+        assert invalid.structuredContent["error_code"] == "INVALID_ARGUMENT"
+    for bad_args in (
+        {"pattern": "needle", "paths": '["src", "tests"]'},
+        {"pattern": "needle", "paths": "src"},
+        {"pattern": "needle", "paths": []},
+        {"pattern": "needle", "paths": [123]},
+        {"pattern": "needle", "sub_path": "src", "paths": ["tests"]},
+    ):
+        invalid = await server.call_tool("ssh_search", bad_args)
         assert isinstance(invalid, CallToolResult) and invalid.isError
         assert invalid.structuredContent is not None
         assert invalid.structuredContent["error_code"] == "INVALID_ARGUMENT"
@@ -529,6 +542,7 @@ async def test_search_mcp_schema_and_invocation(remote, process):
     )
     assert isinstance(result, CallToolResult) and not result.isError
     assert result.structuredContent is not None
+    assert "paths" not in result.structuredContent
     assert result.structuredContent["matches"] == [
         {"path": "src/app.py", "line": 4, "text": "Foo123"}
     ]
@@ -536,6 +550,31 @@ async def test_search_mcp_schema_and_invocation(remote, process):
     assert "-g '*.py' -g '!test_*.py'" in command
     assert "-n -H -i" in command
     assert "-n -E -i" in command
+
+    # Multi-path invocation returns both path (first target) and paths, and summarizes cleanly when compat is disabled.
+    project.settings = replace(project.settings, compat_full_content=False)
+    connection.create_process.side_effect = [
+        process("./src/app.py\x004:Foo123\n"),
+        process("./face_rec.py\x009:Foo456\n"),
+    ]
+    multi_res = await server.call_tool(
+        "ssh_search",
+        {"pattern": "Foo", "paths": ["src", "face_rec.py"]},
+    )
+    assert isinstance(multi_res, CallToolResult) and not multi_res.isError
+    assert multi_res.structuredContent is not None
+    assert multi_res.structuredContent["path"] == "/srv/project/src"
+    assert multi_res.structuredContent["paths"] == [
+        "/srv/project/src",
+        "/srv/project/face_rec.py",
+    ]
+    assert multi_res.structuredContent["matches"] == [
+        {"path": "src/app.py", "line": 4, "text": "Foo123"},
+        {"path": "face_rec.py", "line": 9, "text": "Foo456"},
+    ]
+    summary = multi_res.content[0]
+    assert isinstance(summary, TextContent)
+    assert "path=/srv/project/src matches=2" in summary.text
 
 
 async def test_mcp_readonly_roots_allow_read_tools_and_block_mutating_or_exec_tools(

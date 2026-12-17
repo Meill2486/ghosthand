@@ -469,3 +469,204 @@ async def test_sudo_absolute_cwd_unrestricted_strict_and_writable_roots(
             await project.ssh_sudo_exec(["/usr/bin/id"], cwd=blocked)
         assert err.value.error_code == "PATH_OUTSIDE_ROOT"
     approve.assert_not_awaited()
+
+
+async def test_sudo_events_ordering_payload_and_sync_async_callbacks(
+    remote, monkeypatch, process
+):
+    from ghosthand import sudo
+
+    project, _, connection, _ = remote
+    project.sudo_enabled = True
+    timeline: list[tuple[str, object]] = []
+
+    async def fake_approve(_review):
+        timeline.append(("approve", None))
+        return b"synthetic"
+
+    monkeypatch.setattr("ghosthand.sudo._approve_sudo", fake_approve)
+
+    async def open_process(command, **_opts):
+        timeline.append(("spawn", None))
+        words = shlex.split(command)
+        auth = words[words.index("-p") + 1]
+        ready, _release = words[-3:-1]
+        proc = process(stdout="ok\n", exit_code=0)
+        reader = asyncio.StreamReader()
+
+        async def read(size):
+            return (await reader.read(size)).decode()
+
+        proc.stderr = SimpleNamespace(read=read)
+        reader.feed_data(auth.encode())
+
+        def write(data):
+            if data == "synthetic\n":
+                reader.feed_data(ready.encode())
+
+        proc.stdin.write.side_effect = write
+        proc.stdin.write_eof.side_effect = reader.feed_eof
+        return proc
+
+    connection.create_process.side_effect = open_process
+
+    async def async_sink(event):
+        timeline.append(("event", event))
+
+    with sudo.event_sink(async_sink):
+        result = await project.ssh_sudo_exec(["/usr/bin/id"])
+    assert result["exit_code"] == 0
+    assert timeline == [
+        (
+            "event",
+            {
+                "event": "sudo_approval_waiting",
+                "timeout_seconds": sudo.sudo_prompt.TIMEOUT_SECONDS,
+            },
+        ),
+        ("approve", None),
+        ("event", {"event": "sudo_approved"}),
+        ("spawn", None),
+    ]
+
+    # Direct sudo.execute(..., on_event=...) supports sync callbacks and overrides _EVENT_SINK.
+    ambient: list[dict[str, object]] = []
+    direct: list[dict[str, object]] = []
+    with sudo.event_sink(ambient.append):
+        details: dict[str, object] = {}
+        res = await sudo.execute(
+            project, details, ["/usr/bin/id"], ".", 30, on_event=direct.append
+        )
+    assert res["exit_code"] == 0
+    assert ambient == []
+    assert direct == [
+        {
+            "event": "sudo_approval_waiting",
+            "timeout_seconds": sudo.sudo_prompt.TIMEOUT_SECONDS,
+        },
+        {"event": "sudo_approved"},
+    ]
+
+
+async def test_sudo_no_events_on_pre_approval_failures(remote, monkeypatch):
+    from ghosthand import sudo
+
+    project, _, _, sftp = remote
+    events: list[dict[str, object]] = []
+
+    # SUDO_DISABLED
+    project.sudo_enabled = False
+    with sudo.event_sink(events.append), pytest.raises(GhosthandError) as err:
+        await project.ssh_sudo_exec(["/usr/bin/id"])
+    assert err.value.error_code == "SUDO_DISABLED"
+    assert events == []
+
+    # INVALID_ARGUMENT (relative executable and non-positive timeout)
+    project.sudo_enabled = True
+    with sudo.event_sink(events.append):
+        with pytest.raises(GhosthandError) as err:
+            await project.ssh_sudo_exec(["id"])
+        assert err.value.error_code == "INVALID_ARGUMENT"
+        with pytest.raises(GhosthandError) as err:
+            await project.ssh_sudo_exec(["/usr/bin/id"], timeout=0)
+        assert err.value.error_code == "INVALID_ARGUMENT"
+    assert events == []
+
+    # SUDO_BUSY
+    waiting = asyncio.Event()
+
+    async def hold_approval(_review):
+        waiting.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr("ghosthand.sudo._approve_sudo", hold_approval)
+    first_events: list[dict[str, object]] = []
+    second_events: list[dict[str, object]] = []
+
+    async def run_first():
+        with sudo.event_sink(first_events.append):
+            await project.ssh_sudo_exec(["/usr/bin/id"])
+
+    first = asyncio.create_task(run_first())
+    await asyncio.wait_for(waiting.wait(), 1)
+    with sudo.event_sink(second_events.append), pytest.raises(GhosthandError) as err:
+        await project.ssh_sudo_exec(["/usr/bin/id"])
+    assert err.value.error_code == "SUDO_BUSY"
+    assert second_events == []
+    assert len(first_events) == 1 and first_events[0]["event"] == "sudo_approval_waiting"
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    # PATH_NOT_FOUND (cwd is not a directory)
+    sftp.isdir.return_value = False
+    with sudo.event_sink(events.append), pytest.raises(GhosthandError) as err:
+        await project.ssh_sudo_exec(["/usr/bin/id"])
+    assert err.value.error_code == "PATH_NOT_FOUND"
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    ["APPROVAL_CANCELLED", "APPROVAL_TIMEOUT", "APPROVAL_UNAVAILABLE"],
+)
+async def test_sudo_emits_only_waiting_event_when_approval_fails(
+    remote, monkeypatch, error_code
+):
+    from ghosthand import sudo
+
+    project, _, connection, _ = remote
+    project.sudo_enabled = True
+    monkeypatch.setattr(
+        "ghosthand.sudo._approve_sudo",
+        AsyncMock(side_effect=GhosthandError(error_code, "approval failed")),
+    )
+    events: list[dict[str, object]] = []
+    with sudo.event_sink(events.append), pytest.raises(GhosthandError) as err:
+        await project.ssh_sudo_exec(["/usr/bin/id"])
+    assert err.value.error_code == error_code
+    assert events == [
+        {
+            "event": "sudo_approval_waiting",
+            "timeout_seconds": sudo.sudo_prompt.TIMEOUT_SECONDS,
+        }
+    ]
+    connection.create_process.assert_not_awaited()
+
+
+async def test_sudo_event_sink_context_isolation():
+    from ghosthand import sudo
+
+    assert sudo._EVENT_SINK.get() is None
+    outer: list[dict[str, object]] = []
+    inner: list[dict[str, object]] = []
+
+    with sudo.event_sink(outer.append):
+        assert sudo._EVENT_SINK.get() is not None
+        with pytest.raises(RuntimeError), sudo.event_sink(inner.append):
+            await sudo._emit_event(sudo._EVENT_SINK.get(), {"event": "inner"})
+            raise RuntimeError("boom")
+        await sudo._emit_event(sudo._EVENT_SINK.get(), {"event": "outer"})
+    assert sudo._EVENT_SINK.get() is None
+    assert inner == [{"event": "inner"}]
+    assert outer == [{"event": "outer"}]
+
+    # Concurrent tasks have independent ContextVar bindings.
+    gate = asyncio.Event()
+    a_events: list[dict[str, object]] = []
+    b_events: list[dict[str, object]] = []
+
+    async def worker(bucket: list[dict[str, object]], tag: str) -> None:
+        with sudo.event_sink(bucket.append):
+            await sudo._emit_event(sudo._EVENT_SINK.get(), {"event": f"{tag}-1"})
+            await gate.wait()
+            await sudo._emit_event(sudo._EVENT_SINK.get(), {"event": f"{tag}-2"})
+
+    t1 = asyncio.create_task(worker(a_events, "a"))
+    t2 = asyncio.create_task(worker(b_events, "b"))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(t1, t2)
+    assert a_events == [{"event": "a-1"}, {"event": "a-2"}]
+    assert b_events == [{"event": "b-1"}, {"event": "b-2"}]
+    assert sudo._EVENT_SINK.get() is None

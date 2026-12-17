@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
+from . import sudo
 from ._git import read_git_commit
 from ._version import __version__
 from .errors import GhosthandError
@@ -61,6 +62,7 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
             "regex": ((bool,), False),
             "ignore_case": ((bool,), False),
             "globs": ((list, _NONE), None),
+            "paths": ((list, _NONE), None),
         },
     ),
     "read": (
@@ -286,6 +288,21 @@ def _arguments(action: str, params: object) -> dict[str, Any]:
         raise GhosthandError(
             "INVALID_ARGUMENT", "globs must be a list of strings", fields=["globs"]
         )
+    if action == "search" and arguments["paths"] is not None:
+        if not arguments["paths"] or not all(
+            isinstance(item, str) for item in arguments["paths"]
+        ):
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "paths must be a nonempty list of strings",
+                fields=["paths"],
+            )
+        if arguments["sub_path"] != ".":
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "Cannot combine paths with sub_path; pass either sub_path or paths",
+                fields=["sub_path", "paths"],
+            )
     if action == "sudo" and not all(isinstance(arg, str) for arg in arguments["argv"]):
         raise GhosthandError(
             "INVALID_ARGUMENT", "argv must be a list of strings", fields=["argv"]
@@ -521,7 +538,12 @@ class Daemon:
                 ) from exc
             raise
 
-    async def _respond(self, request: object) -> dict[str, Any]:
+    async def _respond(
+        self,
+        request: object,
+        *,
+        on_event: sudo.EventCallback | None = None,
+    ) -> dict[str, Any]:
         token = request.get("token") if isinstance(request, dict) else None
         if not isinstance(token, str) or not hmac.compare_digest(
             token.encode(), self.token.encode()
@@ -531,8 +553,11 @@ class Daemon:
                 "error": GhosthandError("AUTH_FAILED", "Invalid daemon token").payload(),
             }
         assert isinstance(request, dict)
+        # Only enable progress frames after authentication and only when the client opted in.
+        sink = on_event if request.get("events") is True else None
         try:
-            return {"ok": True, "result": await self._dispatch(request)}
+            with sudo.event_sink(sink):
+                return {"ok": True, "result": await self._dispatch(request)}
         except GhosthandError as exc:
             return {"ok": False, "error": exc.payload()}
         except Exception as exc:  # noqa: BLE001
@@ -543,9 +568,15 @@ class Daemon:
             return {"ok": False, "error": error.payload()}
 
     async def _respond_cancellable(
-        self, request: dict[str, Any], reader: asyncio.StreamReader
+        self,
+        request: dict[str, Any],
+        reader: asyncio.StreamReader,
+        *,
+        on_event: sudo.EventCallback | None = None,
     ) -> dict[str, Any] | None:
-        respond_task: asyncio.Task[Any] = asyncio.create_task(self._respond(request))
+        respond_task: asyncio.Task[Any] = asyncio.create_task(
+            self._respond(request, on_event=on_event)
+        )
         disconnect_task: asyncio.Task[Any] = asyncio.create_task(_wait_disconnect(reader))
         try:
             done, _ = await asyncio.wait(
@@ -574,6 +605,20 @@ class Daemon:
         self._active += 1
         counts_as_activity = True
         stop = False
+        write_lock = asyncio.Lock()
+        finalized = False
+
+        async def write_event(event: dict[str, Any]) -> None:
+            # Progress frames never contain "ok" and cannot interleave with or follow the final response.
+            if "ok" in event or not isinstance(event.get("event"), str):
+                return
+            async with write_lock:
+                if finalized or writer.is_closing():
+                    return
+                with suppress(ConnectionError):
+                    writer.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
+                    await writer.drain()
+
         try:
             try:
                 # readline raises ValueError when a line exceeds MAX_REQUEST_BYTES.
@@ -592,19 +637,26 @@ class Daemon:
                 if counts_as_activity:
                     self._last_activity = time.monotonic()
                 if isinstance(request, dict) and action in _CANCELLABLE_ACTIONS:
-                    response = await self._respond_cancellable(request, reader)
+                    response = await self._respond_cancellable(
+                        request, reader, on_event=write_event
+                    )
                 else:
-                    response = await self._respond(request)
+                    response = await self._respond(request, on_event=write_event)
                 stop = (
                     response is not None
                     and response["ok"]
                     and action in ("daemon.stop", "daemon.stop_if_idle")
                 )
-            if response is not None:
-                writer.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
-                with suppress(ConnectionError):
-                    await writer.drain()
+            async with write_lock:
+                finalized = True
+                if response is not None and not writer.is_closing():
+                    writer.write(
+                        json.dumps(response, ensure_ascii=False).encode() + b"\n"
+                    )
+                    with suppress(ConnectionError):
+                        await writer.drain()
         finally:
+            finalized = True
             writer.close()
             with suppress(ConnectionError):
                 await writer.wait_closed()

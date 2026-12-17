@@ -13,9 +13,11 @@ description: 通过 ghosthand CLI 操作位于远端 SSH 主机或本机 WSL 中
 ## 核心工作流
 ```shell
 ghosthand ls [path]
-ghosthand search "literal" [sub_path] [-E] [-i] [-g "*.py" -g "!tests/**"]
+ghosthand search "literal" [sub_path...] [-E] [-i] [-g "*.py" -g "!tests/**"]
+ghosthand search -e "--flag" src a.py
 ghosthand read src/app.py -n --start-line 1
 ghosthand patch src/app.py --sha256 <sha256> --old "old text" --new "new text"
+ghosthand patch src/app.py --sha256 <sha256> --old-b64 <b64> --new-b64 <b64>
 ghosthand patch src/app.py --sha256 <sha256> --old "DEBUG = True" --delete
 ghosthand write docs/new.md --create-only --from-file ./new.md
 ghosthand pull <remote_path> [local_path] [--force]
@@ -33,7 +35,7 @@ ghosthand job prune --keep 20
 ```
 - 修改前先 `read` 取得首行 `sha256`（加 `-n` 显示 1-based 行号），再 `patch` / `write --sha256` / `push --sha256`；返回 `SHA256_CONFLICT` 时重新读取后再改。
 - `read --start-line N` 默认读取 200 行窗口（`--end-line` 可选），仅读取 32 MiB 以内的 UTF-8 文本（超出报 `FILE_TOO_LARGE`，含 NUL 报 `BINARY_FILE`，非 UTF-8 报 `NON_UTF8_FILE`）；非 LF 文件首行标注 `eol=crlf`/`eol=mixed`。
-- `search` 默认精确大小写字面量搜索；`-E`/`--regex` 启用正则，`-i`/`--ignore-case` 忽略大小写，`-g`/`--glob` 可重复指定过滤（`!` 排除，拒绝 `..`），在 `rg` 与回退 `git grep` 下均遵循忽略规则。`sub_path` 直接限定遍历起点而不扫描整个根目录（单文件仅检查其父目录一层）；`sub_path` 为隐藏路径时自动包含隐藏项，`--include-hidden` 默认排除 `.git/`（除非 `sub_path` 明确指向 `.git`）。
+- `search` 默认精确大小写字面量搜索；`-E`/`--regex` 启用正则，`-i`/`--ignore-case` 忽略大小写，`-g`/`--glob` 可重复指定过滤（`!` 排除，拒绝 `..`），在 `rg` 与回退 `git grep` 下均遵循忽略规则，并自动探测低版本 `rg`（`<13` 省去 `--no-require-git`、`<0.8.1` 省去 `--no-config`）与 `git grep`（`<2.19` 省去 `--no-column`），无额外 SSH 往返。支持传入多个位置 `sub_path`（省略时默认 `.`；MCP/Daemon 除兼容 `sub_path` 外新增互斥的 `paths` 列表），以 `-` 开头的模式可用 `-e`/`--pattern` 或 `--` 传入。`sub_path` 直接限定遍历起点而不扫描整个根目录（单文件仅检查其父目录一层）；`sub_path` 为隐藏路径时自动包含隐藏项，`--include-hidden` 默认排除 `.git/`（除非 `sub_path` 明确指向 `.git`）。
 - `pull` / `push` 以流式传输与 SHA-256 校验原子收发二进制或大文件：`pull` 省略 `local_path` 或传目录时按远端文件名保存，未传 `--force` 拒绝覆盖本地已有文件；`push` 支持 `--sha256` / `--create-only` 保护及项目内或允许的绝对路径。
 - `-C` 与 `--json` 可写在子命令前后，但 `exec` / `job start` / `sudo` 的所有选项必须写在远端命令（及 `--`）之前；`exec` 退出码透传远端命令，脚本需严格区分远端退出码与 ghosthand 报错时应使用 `--json`（失败时 stderr 输出 `ERROR [error_code]: ...` 且退出码非零）。
 - `exec` / `job start` 参数规则：单个位置参数默认按远端 shell 字符串执行（除非传 `--argv`）；多个位置参数默认按 argv 模式逐词 POSIX 引用（`shlex.join`），避免 PowerShell/bash 引号丢失；需多词拼成 shell 命令时显式传 `--shell`。默认分离 stdout/stderr 且 CLI 先刷新 stdout 再输出 stderr；`exec` 需要远端按时间顺序合并输出（`2>&1`）时传 `--merge-stderr`（不适用于 `job start` 或 `sudo`）。
@@ -52,6 +54,17 @@ ghosthand job prune --keep 20
 )) | ghosthand patch src/settings.py --sha256 $sha --stdin-b64
 
 [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(@'
+@@
+ context
+-old line
++new line
+'@)) | ghosthand patch src/settings.py --sha256 $sha --unified --stdin-b64
+
+$oldB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("旧文本"))
+$newB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("新文本"))
+ghosthand patch src/settings.py --sha256 $sha --old-b64 $oldB64 --new-b64 $newB64
+
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(@'
 echo "多行或中文命令"
 '@)) | ghosthand exec --stdin-b64 --timeout 300
 
@@ -59,11 +72,11 @@ ghosthand write src/config.py --sha256 $sha --from-file .\tmp\config.py
 ghosthand patch src/settings.py --sha256 $sha --edits-file .\tmp\edits.json
 ghosthand exec --from-file .\tmp\run.sh --timeout 300
 ```
-- `write` 支持 `--stdin-b64` / `--content-b64 <B64>`（严格 ASCII Base64 解码为精确 UTF-8 字节，不加尾换行、不改写行尾）；`patch` 支持 `--stdin-b64` / `--edits-b64 <B64>`（`[{"old_text": "...", "new_text": "..."}]`）；`exec` / `job start` 支持 `--stdin-b64` / `--command-b64 <B64>`（自动去 BOM 并将 CRLF 转为 LF，与 `--from-file` / `--script-file` 一致）。
+- `write` 支持 `--stdin-b64` / `--content-b64 <B64>`（严格 ASCII Base64 解码为精确 UTF-8 字节，不加尾换行、不改写行尾）；`patch` 支持 `--stdin-b64` / `--edits-b64 <B64>`（JSON 数组 `[{"old_text": "...", "new_text": "..."}]`）、单处编辑 `--old-b64` / `--new-b64`（精确 UTF-8 字节、不去 BOM/不改行尾，可与 `--old`/`--new`/`--delete` 自由组合），以及 `--unified`（搭配 `--stdin`/`--stdin-b64`/`--edits-file`/`--edits-b64` 传入单文件 unified diff，支持标准 `@@ -a,b +c,d @@` 或简写 `@@` 头、自动将 CRLF 规范为 LF 以适配 PowerShell here-string、支持 `\ No newline at end of file`，免去多 hunk JSON 转义）；`exec` / `job start` 支持 `--stdin-b64` / `--command-b64 <B64>`（自动去 BOM 并将 CRLF 转为 LF，与 `--from-file` / `--script-file` 一致）。
 - 使用普通 `--stdin` 传非 ASCII 内容前需先执行 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`；若创建了本地临时文件，用完删除，不要提交。
 
 ## 安全边界
 - 禁止读取、回显、记录或提交 `.ghosthand.env`、`.env`、私钥与口令。
-- `ghosthand sudo -- /abs/path args...` 仅在用户级 `config.toml` 已允许且确需 root 时使用（未启用时 `SUDO_DISABLED` 会给出确切 `config.toml` 路径）；每次都会弹出 Windows 审批窗口，由用户本人核对并输入密码，绝不在命令、参数或对话中传递密码。
+- `ghosthand sudo -- /abs/path args...` 仅在用户级 `config.toml` 已允许且确需 root 时使用（未启用时 `SUDO_DISABLED` 会给出确切 `config.toml` 路径）；每次都会弹出 Windows 审批窗口，由用户本人核对并输入密码，绝不在命令、参数或对话中传递密码。默认文本模式下，审批弹窗打开后 CLI 会向 `stderr` 输出 `[ghosthand] waiting for Windows sudo approval (timeout 120s)...`，批准后输出 `[ghosthand] sudo approved; running remote command...`；`--json` 模式下 `stderr` 保持纯 JSON（无纯文本提示）。
 - 出现 `process_state=unknown`、超时或连接中断时，先用只读命令核查远端实际状态再决定是否重试；`job start`、写入、`push` 与提权操作不要自动重试。
 - 完整参数见 `ghosthand <command> --help`；修改 `.ghosthand.env` 或 `~/.ssh/config` 后 Daemon 会自动重建会话，也可执行 `ghosthand daemon reload`，用 `ghosthand daemon status` 查看状态。

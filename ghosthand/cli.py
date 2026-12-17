@@ -11,6 +11,7 @@ import base64
 import binascii
 import io
 import json
+import re
 import shlex
 import sys
 import time
@@ -26,7 +27,7 @@ _TARGET_ERROR_CODES = frozenset(
 )
 _VALUE_OPTIONS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "search": (
-        frozenset({"-g", "--glob"}),
+        frozenset({"-g", "--glob", "-e", "--pattern"}),
         frozenset(
             {
                 "-h",
@@ -42,6 +43,8 @@ _VALUE_OPTIONS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
                 "--ignore-case",
                 "-g",
                 "--glob",
+                "-e",
+                "--pattern",
             }
         ),
     ),
@@ -79,12 +82,34 @@ _VALUE_OPTIONS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
                 "--edits-file",
                 "--edits-b64",
                 "--old",
+                "--old-b64",
                 "--new",
+                "--new-b64",
                 "--delete",
+                "--unified",
             }
         ),
     ),
 }
+_UNIFIED_STD_HUNK_RE = re.compile(
+    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)?$"
+)
+_UNIFIED_BARE_HUNK_RE = re.compile(r"^@@(?:\s+(?![-+]\d).*@@.*|\s*)$")
+_UNIFIED_NO_NEWLINE_MARKER = r"\ No newline at end of file"
+_UNIFIED_PREAMBLE_PREFIXES = (
+    "diff --git ",
+    "index ",
+    "old mode ",
+    "new mode ",
+    "--- ",
+    "+++ ",
+)
+_SEARCH_VALUE_OPTIONS = frozenset(
+    {"-C", "--project-dir", "-e", "--pattern", "-g", "--glob", "--max-results"}
+)
+_SEARCH_FLAG_OPTIONS = frozenset(
+    {"-h", "--help", "--json", "--include-hidden", "-E", "--regex", "-i", "--ignore-case"}
+)
 
 
 def _project_dir(args: argparse.Namespace) -> Path:
@@ -306,16 +331,33 @@ def _cmd_ls(args: argparse.Namespace) -> int:
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
+    terms = ([args.pattern] if args.pattern is not None else []) + list(args.sub_paths)
+    if args.pattern_opt is not None:
+        pattern = args.pattern_opt
+        target_paths = terms or ["."]
+    else:
+        if not terms:
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                "Provide a search pattern (positional or via -e/--pattern)",
+            )
+        pattern = terms[0]
+        target_paths = terms[1:] or ["."]
+    path_params: dict[str, Any] = (
+        {"sub_path": target_paths[0]}
+        if len(target_paths) == 1
+        else {"paths": target_paths}
+    )
     result = _call(
         args,
         "search",
-        pattern=args.pattern,
-        sub_path=args.sub_path,
+        pattern=pattern,
         max_results=args.max_results,
         include_hidden=args.include_hidden,
         regex=args.regex,
         ignore_case=args.ignore_case,
         globs=args.globs,
+        **path_params,
     )
     if _wants_json(args):
         _print_json(result)
@@ -455,20 +497,206 @@ def _cmd_write(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_unified_hunk_header(line: str) -> tuple[bool, int | None, int | None]:
+    std = _UNIFIED_STD_HUNK_RE.match(line)
+    if std is not None:
+        old_count = int(std.group(2)) if std.group(2) is not None else 1
+        new_count = int(std.group(4)) if std.group(4) is not None else 1
+        return True, old_count, new_count
+    if _UNIFIED_BARE_HUNK_RE.match(line):
+        return True, None, None
+    return False, None, None
+
+
+def _parse_unified_diff(text: str) -> list[dict[str, str]]:
+    """Parse a single-file unified diff into exact-match patch edit objects."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    while lines and lines[-1] == "":
+        _ = lines.pop()
+
+    edits: list[dict[str, str]] = []
+    in_hunk = False
+    seen_diff_header = False
+    seen_old_header = False
+    seen_new_header = False
+    expected_old: int | None = None
+    expected_new: int | None = None
+    old_lines: list[str] = []
+    new_lines: list[str] = []
+    last_tag: str | None = None
+
+    def flush_hunk() -> None:
+        nonlocal expected_old, expected_new, old_lines, new_lines, last_tag
+        hunk_num = len(edits) + 1
+        if expected_old is not None and expected_new is not None and (
+            len(old_lines) != expected_old or len(new_lines) != expected_new
+        ):
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                f"Unified diff hunk {hunk_num} line count mismatch "
+                f"(expected -{expected_old} +{expected_new}, got -{len(old_lines)} +{len(new_lines)})",
+            )
+        old_text = "".join(old_lines)
+        if not old_text:
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                f"Unified diff hunk {hunk_num} has no context or removed lines (old_text cannot be empty)",
+            )
+        edits.append({"old_text": old_text, "new_text": "".join(new_lines)})
+        expected_old = None
+        expected_new = None
+        old_lines = []
+        new_lines = []
+        last_tag = None
+
+    for line in lines:
+        is_hunk, next_old, next_new = _parse_unified_hunk_header(line)
+        if not in_hunk:
+            if line == "":
+                continue
+            if is_hunk:
+                in_hunk = True
+                expected_old = next_old
+                expected_new = next_new
+                continue
+            if line.startswith("diff --git "):
+                if seen_diff_header or seen_old_header or seen_new_header:
+                    raise ClientError(
+                        "INVALID_ARGUMENT", "Unified diff must target a single file"
+                    )
+                seen_diff_header = True
+                continue
+            if line.startswith("--- "):
+                if seen_old_header:
+                    raise ClientError(
+                        "INVALID_ARGUMENT", "Unified diff must target a single file"
+                    )
+                seen_old_header = True
+                continue
+            if line.startswith("+++ "):
+                if seen_new_header:
+                    raise ClientError(
+                        "INVALID_ARGUMENT", "Unified diff must target a single file"
+                    )
+                seen_new_header = True
+                continue
+            if line.startswith(_UNIFIED_PREAMBLE_PREFIXES):
+                continue
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                f"Unexpected line before first @@ hunk: {line!r}",
+            )
+
+        if is_hunk:
+            flush_hunk()
+            expected_old = next_old
+            expected_new = next_new
+            continue
+        if line.startswith("diff --git "):
+            raise ClientError(
+                "INVALID_ARGUMENT", "Unified diff must target a single file"
+            )
+        if line == "":
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                f"Unexpected empty line in unified diff hunk {len(edits) + 1} (empty context lines must start with a space)",
+            )
+        tag = line[0]
+        if tag == "\\":
+            if line != _UNIFIED_NO_NEWLINE_MARKER:
+                raise ClientError(
+                    "INVALID_ARGUMENT",
+                    f"Invalid line in unified diff hunk {len(edits) + 1}: {line!r}",
+                )
+            if last_tag == "-":
+                old_lines[-1] = old_lines[-1][:-1]
+            elif last_tag == "+":
+                new_lines[-1] = new_lines[-1][:-1]
+            elif last_tag == " ":
+                old_lines[-1] = old_lines[-1][:-1]
+                new_lines[-1] = new_lines[-1][:-1]
+            else:
+                raise ClientError(
+                    "INVALID_ARGUMENT",
+                    f"Unexpected no-newline marker in unified diff hunk {len(edits) + 1}",
+                )
+            last_tag = None
+            continue
+        if (
+            expected_old is not None
+            and expected_new is not None
+            and len(old_lines) == expected_old
+            and len(new_lines) == expected_new
+        ):
+            if line.startswith(_UNIFIED_PREAMBLE_PREFIXES):
+                raise ClientError(
+                    "INVALID_ARGUMENT", "Unified diff must target a single file"
+                )
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                f"Unified diff hunk {len(edits) + 1} exceeds declared line count (-{expected_old} +{expected_new})",
+            )
+        if tag == " ":
+            body = line[1:] + "\n"
+            old_lines.append(body)
+            new_lines.append(body)
+            last_tag = " "
+        elif tag == "-":
+            old_lines.append(line[1:] + "\n")
+            last_tag = "-"
+        elif tag == "+":
+            new_lines.append(line[1:] + "\n")
+            last_tag = "+"
+        else:
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                f"Invalid line in unified diff hunk {len(edits) + 1}: {line!r}",
+            )
+
+    if in_hunk:
+        flush_hunk()
+    if not edits:
+        raise ClientError("INVALID_ARGUMENT", "Unified diff contains no @@ hunks")
+    return edits
+
+
 def _cmd_patch(args: argparse.Namespace) -> int:
-    if args.old is not None:
+    has_old = args.old is not None or args.old_b64 is not None
+    has_replacement = args.delete or args.new is not None or args.new_b64 is not None
+    if args.unified and (has_old or has_replacement):
+        raise ClientError(
+            "INVALID_ARGUMENT",
+            "--unified cannot be combined with --old, --old-b64, --new, --new-b64, or --delete",
+        )
+    if has_old:
+        if not has_replacement:
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                "--old/--old-b64 requires --new, --new-b64, or --delete",
+            )
+        old_text = (
+            _decode_b64_utf8(args.old_b64, source="--old-b64")
+            if args.old_b64 is not None
+            else args.old
+        )
         if args.delete:
             new_text = ""
-        elif args.new is not None:
-            new_text = args.new
+        elif args.new_b64 is not None:
+            new_text = _decode_b64_utf8(args.new_b64, source="--new-b64")
         else:
-            raise ClientError("INVALID_ARGUMENT", "--old requires --new or --delete")
-        edits: Any = [{"old_text": args.old, "new_text": new_text}]
+            new_text = args.new
+        edits: Any = [{"old_text": old_text, "new_text": new_text}]
     else:
         if args.new is not None:
-            raise ClientError("INVALID_ARGUMENT", "--new requires --old")
+            raise ClientError("INVALID_ARGUMENT", "--new requires --old or --old-b64")
+        if args.new_b64 is not None:
+            raise ClientError(
+                "INVALID_ARGUMENT", "--new-b64 requires --old or --old-b64"
+            )
         if args.delete:
-            raise ClientError("INVALID_ARGUMENT", "--delete requires --old")
+            raise ClientError(
+                "INVALID_ARGUMENT", "--delete requires --old or --old-b64"
+            )
         if args.stdin:
             text = _read_stdin_text()
         elif args.stdin_b64:
@@ -479,15 +707,18 @@ def _cmd_patch(args: argparse.Namespace) -> int:
             )
         else:
             text = _read_local_text(args.edits_file, strip_bom=True)
-        try:
-            edits = json.loads(text)
-        except ValueError:
-            edits = None
-        if not isinstance(edits, list):
-            raise ClientError(
-                "INVALID_ARGUMENT",
-                'Edits must be a JSON array of {"old_text": ..., "new_text": ...} objects',
-            )
+        if args.unified:
+            edits = _parse_unified_diff(text)
+        else:
+            try:
+                edits = json.loads(text)
+            except ValueError:
+                edits = None
+            if not isinstance(edits, list):
+                raise ClientError(
+                    "INVALID_ARGUMENT",
+                    'Edits must be a JSON array of {"old_text": ..., "new_text": ...} objects',
+                )
     result = _call(
         args, "patch", rel_path=args.path, edits=edits, expected_sha256=args.sha256
     )
@@ -570,6 +801,30 @@ def _cmd_exec(args: argparse.Namespace) -> int:
     return _exit_code(result)
 
 
+def _print_sudo_event(event: dict[str, Any]) -> None:
+    kind = event.get("event")
+    if kind == "sudo_approval_waiting":
+        timeout = event.get("timeout_seconds")
+        if isinstance(timeout, int) and not isinstance(timeout, bool) and timeout > 0:
+            print(
+                f"[ghosthand] waiting for Windows sudo approval (timeout {timeout}s)...",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                "[ghosthand] waiting for Windows sudo approval...",
+                file=sys.stderr,
+                flush=True,
+            )
+    elif kind == "sudo_approved":
+        print(
+            "[ghosthand] sudo approved; running remote command...",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def _cmd_sudo(args: argparse.Namespace) -> int:
     argv = list(args.argv)
     if argv[:1] == ["--"]:
@@ -578,10 +833,25 @@ def _cmd_sudo(args: argparse.Namespace) -> int:
         raise ClientError(
             "INVALID_ARGUMENT", "Usage: ghosthand sudo [--cwd .] -- /abs/path [args...]"
         )
-    result = _call(args, "sudo", argv=argv, cwd=args.cwd, timeout=args.timeout)
+    params = {
+        name: value
+        for name, value in (
+            ("argv", argv),
+            ("cwd", args.cwd),
+            ("timeout", args.timeout),
+        )
+        if value is not None
+    }
     if _wants_json(args):
+        result = request("sudo", params, project_dir=_project_dir(args))
         _print_json(result)
     else:
+        result = request(
+            "sudo",
+            params,
+            project_dir=_project_dir(args),
+            on_event=_print_sudo_event,
+        )
         _print_exec(result)
     return _exit_code(result)
 
@@ -1126,12 +1396,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub = add(commands, "search", "Search text with rg / git grep", _cmd_search)
-    sub.add_argument("pattern", help="literal text (or regex with -E/--regex) to search for")
     sub.add_argument(
-        "sub_path",
+        "-e",
+        "--pattern",
+        dest="pattern_opt",
+        metavar="PATTERN",
+        default=None,
+        help="literal text (or regex with -E/--regex) to search for (use for leading-dash patterns)",
+    )
+    sub.add_argument(
+        "pattern",
         nargs="?",
-        default=".",
-        help="remote file or directory to search within (default: .)",
+        default=None,
+        help="literal text (or regex with -E/--regex) to search for (omit when using -e/--pattern)",
+    )
+    sub.add_argument(
+        "sub_paths",
+        nargs="*",
+        metavar="sub_path",
+        help="zero or more remote files or directories to search within (default: .)",
     )
     sub.add_argument(
         "--max-results", type=int, default=50, help="maximum matches to return (default: 50)"
@@ -1213,31 +1496,52 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_argument("--sha256", required=True, help="current sha256 from `ghosthand read`")
     edits = sub.add_mutually_exclusive_group(required=True)
-    edits.add_argument("--stdin", action="store_true", help="read a JSON edits array from stdin")
+    edits.add_argument(
+        "--stdin",
+        action="store_true",
+        help="read a JSON edits array (or unified diff with --unified) from stdin",
+    )
     edits.add_argument(
         "--stdin-b64",
         action="store_true",
-        help="read an ASCII Base64-encoded UTF-8 JSON edits array from stdin",
+        help="read an ASCII Base64-encoded UTF-8 JSON edits array (or unified diff with --unified) from stdin",
     )
     edits.add_argument(
-        "--edits-file", metavar="LOCAL_PATH", help="read a JSON edits array from a local file"
+        "--edits-file",
+        metavar="LOCAL_PATH",
+        help="read a JSON edits array (or unified diff with --unified) from a local file",
     )
     edits.add_argument(
         "--edits-b64",
         metavar="BASE64",
-        help="inline ASCII Base64-encoded UTF-8 JSON edits array",
+        help="inline ASCII Base64-encoded UTF-8 JSON edits array (or unified diff with --unified)",
     )
     edits.add_argument(
         "--old",
         metavar="TEXT",
-        help="single edit: exact text to replace (with --new or --delete)",
+        help="single edit: exact text to replace (with --new, --new-b64, or --delete)",
+    )
+    edits.add_argument(
+        "--old-b64",
+        metavar="BASE64",
+        help="single edit: inline ASCII Base64-encoded UTF-8 exact text to replace (with --new, --new-b64, or --delete)",
     )
     replacement = sub.add_mutually_exclusive_group()
     replacement.add_argument("--new", metavar="TEXT", help="single edit: replacement text")
     replacement.add_argument(
+        "--new-b64",
+        metavar="BASE64",
+        help="single edit: inline ASCII Base64-encoded UTF-8 replacement text",
+    )
+    replacement.add_argument(
         "--delete",
         action="store_true",
-        help="single edit: delete --old text (equivalent to --new '')",
+        help="single edit: delete --old/--old-b64 text (equivalent to --new '')",
+    )
+    sub.add_argument(
+        "--unified",
+        action="store_true",
+        help="parse --stdin/--stdin-b64/--edits-file/--edits-b64 input as a single-file unified diff instead of JSON",
     )
 
     sub = add(
@@ -1541,7 +1845,7 @@ def _skip_global_options(argv: list[str]) -> list[str]:
 
 
 def _normalize_dash_values(arguments: list[str]) -> list[str]:
-    """Allow leading-dash values after --old/--new/--content without requiring `=`."""
+    """Allow leading-dash values after -e/--pattern/-g/--glob/--old/--new/--content without requiring `=`."""
     rest = _skip_global_options(arguments)
     if not rest or rest[0] not in _VALUE_OPTIONS_BY_CMD:
         return arguments
@@ -1568,6 +1872,42 @@ def _normalize_dash_values(arguments: list[str]) -> list[str]:
                 continue
         out.append(token)
         index += 1
+    if rest[0] == "search":
+        # Allow intermixed recognized search flags between pattern and sub_paths (e.g. `search pat -i src`).
+        opt_tokens: list[str] = []
+        pos_tokens: list[str] = []
+        idx = start
+        while idx < len(out):
+            tok = out[idx]
+            if tok == "--":
+                pos_tokens.extend(out[idx:])
+                break
+            if tok in _SEARCH_VALUE_OPTIONS:
+                opt_tokens.append(tok)
+                if idx + 1 < len(out):
+                    opt_tokens.append(out[idx + 1])
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+            opt_name = tok.split("=", 1)[0]
+            if (
+                tok in _SEARCH_FLAG_OPTIONS
+                or opt_name in _SEARCH_VALUE_OPTIONS
+                or (tok.startswith(("-C", "-e", "-g")) and len(tok) > 2)
+                or (
+                    tok.startswith("-")
+                    and not tok.startswith("--")
+                    and len(tok) > 2
+                    and set(tok[1:]) <= {"E", "i"}
+                )
+            ):
+                opt_tokens.append(tok)
+                idx += 1
+                continue
+            pos_tokens.append(tok)
+            idx += 1
+        return [*out[:start], *opt_tokens, *pos_tokens]
     return out
 
 

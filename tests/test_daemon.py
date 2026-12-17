@@ -177,6 +177,12 @@ async def test_auth_and_argument_validation(daemon_env, monkeypatch):
             project_request(project, "search", pattern="x", globs=123),
             project_request(project, "search", pattern="x", globs=[1]),
             project_request(project, "search", pattern="x", globs=["*.py", None]),
+            project_request(project, "search", pattern="x", paths="src"),
+            project_request(project, "search", pattern="x", paths=123),
+            project_request(project, "search", pattern="x", paths=[]),
+            project_request(project, "search", pattern="x", paths=[1]),
+            project_request(project, "search", pattern="x", paths=["src", None]),
+            project_request(project, "search", pattern="x", sub_path="src", paths=["tests"]),
             project_request(project, "job_list", state="unknown"),
             project_request(project, "job_list", max_results=True),
             project_request(project, "job_prune", keep=True),
@@ -276,6 +282,7 @@ async def test_search_dispatch_forwards_regex_ignore_case_and_globs(daemon_env):
                 "regex": False,
                 "ignore_case": False,
                 "globs": None,
+                "paths": None,
             },
         }
         enhanced_reply = await send(
@@ -301,6 +308,30 @@ async def test_search_dispatch_forwards_regex_ignore_case_and_globs(daemon_env):
                 "regex": True,
                 "ignore_case": True,
                 "globs": ["*.py", "!test_*.py"],
+                "paths": None,
+            },
+        }
+        multi_reply = await send(
+            state,
+            project_request(
+                project,
+                "search",
+                pattern="needle",
+                paths=["src", "face_rec.py"],
+            ),
+        )
+        assert multi_reply == {
+            "ok": True,
+            "result": {
+                "method": "ssh_search",
+                "pattern": "needle",
+                "sub_path": ".",
+                "max_results": 50,
+                "include_hidden": False,
+                "regex": False,
+                "ignore_case": False,
+                "globs": None,
+                "paths": ["src", "face_rec.py"],
             },
         }
 
@@ -1046,3 +1077,198 @@ def test_read_git_commit_supports_loose_detached_packed_and_worktree(tmp_path):
     (wt_gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     (wt / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
     assert read_git_commit(wt) == sha2
+
+
+async def test_daemon_and_ipc_progress_events_end_to_end(daemon_env):
+    from ghosthand import sudo
+
+    project, _ = daemon_env
+    proceed_to_approved = asyncio.Event()
+    proceed_to_finish = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    async def fake_sudo(**kwargs):
+        await sudo._emit_event(
+            sudo._EVENT_SINK.get(),
+            {"event": "sudo_approval_waiting", "timeout_seconds": 120},
+        )
+        await proceed_to_approved.wait()
+        await sudo._emit_event(sudo._EVENT_SINK.get(), {"event": "sudo_approved"})
+        await proceed_to_finish.wait()
+        return {"method": "ssh_sudo_exec", **kwargs, "exit_code": 0}
+
+    FakeProject.behavior["ssh_sudo_exec"] = fake_sudo
+    lock = ipc.try_lock(ipc.state_dir() / ipc.LOCK_FILE)
+    assert lock is not None
+    try:
+        async with running_daemon() as (_, state, _task):
+            received: list[dict[str, Any]] = []
+
+            def on_event(ev: dict[str, Any]) -> None:
+                received.append(ev)
+                if ev["event"] == "sudo_approval_waiting":
+                    loop.call_soon_threadsafe(proceed_to_approved.set)
+                elif ev["event"] == "sudo_approved":
+                    loop.call_soon_threadsafe(proceed_to_finish.set)
+
+            # New client with on_event receives both progress frames before final response.
+            result = await asyncio.to_thread(
+                ipc.request,
+                "sudo",
+                {"argv": ["/usr/bin/id"]},
+                project_dir=project,
+                start=False,
+                on_event=on_event,
+            )
+            assert received == [
+                {"event": "sudo_approval_waiting", "timeout_seconds": 120},
+                {"event": "sudo_approved"},
+            ]
+            assert result == {
+                "method": "ssh_sudo_exec",
+                "argv": ["/usr/bin/id"],
+                "cwd": ".",
+                "timeout": 30,
+                "exit_code": 0,
+            }
+
+            # Old client (no "events": true) receives ZERO event lines on the wire.
+            proceed_to_approved.set()
+            proceed_to_finish.set()
+            reader, writer = await asyncio.open_connection("127.0.0.1", state["port"])
+            payload = {
+                "token": state["token"],
+                **project_request(project, "sudo", argv=["/usr/bin/id"]),
+            }
+            writer.write(json.dumps(payload).encode() + b"\n")
+            await writer.drain()
+            raw_lines = [line async for line in reader]
+            writer.close()
+            await writer.wait_closed()
+            assert len(raw_lines) == 1
+            single = json.loads(raw_lines[0])
+            assert single["ok"] is True
+            assert single["result"]["exit_code"] == 0
+
+            # Invalid token must NEVER receive event frames even when "events": true.
+            reader, writer = await asyncio.open_connection("127.0.0.1", state["port"])
+            bad_payload = {
+                "token": "wrong-token",
+                "events": True,
+                **project_request(project, "sudo", argv=["/usr/bin/id"]),
+            }
+            writer.write(json.dumps(bad_payload).encode() + b"\n")
+            await writer.drain()
+            bad_lines = [line async for line in reader]
+            writer.close()
+            await writer.wait_closed()
+            assert len(bad_lines) == 1
+            bad_reply = json.loads(bad_lines[0])
+            assert bad_reply["ok"] is False
+            assert bad_reply["error"]["error_code"] == "AUTH_FAILED"
+
+            # Waiting event followed by cancellation error still delivers event then raises ClientError.
+            async def cancelled_sudo(**_kwargs):
+                await sudo._emit_event(
+                    sudo._EVENT_SINK.get(),
+                    {"event": "sudo_approval_waiting", "timeout_seconds": 120},
+                )
+                raise GhosthandError("APPROVAL_CANCELLED", "User cancelled sudo approval")
+
+            FakeProject.behavior["ssh_sudo_exec"] = cancelled_sudo
+            cancel_events: list[dict[str, Any]] = []
+            with pytest.raises(ipc.ClientError) as err:
+                await asyncio.to_thread(
+                    ipc.request,
+                    "sudo",
+                    {"argv": ["/usr/bin/id"]},
+                    project_dir=project,
+                    start=False,
+                    on_event=cancel_events.append,
+                )
+            assert err.value.error_code == "APPROVAL_CANCELLED"
+            assert cancel_events == [
+                {"event": "sudo_approval_waiting", "timeout_seconds": 120}
+            ]
+
+            # Client disconnect after receiving waiting event cancels in-flight sudo cleanly.
+            cancelled = asyncio.Event()
+
+            async def blocked_after_waiting(**_kwargs):
+                await sudo._emit_event(
+                    sudo._EVENT_SINK.get(),
+                    {"event": "sudo_approval_waiting", "timeout_seconds": 120},
+                )
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+
+            FakeProject.behavior["ssh_sudo_exec"] = blocked_after_waiting
+            reader, writer = await asyncio.open_connection("127.0.0.1", state["port"])
+            req = {
+                "token": state["token"],
+                "events": True,
+                **project_request(project, "sudo", argv=["/usr/bin/id"]),
+            }
+            writer.write(json.dumps(req).encode() + b"\n")
+            await writer.drain()
+            first_line = await asyncio.wait_for(reader.readline(), 2)
+            assert json.loads(first_line) == {
+                "event": "sudo_approval_waiting",
+                "timeout_seconds": 120,
+            }
+            writer.close()
+            await writer.wait_closed()
+            await asyncio.wait_for(cancelled.wait(), 2)
+            status = await send(state, {"action": "daemon.status"})
+            assert status["ok"] is True
+            assert status["result"]["active_requests"] == 0
+    finally:
+        ipc.release_lock(lock)
+
+
+def test_ipc_exchange_backward_compatible_with_old_daemon_and_handles_events():
+    import threading
+
+    # Old daemon ignores "events": true and sends only the final response line.
+    client, peer = socket.socketpair()
+    seen: list[dict[str, Any]] = []
+
+    def old_daemon():
+        with peer, peer.makefile("rwb") as stream:
+            seen.append(json.loads(stream.readline()))
+            stream.write(json.dumps({"ok": True, "result": {"exit_code": 0}}).encode() + b"\n")
+            stream.flush()
+
+    t = threading.Thread(target=old_daemon, daemon=True)
+    t.start()
+    events: list[dict[str, Any]] = []
+    res = ipc._exchange(
+        client,
+        "tok",
+        {"action": "sudo", "params": {"argv": ["/usr/bin/id"]}},
+        on_event=events.append,
+    )
+    t.join(2)
+    assert res == {"exit_code": 0}
+    assert events == []
+    assert seen[0]["events"] is True
+
+    # Without on_event, "events" is omitted from the wire request.
+    client2, peer2 = socket.socketpair()
+    seen2: list[dict[str, Any]] = []
+
+    def plain_daemon():
+        with peer2, peer2.makefile("rwb") as stream:
+            seen2.append(json.loads(stream.readline()))
+            stream.write(json.dumps({"ok": True, "result": {"ok": 1}}).encode() + b"\n")
+            stream.flush()
+
+    t2 = threading.Thread(target=plain_daemon, daemon=True)
+    t2.start()
+    res2 = ipc._exchange(client2, "tok", {"action": "ls", "params": {}})
+    t2.join(2)
+    assert res2 == {"ok": 1}
+    assert "events" not in seen2[0]

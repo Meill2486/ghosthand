@@ -500,9 +500,15 @@ class SSHProject:
         regex: bool = False,
         ignore_case: bool = False,
         globs: list[str] | None = None,
+        paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Search literal or regex text with optional case-insensitive matching and glob filters while honoring ignore rules."""
-        async with self._request("path", sub_path) as details:
+        """Search literal or regex text across one or more paths with optional case-insensitive matching and glob filters while honoring ignore rules."""
+        initial_path = (
+            paths[0]
+            if isinstance(paths, list) and paths and isinstance(paths[0], str)
+            else sub_path
+        )
+        async with self._request("path", initial_path) as details:
             return self._with_target(
                 await remote_exec.search(
                     self,
@@ -514,6 +520,7 @@ class SSHProject:
                     regex=regex,
                     ignore_case=ignore_case,
                     globs=globs,
+                    paths=paths,
                 )
             )
 

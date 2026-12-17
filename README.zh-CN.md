@@ -110,6 +110,18 @@ ghosthand -C D:\work\my-app ls .
 
 装好 Skill 并在项目目录配置 `.ghosthand.env` 后，AI Agent 会自动通过 `ghosthand` 完成远端操作（`ls`、`search`、`read`、`patch`、`write`、`pull`、`push`、`exec`、`output`、`job`、`sudo`）。完整命令约定与面向 Agent 的调用规范请见 [ghosthand/templates/skill/SKILL.md](ghosthand/templates/skill/SKILL.md) 或执行 `ghosthand <command> --help`。
 
+- `ghosthand search` / `ssh_search`：支持多路径搜索（CLI 可传多个位置参数如 `ghosthand search "pattern" src app.py`；MCP/Daemon 新增与非默认 `sub_path` 互斥的 `paths` 列表）、`-e`/`--pattern`（或 `--`）传入 `-` 开头模式，并自动探测低版本 `rg` / `git grep` 能力（无额外 SSH 往返）。
+- `ghosthand patch`：支持单处编辑 `--old-b64` / `--new-b64`（精确 UTF-8 字节，可与 `--old`/`--new`/`--delete` 组合），以及 `--unified` 搭配 `--stdin` / `--stdin-b64` / `--edits-file` / `--edits-b64` 传入单文件多 hunk unified diff（自动将 CRLF 规范为 LF，兼容 Windows PowerShell 5.1 与 PowerShell 7 的 here-string）：
+
+```powershell
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(@'
+@@
+ context
+-old line
++new line
+'@)) | ghosthand patch src/app.py --sha256 $sha --unified --stdin-b64
+```
+
 用户日常常用维护命令：
 
 ```powershell
@@ -137,7 +149,7 @@ idle_timeout_seconds = 1200
 ## 提权与桌面审批（`sudo`）
 
 - 固定无人值守操作：由管理员在目标机为封装脚本配置精确 `NOPASSWD` sudoers 规则，通过 `exec` 调用 `sudo -n`。
-- 临时 root 命令（`ghosthand sudo` / `ssh_sudo_exec`）：在带 `tkinter` 的交互式 Windows 桌面下，经 `config.toml`（CLI）或可信 MCP 客户端进程环境 `SSH_MCP_ENABLE_SUDO=1`（MCP）启用。每次调用都会弹出本机审批窗口，展示真实目标、`cwd`、绝对路径 `argv` 与超时供人工确认。
+- 临时 root 命令（`ghosthand sudo` / `ssh_sudo_exec`）：在带 `tkinter` 的交互式 Windows 桌面下，经 `config.toml`（CLI）或可信 MCP 客户端进程环境 `SSH_MCP_ENABLE_SUDO=1`（MCP）启用。每次调用都会弹出本机审批窗口，展示真实目标、`cwd`、绝对路径 `argv` 与超时供人工确认。CLI 默认文本模式下，弹窗打开后向 `stderr` 输出 `[ghosthand] waiting for Windows sudo approval (timeout 120s)...`，批准后输出 `[ghosthand] sudo approved; running remote command...`；`--json` 模式下 `stderr` 保持纯 JSON。
 
 | 深色主题 | 浅色主题 |
 | --- | --- |

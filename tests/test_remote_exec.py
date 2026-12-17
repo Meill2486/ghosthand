@@ -562,17 +562,24 @@ async def test_search_builds_literal_commands_and_limits_structured_matches(
     result = await project.ssh_search(pattern, path, max_results=1, include_hidden=True)
     command = shlex.split(connection.create_process.call_args.args[0])[-1]
     q_pattern = shlex.quote(pattern)
+    assert 'case "$rg_help" in *--no-config*) rg_cfg=--no-config;; esac;' in command
     assert (
-        "--no-require-git --hidden -g '!.git/' --max-depth 1 --files -0 ." in command
+        'case "$rg_help" in *--no-require-git*) rg_req=--no-require-git;; esac;'
+        in command
+    )
+    assert (
+        '${rg_req:+"$rg_req"} --hidden -g \'!.git/\' --max-depth 1 --files -0 .'
+        in command
     )
     assert "xargs" not in command
     assert f"GHOSTHAND_SCOPE=./{path}" in command
     assert (
-        f"rg --no-config --color=never --null -n -H -F -- {q_pattern} ./{path}"
+        f'rg ${{rg_cfg:+"$rg_cfg"}} --color=never --null -n -H -F -- {q_pattern} ./{path}'
         in command
     )
     assert "--max-columns" not in command
     assert f"GHOSTHAND_PATTERN={q_pattern}" in command
+    assert '${git_nocol:+"$git_nocol"}' in command
     assert f"--null -n -F -I -e {q_pattern} -- ':(literal){path}'" in command
     assert result["matches"] == [{"path": path, "line": 1, "text": "one:two"}]
     assert result["path"] == f"{remote_root}/{path}"
@@ -954,7 +961,7 @@ async def test_search_builds_regex_icase_and_glob_commands(remote, process):
         globs=["*.py", "!test_*.py"],
     )
     cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "rg --no-config --color=never --null -n -H -i " in cmd
+    assert 'rg ${rg_cfg:+"$rg_cfg"} --color=never --null -n -H -i ' in cmd
     assert "-n -H -F" not in cmd
     assert "-g '*.py' -g '!test_*.py'" in cmd
     assert "GHOSTHAND_PATTERN=''" in cmd
@@ -974,8 +981,8 @@ async def test_search_builds_regex_icase_and_glob_commands(remote, process):
     )
     cmd_sub = shlex.split(connection.create_process.call_args.args[0])[-1]
     assert (
-        "rg --no-config --color=never --null -n -H -F -i "
-        "--no-require-git -g '*.py' -g '!test_*.py' -- Hello ./src"
+        'rg ${rg_cfg:+"$rg_cfg"} --color=never --null -n -H -F -i '
+        '${rg_req:+"$rg_req"} -g \'*.py\' -g \'!test_*.py\' -- Hello ./src'
     ) in cmd_sub
     assert "--files" not in cmd_sub
     assert "xargs" not in cmd_sub
@@ -994,12 +1001,12 @@ async def test_search_builds_regex_icase_and_glob_commands(remote, process):
     )
     cmd_file = shlex.split(connection.create_process.call_args.args[0])[-1]
     assert (
-        "rg --no-config --no-require-git -g '*.py' -g '!test_*.py' "
+        'rg ${rg_cfg:+"$rg_cfg"} ${rg_req:+"$rg_req"} -g \'*.py\' -g \'!test_*.py\' '
         "--max-depth 1 --files -0 ./src"
     ) in cmd_file
     assert "GHOSTHAND_SCOPE=./src/app.py" in cmd_file
     assert (
-        "rg --no-config --color=never --null -n -H -F -i -- Hello ./src/app.py"
+        'rg ${rg_cfg:+"$rg_cfg"} --color=never --null -n -H -F -i -- Hello ./src/app.py'
         in cmd_file
     )
     assert "xargs" not in cmd_file
@@ -1274,7 +1281,7 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
     )
     dir_inner_cmd = shlex.split(dir_outer_cmd)[-1]
     assert (
-        "rg --no-config --color=never --null -n -H -F --no-require-git -- timeout ."
+        'rg ${rg_cfg:+"$rg_cfg"} --color=never --null -n -H -F ${rg_req:+"$rg_req"} -- timeout .'
         in dir_inner_cmd
     )
     assert dir_res["path"] == "/var/log"
@@ -1292,12 +1299,12 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
     )
     file_inner_cmd = shlex.split(file_outer_cmd)[-1]
     assert (
-        "rg --no-config --no-require-git --hidden -g '!.git/' --max-depth 1 --files -0 ."
+        'rg ${rg_cfg:+"$rg_cfg"} ${rg_req:+"$rg_req"} --hidden -g \'!.git/\' --max-depth 1 --files -0 .'
         in file_inner_cmd
     )
     assert "GHOSTHAND_SCOPE=./app.conf awk " in file_inner_cmd
     assert (
-        '"1 0") rg --no-config --color=never --null -n -H -F -- token_ref ./app.conf ;; '
+        '"1 0") rg ${rg_cfg:+"$rg_cfg"} --color=never --null -n -H -F -- token_ref ./app.conf ;; '
         in file_inner_cmd
     )
     assert "-- ':(literal)app.conf'" in file_inner_cmd
@@ -1318,7 +1325,7 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
     assert excluded_res["matches"] == []
     excl_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
     assert (
-        "rg --no-config --no-require-git --hidden -g '*.log' -g '!.git/' --max-depth 1 --files -0 ."
+        'rg ${rg_cfg:+"$rg_cfg"} ${rg_req:+"$rg_req"} --hidden -g \'*.log\' -g \'!.git/\' --max-depth 1 --files -0 .'
         in excl_cmd
     )
     assert "GHOSTHAND_SCOPE=./app.conf awk " in excl_cmd
@@ -1338,7 +1345,7 @@ async def test_search_readonly_rg_command_generation_and_malformed_filename_guar
         {"path": "/var/log/nginx/site.conf", "line": 5, "text": "Server_Name"}
     ]
     dir_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "-n -H -i --no-require-git -g '*.conf' -g '!*.bak'" in dir_cmd
+    assert '-n -H -i ${rg_req:+"$rg_req"} -g \'*.conf\' -g \'!*.bak\'' in dir_cmd
     assert "-n -E -i -I" in dir_cmd
     assert "':(glob)**/*.conf'" in dir_cmd
     assert "':(glob,exclude)**/*.bak'" in dir_cmd
@@ -1596,27 +1603,29 @@ async def test_search_rg_hidden_excludes_dotgit_unless_targeting_dotgit(
     # include_hidden=True at root places -g '!.git/' AFTER user globs so -g '*' cannot re-include .git/.
     await project.ssh_search("needle", ".", include_hidden=True, globs=["*.py"])
     root_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "--no-require-git --hidden -g '*.py' -g '!.git/'" in root_cmd
+    assert '${rg_req:+"$rg_req"} --hidden -g \'*.py\' -g \'!.git/\'' in root_cmd
 
     await project.ssh_search("needle", ".", include_hidden=True, globs=["*"])
     star_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "--no-require-git --hidden -g '*' -g '!.git/'" in star_cmd
+    assert '${rg_req:+"$rg_req"} --hidden -g \'*\' -g \'!.git/\'' in star_cmd
 
     # Implicit hidden sub_path outside .git also excludes .git/.
     await project.ssh_search("needle", ".github/workflows")
     gh_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "--no-require-git --hidden -g '!.git/'" in gh_cmd
+    assert '${rg_req:+"$rg_req"} --hidden -g \'!.git/\'' in gh_cmd
 
     # Explicit sub_path targeting .git or inside .git does NOT exclude .git/.
     await project.ssh_search("needle", ".git")
     git_dir_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "--no-require-git --hidden -- " in git_dir_cmd
+    assert '${rg_req:+"$rg_req"} --hidden -- ' in git_dir_cmd
     assert "-g '!.git/'" not in git_dir_cmd
 
     sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
     await project.ssh_search("needle", ".git/config")
     git_file_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "--no-require-git --hidden --max-depth 1 --files -0 ./.git" in git_file_cmd
+    assert (
+        '${rg_req:+"$rg_req"} --hidden --max-depth 1 --files -0 ./.git' in git_file_cmd
+    )
     assert "-g '!.git/'" not in git_file_cmd
 
     # Readonly root also puts -g '!.git/' after user globs, and omits it when targeting .git.
@@ -1626,11 +1635,11 @@ async def test_search_rg_hidden_excludes_dotgit_unless_targeting_dotgit(
     sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
     await project.ssh_search("needle", "/srv/repo", include_hidden=True, globs=["*"])
     ro_star_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "--no-require-git --hidden -g '*' -g '!.git/'" in ro_star_cmd
+    assert '${rg_req:+"$rg_req"} --hidden -g \'*\' -g \'!.git/\'' in ro_star_cmd
 
     await project.ssh_search("needle", "/srv/repo/.git")
     ro_git_cmd = shlex.split(connection.create_process.call_args.args[0])[-1]
-    assert "--no-require-git --hidden -- " in ro_git_cmd
+    assert '${rg_req:+"$rg_req"} --hidden -- ' in ro_git_cmd
     assert "-g '!.git/'" not in ro_git_cmd
 
 
@@ -2407,4 +2416,498 @@ async def test_search_absolute_single_file_honors_gitignore_probe(remote, linux_
     kept_res = await project.ssh_search("probe_needle", str(kept_file))
     assert kept_res["matches"] == [
         {"path": str(kept_file), "line": 1, "text": "probe_needle"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("help_flags", "reject_flags", "expect_cfg", "expect_req"),
+    [
+        # Legacy ripgrep < 13 (e.g. Ubuntu 20.04 rg 11.0.2, Debian 11 rg 12.1.1):
+        # advertises --no-config, rejects --no-require-git with exit code 2.
+        ("--no-config\n", ["--no-require-git"], True, False),
+        # Ancient ripgrep lacking both --no-config and --no-require-git.
+        ("--color\n", ["--no-config", "--no-require-git"], False, False),
+        # Modern ripgrep >= 13: advertises both flags and receives both.
+        ("--no-config\n--no-require-git\n", [], True, True),
+    ],
+)
+async def test_search_rg_capability_probe_legacy_and_modern_linux_shell(
+    remote, linux_shell, tmp_path, help_flags, reject_flags, expect_cfg, expect_req
+):
+    spawn, cwd = linux_shell
+    project, _, connection, sftp = remote
+    project.settings = Settings("local", "test", PurePosixPath(cwd), "unused")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Minimal PATH without external grep proves the probe runs in pure POSIX sh.
+    setup = await spawn(
+        "for tool in sh setsid printf cat awk; do "
+        'ln -s "$(command -v "$tool")" "bin/$tool" || exit 1; done'
+    )
+    _, stderr = await setup.communicate()
+    assert setup.returncode == 0, stderr
+
+    reject_cases = "\n".join(
+        f'  {flag}) printf "error: unexpected argument %s\\n" "$arg" >&2; exit 2 ;;'
+        for flag in reject_flags
+    )
+    rg_stub = bin_dir / "rg"
+    rg_stub.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--help" ]; then\n'
+        f"  printf %s {shlex.quote(help_flags)}\n"
+        "  exit 0\n"
+        "fi\n"
+        'printf "%s\\n" "$*" >> rg_calls.log\n'
+        'for arg in "$@"; do\n'
+        '  case "$arg" in\n'
+        f"{reject_cases}\n"
+        "  esac\n"
+        "done\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "--files" ]; then\n'
+        "    printf './sub/app.py\\0'\n"
+        "    exit 0\n"
+        "  fi\n"
+        "done\n"
+        "printf './sub/app.py\\0%s\\n' '1:needle hit'\n"
+        "exit 0\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    chmod = await spawn("chmod +x bin/rg")
+    await chmod.communicate()
+    assert chmod.returncode == 0
+
+    async def spawn_stub(command):
+        return await spawn(
+            f"export PATH={shlex.quote(cwd + '/bin')} SHELL=/bin/sh; {command}"
+        )
+
+    local = shell_connection(spawn_stub)
+    connection.create_process.side_effect = local.create_process
+
+    # 1. Directory search.
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+    dir_res = await project.ssh_search("needle", "sub")
+    assert dir_res["exit_code"] == 0
+    assert dir_res["stderr"] == ""
+    assert dir_res["matches"] == [{"path": "sub/app.py", "line": 1, "text": "needle hit"}]
+
+    # 2. Single-file search (runs --files probe AND rg search).
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+    file_res = await project.ssh_search("needle", "sub/app.py")
+    assert file_res["exit_code"] == 0
+    assert file_res["stderr"] == ""
+    assert file_res["matches"] == [{"path": "sub/app.py", "line": 1, "text": "needle hit"}]
+
+    calls = (tmp_path / "rg_calls.log").read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 3  # dir search, single-file --files probe, single-file search
+    dir_call, probe_call, single_call = calls
+    assert ("--no-config" in dir_call) is expect_cfg
+    assert ("--no-require-git" in dir_call) is expect_req
+    assert ("--no-config" in probe_call) is expect_cfg
+    assert ("--no-require-git" in probe_call) is expect_req
+    assert ("--no-config" in single_call) is expect_cfg
+    assert "--no-require-git" not in single_call
+
+
+@pytest.mark.parametrize(
+    ("help_text", "reject_nocol", "expect_nocol"),
+    [
+        # Legacy git < 2.19: help lacks --column and rejects --no-column with exit 129.
+        ("usage: git grep [options]\n    --no-index\n", True, False),
+        # Git 2.19..2.39: help advertises --column.
+        ("usage: git grep [options]\n    --column   show column\n", False, True),
+        # Git 2.40+: help advertises --[no-]column.
+        ("usage: git grep [options]\n    --[no-]column   show column\n", False, True),
+    ],
+)
+async def test_search_git_grep_capability_probe_legacy_and_modern_linux_shell(
+    remote, linux_shell, tmp_path, help_text, reject_nocol, expect_nocol
+):
+    spawn, cwd = linux_shell
+    project, _, connection, sftp = remote
+    project.settings = Settings("local", "test", PurePosixPath(cwd), "unused")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    setup = await spawn(
+        "for tool in sh setsid printf cat awk; do "
+        'ln -s "$(command -v "$tool")" "bin/$tool" || exit 1; done'
+    )
+    _, stderr = await setup.communicate()
+    assert setup.returncode == 0, stderr
+
+    reject_block = (
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "--no-column" ]; then\n'
+        "    printf 'error: unknown option --no-column\\n' >&2\n"
+        "    exit 129\n"
+        "  fi\n"
+        "done\n"
+        if reject_nocol
+        else ""
+    )
+    git_stub = bin_dir / "git"
+    git_stub.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "grep" ] && [ "$2" = "-h" ]; then\n'
+        f"  printf %s {shlex.quote(help_text)} >&2\n"
+        "  exit 129\n"
+        "fi\n"
+        'printf "%s\\n" "$*" >> git_calls.log\n'
+        f"{reject_block}"
+        "printf 'sub/app.py\\0%s\\0%s\\n' '1' 'needle hit'\n"
+        "exit 0\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    chmod = await spawn("chmod +x bin/git")
+    await chmod.communicate()
+    assert chmod.returncode == 0
+
+    async def spawn_stub(command):
+        return await spawn(
+            f"export PATH={shlex.quote(cwd + '/bin')} SHELL=/bin/sh; {command}"
+        )
+
+    local = shell_connection(spawn_stub)
+    connection.create_process.side_effect = local.create_process
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+
+    res = await project.ssh_search("needle", "sub")
+    assert res["exit_code"] == 0
+    assert res["stderr"] == ""
+    assert res["matches"] == [{"path": "sub/app.py", "line": 1, "text": "needle hit"}]
+    calls = (tmp_path / "git_calls.log").read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 1
+    assert ("--no-column" in calls[0]) is expect_nocol
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_fields"),
+    [
+        ({"paths": []}, ["paths"]),
+        ({"paths": "src"}, ["paths"]),
+        ({"paths": ["src", 123]}, ["paths"]),
+        ({"paths": [None]}, ["paths"]),
+        ({"sub_path": "src", "paths": ["tests"]}, ["sub_path", "paths"]),
+    ],
+)
+async def test_search_multi_path_validation_rejects_bad_arguments(
+    remote, kwargs, expected_fields
+):
+    project, connect, connection, _ = remote
+    with pytest.raises(GhosthandError) as exc_info:
+        await project.ssh_search("needle", **kwargs)
+    assert exc_info.value.error_code == "INVALID_ARGUMENT"
+    assert exc_info.value.details["fields"] == expected_fields
+    connect.assert_not_awaited()
+    connection.create_process.assert_not_called()
+
+
+async def test_search_multi_path_fail_fast_dedup_early_stop_and_errors(
+    remote, process, remote_root
+):
+    from asyncssh.constants import FILEXFER_TYPE_SYMLINK
+
+    project, _, connection, sftp = remote
+
+    # 1. Fail-fast when second target does not exist: details["path"] points to offending path, zero commands run.
+    async def missing_second_stat(path: str) -> asyncssh.SFTPAttrs:
+        if path.endswith("/missing.py"):
+            raise asyncssh.SFTPNoSuchFile(path)
+        return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+
+    sftp.stat.side_effect = missing_second_stat
+    with pytest.raises(GhosthandError) as missing_err:
+        await project.ssh_search("needle", paths=["src", "missing.py"])
+    assert missing_err.value.error_code == "PATH_NOT_FOUND"
+    assert missing_err.value.details["path"] == f"{remote_root}/missing.py"
+    assert "paths" not in missing_err.value.details
+    connection.create_process.assert_not_called()
+
+    # 2. Fail-fast when second target is neither regular file nor directory.
+    async def non_regular_stat(path: str) -> asyncssh.SFTPAttrs:
+        if path.endswith("/weird"):
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_SYMLINK)
+        return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+
+    sftp.stat.side_effect = non_regular_stat
+    with pytest.raises(GhosthandError) as bad_type_err:
+        await project.ssh_search("needle", paths=["src", "weird"])
+    assert bad_type_err.value.error_code == "INVALID_ARGUMENT"
+    assert bad_type_err.value.details["path"] == f"{remote_root}/weird"
+    connection.create_process.assert_not_called()
+
+    # 3. Single-path call (paths=None) keeps payload 100% backward compatible (no "paths" key).
+    sftp.stat.side_effect = None
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+    connection.create_process.side_effect = [process("./src/a.py\x001:needle\n")]
+    single = await project.ssh_search("needle", "src")
+    assert single["path"] == f"{remote_root}/src"
+    assert "paths" not in single
+
+    # 4. Duplicate canonical targets (src and ./src) deduplicate to a single command run.
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [process("./src/a.py\x001:needle\n")]
+    dedup_targets = await project.ssh_search("needle", paths=["src", "./src"])
+    assert connection.create_process.await_count == 1
+    assert dedup_targets["path"] == f"{remote_root}/src"
+    assert dedup_targets["paths"] == [f"{remote_root}/src"]
+    assert dedup_targets["matches"] == [{"path": "src/a.py", "line": 1, "text": "needle"}]
+
+    # 5. max_results early stop skips later targets once len(matches) > max_results.
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [
+        process("./a/1.py\x001:needle\n./a/1.py\x002:needle\n./a/1.py\x003:needle\n"),
+        process("./b/1.py\x001:needle\n"),
+    ]
+    early = await project.ssh_search("needle", paths=["a", "b", "c"], max_results=2)
+    assert connection.create_process.await_count == 1
+    assert early["exit_code"] == 0
+    assert early["truncated"] is True
+    assert early["output_truncated"] is False
+    assert len(early["matches"]) == 2
+    assert early["paths"] == [f"{remote_root}/a", f"{remote_root}/b", f"{remote_root}/c"]
+
+    # 6. Overlapping match deduplication across targets + early stop on 2nd target before 3rd target.
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [
+        process("./a/1.py\x001:needle\n./a/1.py\x002:needle\n"),
+        process("./a/1.py\x001:needle\n./b/2.py\x005:needle\n"),
+        process("./c/3.py\x009:needle\n"),
+    ]
+    dedup_early = await project.ssh_search("needle", paths=["a", "b", "c"], max_results=2)
+    assert connection.create_process.await_count == 2
+    assert dedup_early["exit_code"] == 0
+    assert dedup_early["truncated"] is True
+    assert dedup_early["matches"] == [
+        {"path": "a/1.py", "line": 1, "text": "needle"},
+        {"path": "a/1.py", "line": 2, "text": "needle"},
+    ]
+
+    # 7. All-miss multi-path returns exit_code=1.
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [process(exit_code=1), process(exit_code=1)]
+    all_miss = await project.ssh_search("absent", paths=["a", "b"])
+    assert all_miss["exit_code"] == 1
+    assert all_miss["matches"] == []
+    assert all_miss["truncated"] is False
+
+    # 8. Target error (exit_code=2) propagates stderr and stops before remaining targets.
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [
+        process("./a/1.py\x001:needle\n", exit_code=0),
+        process("", stderr="rg: bad glob\n", exit_code=2),
+        process("./c/3.py\x001:needle\n", exit_code=0),
+    ]
+    err_res = await project.ssh_search("needle", paths=["a", "b", "c"])
+    assert connection.create_process.await_count == 2
+    assert err_res["exit_code"] == 2
+    assert err_res["stderr"] == "rg: bad glob\n"
+    assert err_res["matches"] == [{"path": "a/1.py", "line": 1, "text": "needle"}]
+
+    # 9. Missing search backend (exit code 69) on any target raises SEARCH_BACKEND_MISSING.
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [
+        process(exit_code=1),
+        process(exit_code=69),
+    ]
+    with pytest.raises(GhosthandError) as missing_backend:
+        await project.ssh_search("needle", paths=["a", "b"])
+    assert missing_backend.value.error_code == "SEARCH_BACKEND_MISSING"
+
+    # 10. Outside-root second path fails upfront with details["path"] pointing to the offending path.
+    connection.create_process.reset_mock()
+    with pytest.raises(GhosthandError) as outside_err:
+        await project.ssh_search("needle", paths=["src", "../outside"])
+    assert outside_err.value.error_code == "PATH_OUTSIDE_ROOT"
+    assert outside_err.value.details["path"] == "../outside"
+    connection.create_process.assert_not_called()
+
+    # 11. Timeout on a later target propagates TIMEOUT, keeps earlier matches, and stops remaining targets.
+    timed_out_proc = process()
+
+    async def hang_stdout(_size):
+        await asyncio.Event().wait()
+
+    timed_out_proc.stdout.read.side_effect = hang_stdout
+    cancel_proc = process(exit_code=0)
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [
+        process("./a/1.py\x001:needle\n", exit_code=0),
+        timed_out_proc,
+        cancel_proc,
+        process("./c/3.py\x001:needle\n", exit_code=0),
+    ]
+    real_wait_for = asyncio.wait_for
+    wait_calls = 0
+
+    async def fast_timeout(coro, timeout):
+        nonlocal wait_calls
+        wait_calls += 1
+        if wait_calls == 2 and timeout == 30:
+            return await real_wait_for(coro, 0.05)
+        return await real_wait_for(coro, timeout)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(asyncio, "wait_for", fast_timeout)
+        timeout_res = await project.ssh_search("needle", paths=["a", "b", "c"])
+    assert connection.create_process.await_count == 3  # target a, target b, cancel_group for b
+    assert timeout_res["timed_out"] is True
+    assert timeout_res["error_code"] == "TIMEOUT"
+    assert timeout_res["exit_code"] is None
+    assert timeout_res["process_state"] == "terminated"
+    assert timeout_res["path"] == f"{remote_root}/b"
+    assert timeout_res["matches"] == [{"path": "a/1.py", "line": 1, "text": "needle"}]
+
+    # 12. Equivalent relative + absolute target deduplicates to one run and canonical match dedup avoids false truncation.
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [
+        process("./src/app.py\x001:needle\n", exit_code=0),
+    ]
+    equiv_res = await project.ssh_search(
+        "needle", paths=["src", f"{remote_root}/src"], max_results=1
+    )
+    assert connection.create_process.await_count == 1
+    assert equiv_res["paths"] == [f"{remote_root}/src"]
+    assert equiv_res["matches"] == [{"path": "src/app.py", "line": 1, "text": "needle"}]
+    assert equiv_res["truncated"] is False
+
+    # Overlapping relative dir + absolute file inside it deduplicate by canonical absolute path.
+    async def stat_dir_then_file(path_str: str):
+        if path_str.endswith("/app.py"):
+            return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
+        return asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+
+    sftp.stat.side_effect = stat_dir_then_file
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [
+        process("./src/app.py\x001:needle\n", exit_code=0),
+        process("./app.py\x001:needle\n", exit_code=0),
+    ]
+    overlap_abs = await project.ssh_search(
+        "needle", paths=["src", f"{remote_root}/src/app.py"], max_results=1
+    )
+    assert overlap_abs["matches"] == [{"path": "src/app.py", "line": 1, "text": "needle"}]
+    assert overlap_abs["truncated"] is False
+    sftp.stat.side_effect = None
+    sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_DIRECTORY)
+
+    # 13. Second target returning exit 69 reports the failing second target in error details["path"].
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [
+        process(exit_code=1),
+        process(exit_code=69),
+    ]
+    with pytest.raises(GhosthandError) as exc_info:
+        await project.ssh_search("needle", paths=["a", "b"])
+    assert exc_info.value.error_code == "SEARCH_BACKEND_MISSING"
+    assert exc_info.value.details["path"] == f"{remote_root}/b"
+
+    # 14. Multi-target stderr enforces project.settings.output_limit and sets stderr_truncated=True.
+    project.settings = Settings(
+        "example.com", "developer", remote_root, "unused", output_limit=100
+    )
+    connection.create_process.reset_mock()
+    connection.create_process.side_effect = [
+        process(stderr="e" * 90, exit_code=1),
+        process(stderr="f" * 90, exit_code=1),
+    ]
+    stderr_res = await project.ssh_search("needle", paths=["a", "b"])
+    assert stderr_res["stderr_truncated"] is True
+    assert len(stderr_res["stderr"]) <= 100
+
+
+@pytest.mark.parametrize("backend", ["rg", "git"])
+async def test_search_multi_path_mixed_dir_file_and_absolute_linux_shell(
+    remote, linux_shell, tmp_path, backend
+):
+    from pathlib import Path
+
+    spawn, cwd = linux_shell
+    if backend == "rg":
+        check = await spawn("command -v rg")
+        await check.communicate()
+        if check.returncode:
+            pytest.skip("ripgrep backend verification requires Linux rg")
+
+    (tmp_path / "bin").mkdir()
+    setup = await spawn(
+        f"for tool in sh setsid awk printf {backend}; do "
+        'ln -s "$(command -v "$tool")" "bin/$tool" || exit 1; done'
+    )
+    _, stderr = await setup.communicate()
+    assert setup.returncode == 0, stderr
+
+    proj_dir = tmp_path / "proj"
+    ext_dir = tmp_path / "ext_logs"
+    (proj_dir / "src").mkdir(parents=True)
+    ext_dir.mkdir()
+    (proj_dir / "src" / "app.py").write_text("multi_needle in app\n", encoding="utf-8")
+    (proj_dir / "face_rec.py").write_text("multi_needle in face\n", encoding="utf-8")
+    (proj_dir / "other.py").write_text("multi_needle in other\n", encoding="utf-8")
+    (ext_dir / "service.log").write_text("multi_needle in log\n", encoding="utf-8")
+
+    proj_posix = PurePosixPath(f"{cwd}/proj")
+    ext_posix = PurePosixPath(f"{cwd}/ext_logs")
+
+    project, _, connection, sftp = remote
+    project.settings = Settings(
+        "local",
+        "test",
+        proj_posix,
+        "unused",
+        readonly_roots=(ext_posix,),
+    )
+
+    async def spawn_backend(command):
+        return await spawn(
+            f"export PATH={shlex.quote(cwd + '/bin')} SHELL=/bin/sh; {command}"
+        )
+
+    local = shell_connection(spawn_backend)
+    connection.create_process.side_effect = local.create_process
+
+    async def real_stat(path: str) -> asyncssh.SFTPAttrs:
+        rel = PurePosixPath(path).relative_to(PurePosixPath(cwd))
+        host_path = tmp_path / Path(*rel.parts)
+        if not host_path.exists():
+            raise asyncssh.SFTPNoSuchFile(path)
+        kind = FILEXFER_TYPE_DIRECTORY if host_path.is_dir() else FILEXFER_TYPE_REGULAR
+        return asyncssh.SFTPAttrs(type=kind)
+
+    sftp.realpath.side_effect = lambda p: p
+    sftp.stat.side_effect = real_stat
+
+    # Mixed relative directory + relative single file + absolute readonly file.
+    mixed = await project.ssh_search(
+        "multi_needle",
+        paths=["src", "face_rec.py", f"{ext_posix}/service.log"],
+    )
+    assert mixed["exit_code"] == 0
+    assert mixed["path"] == f"{proj_posix}/src"
+    assert mixed["paths"] == [
+        f"{proj_posix}/src",
+        f"{proj_posix}/face_rec.py",
+        f"{ext_posix}/service.log",
+    ]
+    assert mixed["matches"] == [
+        {"path": "src/app.py", "line": 1, "text": "multi_needle in app"},
+        {"path": "face_rec.py", "line": 1, "text": "multi_needle in face"},
+        {
+            "path": f"{ext_posix}/service.log",
+            "line": 1,
+            "text": "multi_needle in log",
+        },
+    ]
+
+    # Overlapping targets (src + src/app.py) deduplicate matches cleanly.
+    overlap = await project.ssh_search("multi_needle", paths=["src", "src/app.py"])
+    assert overlap["exit_code"] == 0
+    assert overlap["matches"] == [
+        {"path": "src/app.py", "line": 1, "text": "multi_needle in app"}
     ]

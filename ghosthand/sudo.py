@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import inspect
 import json
 import os
 import shlex
 import subprocess
 import sys
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -22,6 +25,31 @@ from .errors import RECONNECT_ERRORS, GhosthandError
 from .exec_output import TerminalOutputBuffer, collect_streams
 from .remote_exec import with_exec_details
 from .remote_files import parse_write_path, resolve_cwd_path
+
+EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
+_EVENT_SINK: contextvars.ContextVar[EventCallback | None] = contextvars.ContextVar(
+    "ghosthand_sudo_event_sink", default=None
+)
+
+
+@contextmanager
+def event_sink(callback: EventCallback | None) -> Iterator[None]:
+    """Bind a per-task event callback for sudo lifecycle notices."""
+    token = _EVENT_SINK.set(callback)
+    try:
+        yield
+    finally:
+        _EVENT_SINK.reset(token)
+
+
+async def _emit_event(
+    callback: EventCallback | None, payload: dict[str, Any]
+) -> None:
+    if callback is None:
+        return
+    result = callback(payload)
+    if inspect.isawaitable(result):
+        await result
 
 
 async def _approve_sudo(review: dict[str, Any]) -> bytes:
@@ -87,7 +115,10 @@ async def execute(
     argv: list[str],
     cwd: str,
     timeout: int,
+    *,
+    on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
+    callback = _EVENT_SINK.get() if on_event is None else on_event
     details["process_state"] = "not_started"
     if not project.sudo_enabled:
         raise GhosthandError("SUDO_DISABLED", "Desktop sudo approval is disabled")
@@ -143,112 +174,123 @@ async def execute(
                 "argv": argv,
                 "timeout_seconds": timeout,
             }
-        password = await _approve_sudo(review)
-        auth = "GH-AUTH-" + uuid4().hex
-        ready = "GH-READY-" + uuid4().hex
-        release = uuid4().hex
-        # The reviewed program cannot produce any output until the client disarms
-        # password delivery and releases this fixed gate. Its fd 0 is always /dev/null.
-        gate = (
-            'cd -P "$1" && [ "$PWD" = "$1" ] || exit 125; '
-            'printf %s "$2" >&2; IFS= read -r ack && [ "$ack" = "$3" ] || exit 125; '
-            'shift 3; exec "$@" </dev/null'
+        await _emit_event(
+            callback,
+            {
+                "event": "sudo_approval_waiting",
+                "timeout_seconds": sudo_prompt.TIMEOUT_SECONDS,
+            },
         )
-        if require_password:
-            # env -i + sudo -k -S clears ambient env/cached timestamps and uses a per-call random prompt token to prevent spoofing.
-            launch = shlex.join(
-                [
-                    "/usr/bin/env",
-                    "-i",
-                    "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-                    "/usr/bin/sudo",
-                    "-k",
-                    "-S",
-                    "-p",
-                    auth,
-                    "-u",
-                    "root",
-                    "--",
-                    "/bin/sh",
-                    "-c",
-                    gate,
-                    "ghosthand",
-                    directory,
-                    ready,
-                    release,
-                    *argv,
-                ]
-            )
-        else:
-            launch = shlex.join(
-                [
-                    "/usr/bin/env",
-                    "-i",
-                    "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-                    "/bin/sh",
-                    "-c",
-                    gate,
-                    "ghosthand",
-                    directory,
-                    ready,
-                    release,
-                    *argv,
-                ]
-            )
+        password = await _approve_sudo(review)
         stdout = TerminalOutputBuffer(project.settings.output_limit)
         stderr = TerminalOutputBuffer(project.settings.output_limit)
         process = None
-
-        async def run():
-            nonlocal process, password
-            process = await connection.create_process(
-                "exec " + launch, request_pty=False, encoding="utf-8", errors="replace"
-            )
-            expected: tuple[str, ...] = (auth, ready) if require_password else (ready,)
-            prefix = ""
-            # Read stderr 1 byte at a time so password is sent ONLY on exact leading auth token and disarmed on mismatch or ready.
-            while True:
-                char = await process.stderr.read(1)
-                prefix += char
-                if not char or not any(
-                    marker.startswith(prefix) for marker in expected
-                ):
-                    stderr.append(prefix)
-                    break
-                if prefix == ready:
-                    # Flip to unknown the instant release is written; remote execution may have side effects from here on.
-                    details["process_state"] = "unknown"
-                    process.stdin.write(release + "\n")
-                    break
-                if require_password and prefix == auth:
-                    process.stdin.write(password.decode("utf-8") + "\n")
-                    password = b""
-                    expected = (ready,)
-                    prefix = ""
-            password = b""
-            process.stdin.write_eof()
-            return await collect_streams(process, stdout, stderr)
-
         started = monotonic()
         timed_out = False
+        code: int | None = None
         try:
-            try:
-                code = await asyncio.wait_for(run(), timeout)
-            finally:
-                stdout.append("", final=True)
-                stderr.append("", final=True)
-        except asyncio.TimeoutError:
-            timed_out, code = True, None
-        except RECONNECT_ERRORS:
-            # Attach already-collected output before propagating so callers can inspect partial state.
-            details.update(
-                exit_code=None,
-                stdout=stdout.display(),
-                stderr=stderr.display(),
-                stdout_truncated=stdout.total > stdout.limit,
-                stderr_truncated=stderr.total > stderr.limit,
+            await _emit_event(callback, {"event": "sudo_approved"})
+            auth = "GH-AUTH-" + uuid4().hex
+            ready = "GH-READY-" + uuid4().hex
+            release = uuid4().hex
+            # The reviewed program cannot produce any output until the client disarms
+            # password delivery and releases this fixed gate. Its fd 0 is always /dev/null.
+            gate = (
+                'cd -P "$1" && [ "$PWD" = "$1" ] || exit 125; '
+                'printf %s "$2" >&2; IFS= read -r ack && [ "$ack" = "$3" ] || exit 125; '
+                'shift 3; exec "$@" </dev/null'
             )
-            raise
+            if require_password:
+                # env -i + sudo -k -S clears ambient env/cached timestamps and uses a per-call random prompt token to prevent spoofing.
+                launch = shlex.join(
+                    [
+                        "/usr/bin/env",
+                        "-i",
+                        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                        "/usr/bin/sudo",
+                        "-k",
+                        "-S",
+                        "-p",
+                        auth,
+                        "-u",
+                        "root",
+                        "--",
+                        "/bin/sh",
+                        "-c",
+                        gate,
+                        "ghosthand",
+                        directory,
+                        ready,
+                        release,
+                        *argv,
+                    ]
+                )
+            else:
+                launch = shlex.join(
+                    [
+                        "/usr/bin/env",
+                        "-i",
+                        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                        "/bin/sh",
+                        "-c",
+                        gate,
+                        "ghosthand",
+                        directory,
+                        ready,
+                        release,
+                        *argv,
+                    ]
+                )
+
+            async def run():
+                nonlocal process, password
+                process = await connection.create_process(
+                    "exec " + launch, request_pty=False, encoding="utf-8", errors="replace"
+                )
+                expected: tuple[str, ...] = (auth, ready) if require_password else (ready,)
+                prefix = ""
+                # Read stderr 1 byte at a time so password is sent ONLY on exact leading auth token and disarmed on mismatch or ready.
+                while True:
+                    char = await process.stderr.read(1)
+                    prefix += char
+                    if not char or not any(
+                        marker.startswith(prefix) for marker in expected
+                    ):
+                        stderr.append(prefix)
+                        break
+                    if prefix == ready:
+                        # Flip to unknown the instant release is written; remote execution may have side effects from here on.
+                        details["process_state"] = "unknown"
+                        process.stdin.write(release + "\n")
+                        break
+                    if require_password and prefix == auth:
+                        process.stdin.write(password.decode("utf-8") + "\n")
+                        password = b""
+                        expected = (ready,)
+                        prefix = ""
+                password = b""
+                process.stdin.write_eof()
+                return await collect_streams(process, stdout, stderr)
+
+            started = monotonic()
+            try:
+                try:
+                    code = await asyncio.wait_for(run(), timeout)
+                finally:
+                    stdout.append("", final=True)
+                    stderr.append("", final=True)
+            except asyncio.TimeoutError:
+                timed_out, code = True, None
+            except RECONNECT_ERRORS:
+                # Attach already-collected output before propagating so callers can inspect partial state.
+                details.update(
+                    exit_code=None,
+                    stdout=stdout.display(),
+                    stderr=stderr.display(),
+                    stdout_truncated=stdout.total > stdout.limit,
+                    stderr_truncated=stderr.total > stderr.limit,
+                )
+                raise
         finally:
             # Drop password reference on every exit path and reap WSL subprocesses under a shielded timeout.
             password = b""

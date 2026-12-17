@@ -21,8 +21,16 @@ class FakeRequest:
         self.results = results or {}
         monkeypatch.setattr(cli, "request", self)
 
-    def __call__(self, action, params=None, *, project_dir=None, start=True):
-        self.calls.append({"action": action, "params": params, "project_dir": project_dir, "start": start})
+    def __call__(self, action, params=None, *, project_dir=None, start=True, on_event=None):
+        self.calls.append(
+            {
+                "action": action,
+                "params": params,
+                "project_dir": project_dir,
+                "start": start,
+                "on_event": on_event,
+            }
+        )
         result = self.results.get(action)
         if isinstance(result, Exception):
             raise result
@@ -280,6 +288,121 @@ def test_search_regex_ignore_case_and_glob_options(monkeypatch, capsys):
     capsys.readouterr()
 
 
+def test_search_multi_path_and_pattern_option_cli(monkeypatch, capsys):
+    fake = FakeRequest(
+        monkeypatch, {"search": {"matches": [], "truncated": False, "exit_code": 1}}
+    )
+
+    # Multiple positional paths send paths=[...] and omit sub_path.
+    assert cli.main(["search", "pat", "src", "face_rec.py"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "pattern": "pat",
+        "paths": ["src", "face_rec.py"],
+        "max_results": 50,
+        "include_hidden": False,
+        "regex": False,
+        "ignore_case": False,
+    }
+    assert "sub_path" not in fake.calls[-1]["params"]
+
+    # -e / --pattern with dash-prefixed pattern and multiple paths (no -- required).
+    assert cli.main(["search", "-e", "--no-require-git", "src", "a.py"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "pattern": "--no-require-git",
+        "paths": ["src", "a.py"],
+        "max_results": 50,
+        "include_hidden": False,
+        "regex": False,
+        "ignore_case": False,
+    }
+
+    # --pattern with single path sends sub_path (omits paths).
+    assert cli.main(["search", "--pattern", "--no-column", "src"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "pattern": "--no-column",
+        "sub_path": "src",
+        "max_results": 50,
+        "include_hidden": False,
+        "regex": False,
+        "ignore_case": False,
+    }
+
+    # -e with no paths defaults to sub_path=".".
+    assert cli.main(["search", "-e", "-x", "-Ei", "-g", "*.py"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "pattern": "-x",
+        "sub_path": ".",
+        "max_results": 50,
+        "include_hidden": False,
+        "regex": True,
+        "ignore_case": True,
+        "globs": ["*.py"],
+    }
+
+    # Explicit = allows searching for a known flag name via -e=-i / --pattern=--regex.
+    assert cli.main(["search", "-e=-i", "src"]) == 0
+    assert fake.calls[-1]["params"]["pattern"] == "-i"
+    assert fake.calls[-1]["params"]["sub_path"] == "src"
+
+    # `--` separator works for leading-dash positional pattern with multiple paths and default path.
+    assert cli.main(["search", "--", "--no-require-git", "src", "a.py"]) == 0
+    assert fake.calls[-1]["params"]["pattern"] == "--no-require-git"
+    assert fake.calls[-1]["params"]["paths"] == ["src", "a.py"]
+    assert "sub_path" not in fake.calls[-1]["params"]
+
+    assert cli.main(["search", "--", "--no-require-git"]) == 0
+    assert fake.calls[-1]["params"]["pattern"] == "--no-require-git"
+    assert fake.calls[-1]["params"]["sub_path"] == "."
+    assert "paths" not in fake.calls[-1]["params"]
+
+    # Intermixed options between pattern and sub_paths work seamlessly.
+    assert cli.main(["search", "pat", "-i", "src"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "pattern": "pat",
+        "sub_path": "src",
+        "max_results": 50,
+        "include_hidden": False,
+        "regex": False,
+        "ignore_case": True,
+    }
+    assert cli.main(["search", "pat", "src1", "-g", "*.py", "-Ei", "src2"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "pattern": "pat",
+        "paths": ["src1", "src2"],
+        "max_results": 50,
+        "include_hidden": False,
+        "regex": True,
+        "ignore_case": True,
+        "globs": ["*.py"],
+    }
+    capsys.readouterr()
+
+    # Error cases: missing pattern, unknown flag without -e/--, known flag after -e/--pattern.
+    calls = len(fake.calls)
+    for missing in (["search"], ["search", "-i"]):
+        assert cli.main(missing) == 1
+        assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+    assert cli.main(["search", "--json"]) == 1
+    assert json.loads(capsys.readouterr().err)["error_code"] == "INVALID_ARGUMENT"
+
+    for parse_err in (
+        ["search", "--no-require-git", "src"],
+        ["search", "-e"],
+        ["search", "-e", "-i"],
+        ["search", "--pattern", "--regex"],
+        ["search", "-g", "-e"],
+    ):
+        assert cli.main(parse_err) == 2
+        capsys.readouterr()
+    assert len(fake.calls) == calls
+
+    # --help documents -e/--pattern and multi-path usage.
+    assert cli.main(["search", "--help"]) == 0
+    help_text = capsys.readouterr().out
+    assert "-e PATTERN, --pattern PATTERN" in help_text
+    assert "[sub_path ...]" in help_text
+
+
 def test_write_sources_and_powershell_stdin(monkeypatch, capsys, tmp_path):
     written = {"path": "/srv/app/a.txt", "bytes_written": 3, "sha256": SHA, "atomic_method": "rename"}
     fake = FakeRequest(monkeypatch, {"write": written})
@@ -341,7 +464,7 @@ def test_patch_sources(monkeypatch, capsys, tmp_path):
 
     calls = len(fake.calls)
     assert cli.main(["patch", "a.py", "--sha256", SHA, "--old", "x"]) == 1
-    assert "--old requires --new or --delete" in capsys.readouterr().err
+    assert "--old/--old-b64 requires --new, --new-b64, or --delete" in capsys.readouterr().err
     assert cli.main(["patch", "a.py", "--sha256", SHA, "--old", "x", "--new", "y", "--delete"]) == 2
     assert cli.main(["patch", "a.py", "--sha256", SHA, "--stdin", "--delete"]) == 1
     assert "--delete requires --old" in capsys.readouterr().err
@@ -1971,3 +2094,636 @@ def test_help_documents_remote_project_root_and_absolute_paths(capsys):
     exec_help = capsys.readouterr().out
     for flag in ("--merge-stderr", "--shell", "--argv", "--stdin-b64", "--command-b64"):
         assert flag in exec_help
+
+    assert cli.main(["patch", "--help"]) == 0
+    patch_help = capsys.readouterr().out
+    for flag in ("--old-b64", "--new-b64", "--unified"):
+        assert flag in patch_help
+
+
+def test_patch_old_and_new_base64(monkeypatch, capsys, tmp_path):
+    patched = {
+        "path": "/srv/app/a.py",
+        "bytes_written": 20,
+        "sha256": SHA,
+        "atomic_method": "posix_rename",
+        "diff": "--- a/a.py\n+++ b/a.py\n",
+        "diff_truncated": False,
+    }
+    fake = FakeRequest(monkeypatch, {"patch": patched})
+
+    # --old-b64 + --new-b64 preserves exact UTF-8, Chinese, emoji, BOM, and CRLF verbatim.
+    old_exact = "\ufeff旧标题😀\r\n第二行"
+    new_exact = "\ufeff新标题🚀\r\n第二行\r\n"
+    wrapped_old = f"  {_b64(old_exact)[:10]}\r\n{_b64(old_exact)[10:]}  "
+    assert (
+        cli.main(
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--old-b64",
+                wrapped_old,
+                "--new-b64",
+                _b64(new_exact),
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"] == {
+        "rel_path": "a.py",
+        "edits": [{"old_text": old_exact, "new_text": new_exact}],
+        "expected_sha256": SHA,
+    }
+    capsys.readouterr()
+
+    # Composable combinations: --old-b64 + --new (with leading dash), --old + --new-b64,
+    # --old-b64 + --delete, and empty --new-b64 "".
+    assert (
+        cli.main(
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--old-b64",
+                _b64("- item1"),
+                "--new",
+                "- item2",
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"]["edits"] == [
+        {"old_text": "- item1", "new_text": "- item2"}
+    ]
+
+    assert (
+        cli.main(
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--old",
+                "- item1",
+                "--new-b64",
+                _b64("中文替换"),
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"]["edits"] == [
+        {"old_text": "- item1", "new_text": "中文替换"}
+    ]
+
+    assert (
+        cli.main(
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--old-b64",
+                _b64("remove me\r\n"),
+                "--delete",
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"]["edits"] == [
+        {"old_text": "remove me\r\n", "new_text": ""}
+    ]
+
+    assert (
+        cli.main(
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--old-b64",
+                _b64("clear me"),
+                "--new-b64",
+                "",
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"]["edits"] == [
+        {"old_text": "clear me", "new_text": ""}
+    ]
+    capsys.readouterr()
+
+    # Validation errors (exit 1) without hitting daemon.
+    calls_before = len(fake.calls)
+    edits_file = tmp_path / "edits.json"
+    edits_file.write_text("[]", encoding="utf-8")
+    for bad_argv, expected_msg in (
+        (
+            ["patch", "a.py", "--sha256", SHA, "--old-b64", _b64("x")],
+            "--old/--old-b64 requires --new, --new-b64, or --delete",
+        ),
+        (
+            ["patch", "a.py", "--sha256", SHA, "--old-b64", "bad!", "--new", "y"],
+            "--old-b64 must be valid Base64",
+        ),
+        (
+            ["patch", "a.py", "--sha256", SHA, "--old-b64", "中文", "--new", "y"],
+            "--old-b64 must be ASCII Base64",
+        ),
+        (
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--old-b64",
+                _b64(b"\xff\xfe"),
+                "--delete",
+            ],
+            "--old-b64 must decode to valid UTF-8 text",
+        ),
+        (
+            ["patch", "a.py", "--sha256", SHA, "--old", "x", "--new-b64", "bad!"],
+            "--new-b64 must be valid Base64",
+        ),
+        (
+            ["patch", "a.py", "--sha256", SHA, "--old", "x", "--new-b64", "中文"],
+            "--new-b64 must be ASCII Base64",
+        ),
+        (
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--old-b64",
+                _b64("x"),
+                "--new-b64",
+                _b64(b"\x80\xfe"),
+            ],
+            "--new-b64 must decode to valid UTF-8 text",
+        ),
+        (
+            ["patch", "a.py", "--sha256", SHA, "--stdin", "--new-b64", _b64("y")],
+            "--new-b64 requires --old or --old-b64",
+        ),
+        (
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--edits-b64",
+                _b64("[]"),
+                "--new-b64",
+                _b64("y"),
+            ],
+            "--new-b64 requires --old or --old-b64",
+        ),
+        (
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--edits-file",
+                str(edits_file),
+                "--new-b64",
+                _b64("y"),
+            ],
+            "--new-b64 requires --old or --old-b64",
+        ),
+    ):
+        set_stdin(monkeypatch, b"[]")
+        assert cli.main(bad_argv) == 1
+        err = capsys.readouterr().err
+        assert "ERROR [INVALID_ARGUMENT]" in err and expected_msg in err
+
+    # Argparse mutual exclusions and dash-value normalization protection (exit 2).
+    for bad_cli in (
+        ["patch", "a.py", "--sha256", SHA, "--old", "a", "--old-b64", _b64("b"), "--new", "c"],
+        ["patch", "a.py", "--sha256", SHA, "--old", "a", "--new", "b", "--new-b64", _b64("c")],
+        ["patch", "a.py", "--sha256", SHA, "--old", "a", "--new-b64", _b64("c"), "--delete"],
+        ["patch", "a.py", "--sha256", SHA, "--stdin", "--old-b64", _b64("a"), "--delete"],
+        ["patch", "a.py", "--sha256", SHA, "--old", "--old-b64"],
+        ["patch", "a.py", "--sha256", SHA, "--old", "--new-b64"],
+        ["patch", "a.py", "--sha256", SHA, "--old", "--unified"],
+    ):
+        assert cli.main(bad_cli) == 2
+        capsys.readouterr()
+    assert len(fake.calls) == calls_before
+
+
+def test_patch_unified_diff_mode(monkeypatch, capsys, tmp_path):
+    patched = {
+        "path": "/srv/app/a.py",
+        "bytes_written": 30,
+        "sha256": SHA,
+        "atomic_method": "posix_rename",
+        "diff": "--- a/a.py\n+++ b/a.py\n",
+        "diff_truncated": False,
+    }
+    fake = FakeRequest(monkeypatch, {"patch": patched})
+
+    # Standard git diff with headers and multiple hunks via --stdin.
+    git_diff = (
+        "\n"
+        "diff --git a/a.py b/a.py\n"
+        "old mode 100644\n"
+        "new mode 100755\n"
+        "index 1111111..2222222 100755\n"
+        "--- a/a.py\n"
+        "+++ b/a.py\n"
+        "@@ -1,3 +1,3 @@ def first():\n"
+        " def first():\n"
+        "-    return 1\n"
+        "+    return 2\n"
+        " \n"
+        "@@ -10,3 +10,4 @@ def second():\n"
+        " def second():\n"
+        "     x = '中文'\n"
+        "+    y = '新增'\n"
+        "     return x\n"
+        "\n"
+    )
+    set_stdin(monkeypatch, b"\xef\xbb\xbf" + git_diff.encode("utf-8"))
+    assert cli.main(["patch", "a.py", "--sha256", SHA, "--stdin", "--unified"]) == 0
+    assert fake.calls[-1]["params"] == {
+        "rel_path": "a.py",
+        "edits": [
+            {
+                "old_text": "def first():\n    return 1\n\n",
+                "new_text": "def first():\n    return 2\n\n",
+            },
+            {
+                "old_text": "def second():\n    x = '中文'\n    return x\n",
+                "new_text": "def second():\n    x = '中文'\n    y = '新增'\n    return x\n",
+            },
+        ],
+        "expected_sha256": SHA,
+    }
+    capsys.readouterr()
+
+    # Minimal @@ and @@ ... @@ headers + PowerShell CRLF without trailing newline -> LF with trailing newline.
+    ps_diff = "@@\r\n alpha\r\n-beta\r\n+gamma\r\n@@ section @@\r\n keep\r\n-drop"
+    set_stdin(monkeypatch, _b64(ps_diff).encode("ascii"))
+    assert cli.main(["patch", "a.py", "--sha256", SHA, "--stdin-b64", "--unified"]) == 0
+    assert fake.calls[-1]["params"]["edits"] == [
+        {"old_text": "alpha\nbeta\n", "new_text": "alpha\ngamma\n"},
+        {"old_text": "keep\ndrop\n", "new_text": "keep\n"},
+    ]
+
+    # --edits-file with diff -u headers and pure insertion with context.
+    diff_file = tmp_path / "change.patch"
+    diff_file.write_bytes(
+        b"\xef\xbb\xbf"
+        b"--- a.py\t2026-01-01\r\n"
+        b"+++ a.py\t2026-01-02\r\n"
+        b"@@ -1,2 +1,4 @@\r\n"
+        b" header\r\n"
+        b"+inserted1\r\n"
+        b"+\r\n"
+        b" footer\r\n"
+    )
+    assert (
+        cli.main(
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--edits-file",
+                str(diff_file),
+                "--unified",
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"]["edits"] == [
+        {
+            "old_text": "header\nfooter\n",
+            "new_text": "header\ninserted1\n\nfooter\n",
+        }
+    ]
+
+    # --edits-b64 with context/removed/added lines containing --- / +++ / @@ and pure deletion.
+    tricky_diff = (
+        "@@ -1,6 +1,5 @@\n"
+        " ---\n"
+        " +++\n"
+        " @@ -1,2 +1,2 @@\n"
+        "--- old banner\n"
+        "+++ new banner\n"
+        "-@@ old marker\n"
+        "+@@ new marker\n"
+        "-removed line\n"
+    )
+    assert (
+        cli.main(
+            [
+                "patch",
+                "a.py",
+                "--sha256",
+                SHA,
+                "--edits-b64",
+                _b64(tricky_diff),
+                "--unified",
+            ]
+        )
+        == 0
+    )
+    assert fake.calls[-1]["params"]["edits"] == [
+        {
+            "old_text": (
+                "---\n"
+                "+++\n"
+                "@@ -1,2 +1,2 @@\n"
+                "-- old banner\n"
+                "@@ old marker\n"
+                "removed line\n"
+            ),
+            "new_text": (
+                "---\n"
+                "+++\n"
+                "@@ -1,2 +1,2 @@\n"
+                "++ new banner\n"
+                "@@ new marker\n"
+            ),
+        }
+    ]
+
+    # `\ No newline at end of file` on removed line, added line, both, and context line.
+    for diff_text, expected_old, expected_new in (
+        (
+            "@@ -1,2 +1,2 @@\n line1\n-old_end\n\\ No newline at end of file\n+new_end\n",
+            "line1\nold_end",
+            "line1\nnew_end\n",
+        ),
+        (
+            "@@ -1,2 +1,2 @@\n line1\n-old_end\n+new_end\n\\ No newline at end of file\n",
+            "line1\nold_end\n",
+            "line1\nnew_end",
+        ),
+        (
+            "@@ -1,2 +1,2 @@\n line1\n-old_end\n\\ No newline at end of file\n+new_end\n\\ No newline at end of file\n",
+            "line1\nold_end",
+            "line1\nnew_end",
+        ),
+        (
+            "@@ -1,2 +1,2 @@\n-old1\n+new1\n tail_no_nl\n\\ No newline at end of file\n",
+            "old1\ntail_no_nl",
+            "new1\ntail_no_nl",
+        ),
+    ):
+        assert (
+            cli.main(
+                [
+                    "patch",
+                    "a.py",
+                    "--sha256",
+                    SHA,
+                    "--edits-b64",
+                    _b64(diff_text),
+                    "--unified",
+                ]
+            )
+            == 0
+        )
+        assert fake.calls[-1]["params"]["edits"] == [
+            {"old_text": expected_old, "new_text": expected_new}
+        ]
+    capsys.readouterr()
+
+    # Rejections: invalid unified diffs and invalid flag combinations.
+    calls_before = len(fake.calls)
+    for bad_diff, expected_msg in (
+        ("", "Unified diff contains no @@ hunks"),
+        ("\n\n", "Unified diff contains no @@ hunks"),
+        (
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n",
+            "Unified diff contains no @@ hunks",
+        ),
+        (
+            "@@ -0,0 +1,2 @@\n+added1\n+added2\n",
+            "Unified diff hunk 1 has no context or removed lines (old_text cannot be empty)",
+        ),
+        (
+            "@@\n a\n-b\n+c\n@@\n+only_added\n",
+            "Unified diff hunk 2 has no context or removed lines (old_text cannot be empty)",
+        ),
+        (
+            (
+                "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+b\n"
+                "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-c\n+d\n"
+            ),
+            "Unified diff must target a single file",
+        ),
+        (
+            (
+                "diff --git a/a.py b/a.py\nold mode 100644\nnew mode 100755\n"
+                "diff --git a/b.py b/b.py\n@@ -1 +1 @@\n-c\n+d\n"
+            ),
+            "Unified diff must target a single file",
+        ),
+        ("random text\n@@\n-a\n+b\n", "Unexpected line before first @@ hunk"),
+        ("@@\n a\n\n-b\n+c\n", "Unexpected empty line in unified diff hunk 1"),
+        ("@@\n a\ngarbage\n-b\n+c\n", "Invalid line in unified diff hunk 1"),
+        ("@@\n\\ No newline at end of file\n-a\n+b\n", "Unexpected no-newline marker"),
+        (
+            "@@\n-a\n\\ No newline at end of file\n\\ No newline at end of file\n+b\n",
+            "Unexpected no-newline marker",
+        ),
+        ("@@ -1,2 +1,2\n-a\n+b\n", "Unexpected line before first @@ hunk"),
+        # Truncated standard hunk must not silently delete lines.
+        ("@@ -1 +1 @@\n-old\n", "line count mismatch"),
+        # Extra lines beyond declared hunk count must be rejected.
+        ("@@ -1 +1 @@\n-old\n+new\n extra\n", "exceeds declared line count"),
+        # Concatenated diff -u targeting two files (without diff --git) must be rejected.
+        (
+            (
+                "--- a/f1.py\n+++ b/f1.py\n@@ -1 +1 @@\n-a\n+b\n"
+                "--- a/f2.py\n+++ b/f2.py\n@@ -1 +1 @@\n-c\n+d\n"
+            ),
+            "Unified diff must target a single file",
+        ),
+        # Duplicate --- header in preamble must be rejected.
+        (
+            "--- a/f1.py\n--- a/f2.py\n+++ b/f2.py\n@@ -1 +1 @@\n-a\n+b\n",
+            "Unified diff must target a single file",
+        ),
+        # Strict validation of backslash marker: arbitrary \junk must not strip newline.
+        ("@@ -1 +1 @@\n-old\n+new\n\\junk\n", "Invalid line in unified diff hunk 1"),
+        # Malformed numeric hunk header must not silently degrade to bare @@.
+        ("@@ -1,abc +1,1 @@\n-a\n+b\n", "Unexpected line before first @@ hunk"),
+    ):
+        assert (
+            cli.main(
+                [
+                    "patch",
+                    "a.py",
+                    "--sha256",
+                    SHA,
+                    "--edits-b64",
+                    _b64(bad_diff),
+                    "--unified",
+                ]
+            )
+            == 1
+        )
+        err = capsys.readouterr().err
+        assert "ERROR [INVALID_ARGUMENT]" in err and expected_msg in err
+
+    # Reject combining --unified with --old, --old-b64, --new, --new-b64, or --delete.
+    for bad_combo in (
+        ["patch", "a.py", "--sha256", SHA, "--old", "a", "--new", "b", "--unified"],
+        ["patch", "a.py", "--sha256", SHA, "--old", "a", "--delete", "--unified"],
+        ["patch", "a.py", "--sha256", SHA, "--old", "a", "--unified"],
+        [
+            "patch",
+            "a.py",
+            "--sha256",
+            SHA,
+            "--old-b64",
+            _b64("a"),
+            "--new-b64",
+            _b64("b"),
+            "--unified",
+        ],
+        [
+            "patch",
+            "a.py",
+            "--sha256",
+            SHA,
+            "--old-b64",
+            _b64("a"),
+            "--delete",
+            "--unified",
+        ],
+        ["patch", "a.py", "--sha256", SHA, "--stdin", "--unified", "--new", "b"],
+        [
+            "patch",
+            "a.py",
+            "--sha256",
+            SHA,
+            "--stdin",
+            "--unified",
+            "--new-b64",
+            _b64("b"),
+        ],
+        ["patch", "a.py", "--sha256", SHA, "--stdin", "--unified", "--delete"],
+    ):
+        set_stdin(monkeypatch, b"@@\n-a\n+b\n")
+        assert cli.main(bad_combo) == 1
+        err = capsys.readouterr().err
+        assert "ERROR [INVALID_ARGUMENT]" in err and "--unified cannot be combined" in err
+    assert len(fake.calls) == calls_before
+
+
+def test_sudo_cli_stderr_notices_in_text_and_json_modes(monkeypatch, capsys):
+    sudo_ok = {
+        "stdout": "uid=0(root)\n",
+        "stderr": "",
+        "exit_code": 0,
+        "process_state": "exited",
+        "duration_ms": 12,
+        "timed_out": False,
+    }
+    recorded_calls: list[dict[str, object]] = []
+
+    def fake_request(action, params=None, *, project_dir=None, start=True, on_event=None):
+        recorded_calls.append(
+            {
+                "action": action,
+                "params": params,
+                "project_dir": project_dir,
+                "start": start,
+                "on_event": on_event,
+            }
+        )
+        if on_event is not None:
+            on_event({"event": "sudo_approval_waiting", "timeout_seconds": 120})
+            on_event({"event": "sudo_approved"})
+        return dict(sudo_ok)
+
+    monkeypatch.setattr(cli, "request", fake_request)
+
+    # Text mode passes on_event and prints both notices to stderr while keeping stdout clean.
+    assert cli.main(["sudo", "--", "/usr/bin/id"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "uid=0(root)\n"
+    assert captured.err.splitlines() == [
+        "[ghosthand] waiting for Windows sudo approval (timeout 120s)...",
+        "[ghosthand] sudo approved; running remote command...",
+    ]
+    assert recorded_calls[-1]["on_event"] is not None
+    call_params = recorded_calls[-1]["params"]
+    assert isinstance(call_params, dict) and "on_event" not in call_params
+
+    # --json mode MUST NOT pass on_event and emits zero stderr notices on success.
+    assert cli.main(["sudo", "--json", "--", "/usr/bin/id"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == sudo_ok
+    assert captured.err == ""
+    assert recorded_calls[-1]["on_event"] is None
+
+    # --json mode on APPROVAL_CANCELLED keeps stderr 100% pure JSON.
+    def fake_cancelled(action, params=None, *, project_dir=None, start=True, on_event=None):
+        recorded_calls.append({"action": action, "params": params, "on_event": on_event})
+        if on_event is not None:
+            on_event({"event": "sudo_approval_waiting", "timeout_seconds": 120})
+        raise ClientError(
+            "APPROVAL_CANCELLED",
+            "User cancelled sudo approval",
+            {"process_state": "not_started"},
+        )
+
+    monkeypatch.setattr(cli, "request", fake_cancelled)
+
+    assert cli.main(["sudo", "--json", "--", "/usr/bin/id"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert recorded_calls[-1]["on_event"] is None
+    err_json = json.loads(captured.err)
+    assert err_json["error_code"] == "APPROVAL_CANCELLED"
+    assert err_json["details"]["process_state"] == "not_started"
+
+    # Text mode on APPROVAL_CANCELLED prints only waiting notice + formatted error (no approved notice).
+    assert cli.main(["sudo", "--", "/usr/bin/id"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[ghosthand] waiting for Windows sudo approval (timeout 120s)..." in captured.err
+    assert "sudo approved" not in captured.err
+    assert "ERROR [APPROVAL_CANCELLED]: User cancelled sudo approval" in captured.err
+
+
+def test_sudo_cli_event_notice_flushes_and_handles_timeout_variants(monkeypatch):
+    ops: list[tuple[str, str]] = []
+
+    class SpyErr:
+        def write(self, text: str) -> int:
+            ops.append(("write", text))
+            return len(text)
+
+        def flush(self) -> None:
+            ops.append(("flush", ""))
+
+    monkeypatch.setattr(sys, "stderr", SpyErr())
+    cli._print_sudo_event({"event": "sudo_approval_waiting", "timeout_seconds": 90})
+    cli._print_sudo_event({"event": "sudo_approval_waiting", "timeout_seconds": True})
+    cli._print_sudo_event({"event": "sudo_approval_waiting", "timeout_seconds": 0})
+    cli._print_sudo_event({"event": "sudo_approval_waiting"})
+    cli._print_sudo_event({"event": "sudo_approved"})
+    cli._print_sudo_event({"event": "unknown_future_event"})
+
+    written = "".join(text for kind, text in ops if kind == "write").splitlines()
+    assert written == [
+        "[ghosthand] waiting for Windows sudo approval (timeout 90s)...",
+        "[ghosthand] waiting for Windows sudo approval...",
+        "[ghosthand] waiting for Windows sudo approval...",
+        "[ghosthand] waiting for Windows sudo approval...",
+        "[ghosthand] sudo approved; running remote command...",
+    ]
+    assert sum(1 for kind, _ in ops if kind == "flush") == 5

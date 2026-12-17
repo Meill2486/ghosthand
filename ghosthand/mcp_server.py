@@ -118,6 +118,10 @@ class GhosthandMCP(FastMCP):
                 raise ValidationError.from_exception_data(
                     name, [{"type": "list_type", "loc": ("edits",), "input": None}]
                 )
+            if name == "ssh_search" and isinstance(arguments.get("paths"), str):
+                raise ValidationError.from_exception_data(
+                    name, [{"type": "list_type", "loc": ("paths",), "input": None}]
+                )
             if name == "ssh_exec" and isinstance(
                 arguments.get("max_output_chars"), str
             ):

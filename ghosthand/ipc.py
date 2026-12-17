@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import IO, Any
 
@@ -181,31 +182,54 @@ def _start_daemon() -> tuple[socket.socket, str]:
     )
 
 
-def _exchange(sock: socket.socket, token: str, message: dict[str, Any]) -> Any:
-    try:
-        with sock:
-            # No client read timeout: the daemon enforces exec timeouts and the sudo approval window.
+def _exchange(
+    sock: socket.socket,
+    token: str,
+    message: dict[str, Any],
+    *,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> Any:
+    payload: dict[str, Any] = {**message, "token": token}
+    if on_event is not None:
+        payload["events"] = True
+    with sock:
+        # No client read timeout: the daemon enforces exec timeouts and the sudo approval window.
+        try:
             sock.settimeout(None)
-            data = json.dumps({**message, "token": token}, ensure_ascii=False)
+            data = json.dumps(payload, ensure_ascii=False)
             sock.sendall(data.encode("utf-8") + b"\n")
-            with sock.makefile("rb") as stream:
-                line = stream.readline()
-    except OSError as exc:
-        raise ClientError(
-            "DAEMON_CONNECTION_LOST",
-            "Lost connection to the daemon; check remote state before retrying",
-        ) from exc
-    if not line:
-        raise ClientError(
-            "DAEMON_CONNECTION_LOST",
-            "Lost connection to the daemon; check remote state before retrying",
-        )
-    try:
-        response = json.loads(line)
-    except ValueError:
-        response = None
-    if not isinstance(response, dict):
-        raise ClientError("DAEMON_ERROR", "Daemon returned an invalid response")
+        except OSError as exc:
+            raise ClientError(
+                "DAEMON_CONNECTION_LOST",
+                "Lost connection to the daemon; check remote state before retrying",
+            ) from exc
+        with sock.makefile("rb") as stream:
+            while True:
+                try:
+                    line = stream.readline()
+                except OSError as exc:
+                    raise ClientError(
+                        "DAEMON_CONNECTION_LOST",
+                        "Lost connection to the daemon; check remote state before retrying",
+                    ) from exc
+                if not line:
+                    raise ClientError(
+                        "DAEMON_CONNECTION_LOST",
+                        "Lost connection to the daemon; check remote state before retrying",
+                    )
+                try:
+                    response = json.loads(line)
+                except ValueError:
+                    response = None
+                if not isinstance(response, dict):
+                    raise ClientError(
+                        "DAEMON_ERROR", "Daemon returned an invalid response"
+                    )
+                if "ok" not in response and isinstance(response.get("event"), str):
+                    if on_event is not None:
+                        on_event(response)
+                    continue
+                break
     if response.get("ok") is True:
         return response.get("result")
     error = response.get("error")
@@ -224,14 +248,17 @@ def request(
     *,
     project_dir: Path | None = None,
     start: bool = True,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> Any:
     """Send one request to the local daemon, starting it in the background first when allowed."""
     message: dict[str, Any] = {"action": action, "params": params or {}}
     if project_dir is not None:
         message["project_dir"] = str(project_dir)
+    if on_event is not None:
+        message["events"] = True
     connected = _connect_running()
     if connected is None:
         if not start:
             raise ClientError("DAEMON_NOT_RUNNING", "Ghosthand daemon is not running")
         connected = _start_daemon()
-    return _exchange(*connected, message)
+    return _exchange(*connected, message, on_event=on_event)
