@@ -17,10 +17,11 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
-from .ipc import ClientError, request
+from .ipc import ClientError, daemon_running, output_cache_dir, request
 
+_DEFAULT_REQUEST = request
 _B64_WS = str.maketrans("", "", " \t\r\n")
 _TARGET_ERROR_CODES = frozenset(
     {"CONNECTION_FAILED", "AUTH_FAILED", "HOST_KEY_FAILED", "TIMEOUT"}
@@ -1141,16 +1142,68 @@ def _cmd_sudo(args: argparse.Namespace) -> int:
     return _exit_code(result)
 
 
+def _read_output_locally(args: argparse.Namespace) -> dict[str, Any]:
+    """Read a persisted output page directly from disk when no background daemon is running."""
+    import warnings
+    from uuid import uuid4
+
+    with warnings.catch_warnings():
+        # Suppress third-party import-time warnings (e.g. asyncssh CryptographyDeprecationWarning)
+        # so CLI stderr stays clean and --json error payloads remain valid JSON.
+        warnings.filterwarnings("ignore", module=r"^asyncssh(\.|$)")
+        from .errors import GhosthandError
+        from .exec_output import OUTPUT_PAGE_CHARS, OutputCache
+        from .settings import Settings, find_project_dir
+
+    details: dict[str, Any] = {
+        "request_id": uuid4().hex[:12],
+        "target": None,
+        "output_id": args.output_id,
+    }
+    stream: Literal["stdout", "stderr"]
+    if args.stream == "stdout":
+        stream = "stdout"
+    elif args.stream == "stderr":
+        stream = "stderr"
+    else:
+        raise ClientError(
+            "INVALID_ARGUMENT",
+            "stream must be stdout or stderr",
+            {**details, "fields": ["stream"]},
+        )
+    try:
+        project_root = find_project_dir(_project_dir(args))
+        cfg = Settings.from_env(project_root, process_env=False)
+        details["target"] = cfg.target
+        cache = OutputCache(storage_dir=output_cache_dir(project_root))
+        page = cache.page(
+            args.output_id,
+            stream=stream,
+            offset=0 if args.offset is None else args.offset,
+            length=OUTPUT_PAGE_CHARS if args.length is None else args.length,
+            limit=cfg.output_limit,
+            omitted_only=bool(args.omitted_only),
+        )
+    except GhosthandError as exc:
+        raise ClientError(
+            exc.error_code, str(exc), {**details, **exc.details}
+        ) from exc
+    return {**details, **page}
+
+
 def _cmd_output(args: argparse.Namespace) -> int:
-    result = _call(
-        args,
-        "output",
-        output_id=args.output_id,
-        stream=args.stream,
-        offset=args.offset,
-        length=args.length,
-        omitted_only=args.omitted_only,
-    )
+    if request is _DEFAULT_REQUEST and not daemon_running():
+        result = _read_output_locally(args)
+    else:
+        result = _call(
+            args,
+            "output",
+            output_id=args.output_id,
+            stream=args.stream,
+            offset=args.offset,
+            length=args.length,
+            omitted_only=args.omitted_only,
+        )
     if _wants_json(args):
         _print_json(result)
         return 0

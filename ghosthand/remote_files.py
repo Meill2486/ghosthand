@@ -1025,6 +1025,37 @@ class _NormalizedReadSpec(NamedTuple):
 _READ_SPEC_KEYS = frozenset({"path", "start_line", "end_line"})
 
 
+def _align_batch_slice(
+    content: str,
+    budget: int,
+    *,
+    allow_partial_first_line: bool,
+) -> str:
+    """Slice content to fit within budget on a complete line boundary.
+
+    Drops an incomplete trailing line (including a split CRLF pair) unless the
+    first line alone exceeds budget: when allow_partial_first_line is True,
+    falls back to character slicing so the batch still makes forward progress;
+    otherwise returns "" so subsequent files are cleanly skipped.
+    """
+    raw = content[:budget]
+    if not raw:
+        return ""
+    split_crlf = (
+        len(content) > budget
+        and raw.endswith("\r")
+        and content[budget : budget + 1] == "\n"
+    )
+    if raw.endswith(("\n", "\r")) and not split_crlf:
+        return raw
+    lines = list(io.StringIO(raw, newline=""))
+    if len(lines) > 1:
+        return "".join(lines[:-1])
+    if allow_partial_first_line:
+        return raw[:-1] if split_crlf and len(raw) > 1 else raw
+    return ""
+
+
 async def read_files(
     project: ProjectContext,
     details: dict[str, Any],
@@ -1134,8 +1165,9 @@ async def read_files(
                     f"File size ({attrs.size} bytes) exceeds the 32 MiB read limit; use --tail-lines/--tail-bytes or exec with head/tail/sed",
                 )
             async with sftp.open(current_path, "rb") as file:
+                # Read one lookahead char past total_budget so split CRLF boundaries at total_budget are detectable.
                 data = await _read_file_range(
-                    file, spec.start_line, spec.end_line, total_budget
+                    file, spec.start_line, spec.end_line, total_budget + 1
                 )
             return {
                 "ok": True,
@@ -1226,19 +1258,25 @@ async def read_files(
                     content_truncated = True
                     budget_exhausted = True
                     end_line = None
-                elif len(content) > remaining_budget:
-                    content = content[:remaining_budget]
-                    used_chars += len(content)
+                elif len(content) > remaining_budget or content_truncated:
+                    kept = _align_batch_slice(
+                        content,
+                        remaining_budget,
+                        allow_partial_first_line=(used_chars == 0),
+                    )
+                    content = kept
+                    used_chars += len(kept)
                     remaining_budget = 0
                     content_truncated = True
                     budget_exhausted = True
-                    kept_lines = sum(1 for _ in io.StringIO(content, newline=""))
-                    end_line = start_line + kept_lines - 1
+                    if kept:
+                        kept_lines = sum(1 for _ in io.StringIO(kept, newline=""))
+                        end_line = start_line + kept_lines - 1
+                    else:
+                        end_line = None
                 else:
                     used_chars += len(content)
                     remaining_budget -= len(content)
-                    if content_truncated and remaining_budget <= 0:
-                        budget_exhausted = True
             item_out: dict[str, Any] = {
                 "ok": True,
                 "path": entry["path"],

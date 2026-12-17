@@ -327,13 +327,13 @@ async def test_read_files_shared_budget_and_end_line_recalculation(
     project, _, _, sftp = remote
     project.settings = replace(project.settings, output_limit=150)
 
-    # f1: 70 chars (fits fully); f2: starts at line 5, trimmed in middle of line 6;
+    # f1: 70 chars (fits fully); f2: starts at line 5, only line 5 fits cleanly within remaining 30 chars;
     # f3: non-empty, skipped due to exhausted budget (keeps sha256/total_lines/eol);
     # f4: empty file, stays non-truncated even when budget is 0.
     f1_bytes = ("a" * 69 + "\n").encode()  # 70 chars
     f2_lines = [f"skip-{i}\n" for i in range(1, 5)] + [
         "line5-text-1234567890\n",  # 22 chars (total used = 92)
-        "line6-text-1234567890\n",  # 22 chars -> only 8 chars remain for budget=100!
+        "line6-text-1234567890\n",  # 22 chars -> only 8 chars remain for budget=100, rolled back to line 5!
         "line7-tail\n",
     ]
     f2_bytes = "".join(f2_lines).encode()
@@ -362,7 +362,7 @@ async def test_read_files_shared_budget_and_end_line_recalculation(
         max_chars=100,
     )
     assert result["max_chars"] == 100
-    assert result["total_chars"] == 100
+    assert result["total_chars"] == 92
     assert result["truncated"] is True
     assert result["succeeded"] == 4
     assert result["failed"] == 0
@@ -373,12 +373,12 @@ async def test_read_files_shared_budget_and_end_line_recalculation(
     assert "budget_exhausted" not in r1
     assert r1["end_line"] == 1
 
-    assert r2["content"] == "line5-text-1234567890\nline6-te"
-    assert len(r2["content"]) == 30
+    assert r2["content"] == "line5-text-1234567890\n"
+    assert len(r2["content"]) == 22
     assert r2["content_truncated"] is True
     assert r2["budget_exhausted"] is True
     assert r2["start_line"] == 5
-    assert r2["end_line"] == 6
+    assert r2["end_line"] == 5
     assert r2["total_lines"] == 7
     assert r2["sha256"] == sha256(f2_bytes).hexdigest()
 
@@ -857,8 +857,11 @@ async def test_batch_read_first_file_pretruncation_marks_budget_exhausted_and_cl
     assert first["content_truncated"] is True
     assert first["budget_exhausted"] is True
     assert len(first["content"]) == 100
+    assert first["end_line"] == 1
+    assert res["total_chars"] == 100
     assert second["ok"] is True
     assert second["content"] == ""
+    assert second["end_line"] is None
     assert second["budget_exhausted"] is True
     assert second["sha256"] == sha256(b"second\n").hexdigest()
 
@@ -868,3 +871,201 @@ async def test_batch_read_first_file_pretruncation_marks_budget_exhausted_and_cl
     out = capsys.readouterr().out
     assert "raise --max-chars or read individually with ghosthand read long.txt --start-line 1" in out
     assert "skip with --start-line" not in out
+
+
+async def test_batch_read_first_file_multiline_pretruncation_aligns_to_line_boundary(
+    remote, remote_root, binary_reader, monkeypatch, capsys
+):
+    project, _, _, sftp = remote
+    # Lines 1..18 are 19 chars each except line 18 is 22 chars -> 17*19 + 22 = 345 chars.
+    # Line 19 straddles max_chars=350 right after "Limit".
+    lines_1_to_18 = [f"Option{i:02d}=value0000\n" for i in range(1, 18)] + [
+        "Option18=value0000123\n"
+    ]
+    assert sum(len(line) for line in lines_1_to_18) == 345
+    all_lines = lines_1_to_18 + [
+        "LimitNOFILE=65536\n",
+        "Restart=always\n",
+        "RestartSec=5\n",
+        "User=app\n",
+    ]
+    service_bytes = "".join(all_lines).encode()
+    other_bytes = b"key=value\n"
+
+    _mount_files(
+        sftp,
+        remote_root,
+        {
+            f"{remote_root}/app.service": service_bytes,
+            f"{remote_root}/other.conf": other_bytes,
+        },
+        binary_reader,
+    )
+
+    res = await project.ssh_read_files(
+        [{"path": "app.service"}, {"path": "other.conf"}],
+        max_chars=350,
+    )
+    assert res["total_chars"] == 345
+    assert res["truncated"] is True
+    first, second = res["files"]
+    assert first["content"] == "".join(lines_1_to_18)
+    assert "Limit" not in first["content"]
+    assert first["content_truncated"] is True
+    assert first["budget_exhausted"] is True
+    assert first["start_line"] == 1
+    assert first["end_line"] == 18
+    assert first["total_lines"] == 22
+    assert first["sha256"] == sha256(service_bytes).hexdigest()
+
+    assert second["content"] == ""
+    assert second["content_truncated"] is True
+    assert second["budget_exhausted"] is True
+    assert second["end_line"] is None
+    assert second["sha256"] == sha256(other_bytes).hexdigest()
+
+    monkeypatch.setattr(cli, "_call", lambda _args, _action, **_params: res)
+    rc = cli.main(["read", "app.service", "other.conf", "--max-chars", "350"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "lines=1-18 (truncated) total_lines=22" in out
+    assert "ghosthand read app.service --start-line 19" in out
+    assert "ghosthand read other.conf --start-line 1" in out
+
+
+async def test_batch_read_subsequent_file_first_line_exceeds_leftover_is_skipped(
+    remote, remote_root, binary_reader, monkeypatch, capsys
+):
+    project, _, _, sftp = remote
+    f1_bytes = ("a" * 79 + "\n").encode()  # 80 chars -> leaves 20 chars in budget=100
+    f2_bytes = b"first-line-longer-than-twenty-chars-here\nsecond\n"
+    f3_bytes = b"tiny\n"
+
+    _mount_files(
+        sftp,
+        remote_root,
+        {
+            f"{remote_root}/f1.txt": f1_bytes,
+            f"{remote_root}/f2.txt": f2_bytes,
+            f"{remote_root}/f3.txt": f3_bytes,
+        },
+        binary_reader,
+    )
+
+    res = await project.ssh_read_files(
+        [{"path": "f1.txt"}, {"path": "f2.txt"}, {"path": "f3.txt"}],
+        max_chars=100,
+    )
+    assert res["total_chars"] == 80
+    assert res["truncated"] is True
+    r1, r2, r3 = res["files"]
+    assert r1["content"] == "a" * 79 + "\n"
+    assert r1["content_truncated"] is False
+    assert "budget_exhausted" not in r1
+
+    assert r2["content"] == ""
+    assert r2["content_truncated"] is True
+    assert r2["budget_exhausted"] is True
+    assert r2["end_line"] is None
+    assert r2["total_lines"] == 2
+    assert r2["eol"] == "lf"
+    assert r2["sha256"] == sha256(f2_bytes).hexdigest()
+
+    # Remaining budget was zeroed so f3 does not grab leftover crumbs out of order.
+    assert r3["content"] == ""
+    assert r3["content_truncated"] is True
+    assert r3["budget_exhausted"] is True
+    assert r3["end_line"] is None
+    assert r3["sha256"] == sha256(f3_bytes).hexdigest()
+
+    monkeypatch.setattr(cli, "_call", lambda _args, _action, **_params: res)
+    rc = cli.main(["read", "f1.txt", "f2.txt", "f3.txt", "--max-chars", "100"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[content skipped: batch character budget exhausted; read individually with ghosthand read f2.txt --start-line 1]" in out
+
+
+async def test_batch_read_crlf_split_boundary_rolls_back_cleanly(
+    remote, remote_root, binary_reader, monkeypatch, capsys
+):
+    project, _, _, sftp = remote
+    # Case 1: First file CRLF where max_chars=100 lands right between \r (idx 99) and \n (idx 100).
+    crlf_first = ("a" * 48 + "\r\n" + "b" * 49 + "\r\n" + "c\r\n").encode()
+    assert len(crlf_first) == 104
+    assert crlf_first[99:101] == b"\r\n"
+
+    # Case 2: Second file CRLF where remaining budget (40 chars) lands right between \r and \n.
+    prefix_file = ("p" * 59 + "\n").encode()  # 60 chars -> 40 chars left in max_chars=100
+    crlf_second = ("x" * 18 + "\r\n" + "y" * 19 + "\r\n" + "z\r\n").encode()
+    assert crlf_second[39:41] == b"\r\n"
+
+    # Case 3: Single oversized CRLF first line where max_chars=100 lands between \r and \n.
+    crlf_single = ("z" * 99 + "\r\n").encode()
+    assert crlf_single[99:101] == b"\r\n"
+
+    tail_file = b"tail\n"
+
+    _mount_files(
+        sftp,
+        remote_root,
+        {
+            f"{remote_root}/first_crlf.txt": crlf_first,
+            f"{remote_root}/prefix.txt": prefix_file,
+            f"{remote_root}/second_crlf.txt": crlf_second,
+            f"{remote_root}/single_crlf.txt": crlf_single,
+            f"{remote_root}/tail.txt": tail_file,
+        },
+        binary_reader,
+    )
+
+    res1 = await project.ssh_read_files(
+        [{"path": "first_crlf.txt"}, {"path": "tail.txt"}],
+        max_chars=100,
+    )
+    f1, f1_tail = res1["files"]
+    assert f1["content"] == "a" * 48 + "\r\n"
+    assert not f1["content"].endswith("\r")
+    assert f1["end_line"] == 1
+    assert f1["eol"] == "crlf"
+    assert f1["content_truncated"] is True
+    assert f1["budget_exhausted"] is True
+    assert res1["total_chars"] == 50
+    assert f1_tail["content"] == ""
+    assert f1_tail["budget_exhausted"] is True
+    assert f1_tail["sha256"] == sha256(tail_file).hexdigest()
+
+    monkeypatch.setattr(cli, "_call", lambda _args, _action, **_params: res1)
+    assert cli.main(["read", "first_crlf.txt", "tail.txt", "--max-chars", "100"]) == 0
+    assert "ghosthand read first_crlf.txt --start-line 2" in capsys.readouterr().out
+
+    res2 = await project.ssh_read_files(
+        [{"path": "prefix.txt"}, {"path": "second_crlf.txt"}, {"path": "tail.txt"}],
+        max_chars=100,
+    )
+    _, f2, f2_tail = res2["files"]
+    assert f2["content"] == "x" * 18 + "\r\n"
+    assert not f2["content"].endswith("\r")
+    assert f2["end_line"] == 1
+    assert f2["eol"] == "crlf"
+    assert f2["content_truncated"] is True
+    assert f2["budget_exhausted"] is True
+    assert res2["total_chars"] == 80
+    assert f2_tail["content"] == ""
+    assert f2_tail["budget_exhausted"] is True
+    assert f2_tail["sha256"] == sha256(tail_file).hexdigest()
+
+    res3 = await project.ssh_read_files(
+        [{"path": "single_crlf.txt"}, {"path": "tail.txt"}],
+        max_chars=100,
+    )
+    f3, _ = res3["files"]
+    assert f3["content"] == "z" * 99
+    assert not f3["content"].endswith("\r")
+    assert f3["end_line"] == 1
+    assert f3["content_truncated"] is True
+    assert f3["budget_exhausted"] is True
+    assert res3["total_chars"] == 99
+
+    monkeypatch.setattr(cli, "_call", lambda _args, _action, **_params: res3)
+    assert cli.main(["read", "single_crlf.txt", "tail.txt", "--max-chars", "100"]) == 0
+    assert "ghosthand read single_crlf.txt --start-line 1" in capsys.readouterr().out

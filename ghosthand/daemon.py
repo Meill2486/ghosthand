@@ -7,7 +7,6 @@ only from the user-level config.toml, never from CLI flags, caller env vars, or 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
 import json
 import math
@@ -28,6 +27,8 @@ from .exec_output import OUTPUT_PAGE_CHARS
 from .ipc import (
     LOCK_FILE,
     STATE_FILE,
+    canonical_path,
+    output_cache_dir,
     read_state,
     release_lock,
     state_dir,
@@ -190,15 +191,6 @@ _LOCK_RETRY_ATTEMPTS = 13
 _LOCK_RETRY_INTERVAL = 0.02
 
 
-def _canonical(path: Path) -> str:
-    return os.path.normcase(str(path.resolve()))
-
-
-def _output_cache_dir(project_root: Path) -> Path:
-    scope = hashlib.sha256(_canonical(project_root).encode("utf-8")).hexdigest()[:16]
-    return state_dir() / "outputs" / scope
-
-
 @dataclass(frozen=True)
 class UserConfig:
     """Trusted user-level daemon policy; sudo_projects holds canonical (resolved, normcased) paths."""
@@ -208,7 +200,7 @@ class UserConfig:
     idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT
 
     def sudo_allowed(self, project_dir: Path) -> bool:
-        return self.enable_sudo or _canonical(project_dir) in self.sudo_projects
+        return self.enable_sudo or canonical_path(project_dir) in self.sudo_projects
 
 
 def load_user_config(path: Path) -> UserConfig:
@@ -259,7 +251,9 @@ def load_user_config(path: Path) -> UserConfig:
         )
     return UserConfig(
         enable_sudo=enable,
-        sudo_projects=frozenset(_canonical(Path(item).expanduser()) for item in projects),
+        sudo_projects=frozenset(
+            canonical_path(Path(item).expanduser()) for item in projects
+        ),
         idle_timeout_seconds=idle,
     )
 
@@ -513,7 +507,7 @@ class Daemon:
                 project = SSHProject(
                     settings,
                     sudo_enabled=config.sudo_allowed(root),
-                    output_cache_dir=_output_cache_dir(root),
+                    output_cache_dir=output_cache_dir(root),
                 )
                 self.sessions[root] = ManagedSession(
                     project,

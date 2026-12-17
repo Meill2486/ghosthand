@@ -12,7 +12,7 @@
 - 大文件尾部模式（`--tail-lines N` 1..100000，反向扫描最多 4 MiB；或 `--tail-bytes N` 1..4 MiB）：两者互斥，且不可与 `--start-line`、`--end-line`、`-n` 或多路径批量读混用。通过文件偏移读取绕过 32 MiB 限制，采用容错 UTF-8 解码（自动跳过偏移边界处的截断续字节，仍拒绝 `BINARY_FILE`），返回 `mode=tail` 与 `sha256=none`（不可用于 `patch`）；受输出上限截断时优先保留最新末尾内容。
 - 多路径批量读取（`ghosthand read <path1> <path2> ... [--start-line N] [--end-line M] [-n] [--max-chars N]`，MCP `ssh_read_files(files, max_chars=None)`，其中 `files` 为 1–20 个 `{"path": "...", "start_line": 1, "end_line": null}` 对象，`max_chars >= 100` 且受 `SSH_MAX_OUTPUT_CHARS` 封顶）：
   - 单次请求按输入顺序整理结果（SSH 侧有界并发读取），每个成功条目均返回各自的全文件 `sha256`（适合多文件重构前一次性取锁）。
-  - 整批共享总字符预算：默认等于 `SSH_MAX_OUTPUT_CHARS`（默认 `12000`），可通过 `--max-chars` / `max_chars` 按次调整（下限 `100`，上限不超过 `SSH_MAX_OUTPUT_CHARS`）。
+  - 整批共享总字符预算：默认等于 `SSH_MAX_OUTPUT_CHARS`（默认 `12000`），可通过 `--max-chars` / `max_chars` 按次调整（下限 `100`，上限不超过 `SSH_MAX_OUTPUT_CHARS`）；命中预算截断时按行边界对齐（仅首行超出预算时回退按字符切分）。
   - 校验与容错边界：非法参数（空列表、超过 20 个文件、非法行号/`max_chars` 或静态路径格式错误）整批报 `INVALID_ARGUMENT` / `PATH_OUTSIDE_ROOT`；运行时单个路径报错（如 `PATH_NOT_FOUND`、`BINARY_FILE`、`PERMISSION_DENIED`）仅在该条目的 `ok=false` / `error_code` / `message` 与顶层 `failed` 中记录（MCP 顶层 `isError=false`；CLI 在 `stdout` 输出全部条目并在 `failed > 0` 时退出码 1），其余路径照常返回；总预算耗尽时，当前或后续条目会标记 `budget_exhausted=true` 并保留 `sha256` 元数据，可调高 `--max-chars` 或单独读取。
 
 ## 3. `search` 忽略规则与旧版工具兼容
@@ -29,7 +29,7 @@
   - 单流默认上限 `SSH_MAX_OUTPUT_CHARS=12000`（可按次传 `exec --max-output-chars N`，`N >= 100` 且不超过 `SSH_MAX_OUTPUT_CHARS`）。
   - `exec` 未截断且 `exit_code=0` 时保持纯原始 `stdout`；发生截断时在 `stdout` 首行之前打印 `[truncated ... output_id=...]` 并在底部打印 `[exit_code=...]`。`output` 与 `job status` 始终在正文前首行打印 `# ...` 分页/状态头（底部同步保留 `[...]`），防止宿主尾部截断丢失句柄或 `next_offset`。
   - 分页按行边界对齐（仅单行超预算时按字符切分）。用 `ghosthand output <output_id> [--stream stderr] --omitted-only [--length 8000]` 只读中间省略段，后续页传 `--offset <next_offset>` 直至 `next_offset=eof`。
-  - 单流最多缓存前 200,000 个去 ANSI、折叠 CR 且凭据脱敏后的字符。Daemon 模式下按规范化本地项目根目录隔离落盘于 `state_dir()/outputs/<project_hash>/<output_id>.json`（原子 `0600` 写入、8 条 FIFO 上限、1 小时 TTL），跨 Daemon 重启、`daemon reload`、空闲退出或 Windows Job Object 回收后仍可直接从本地磁盘分页读取，无需重开 SSH/WSL 连接。
+  - 单流最多缓存前 200,000 个去 ANSI、折叠 CR 且凭据脱敏后的字符。Daemon 模式下按规范化本地项目根目录隔离落盘于 `state_dir()/outputs/<project_hash>/<output_id>.json`（原子 `0600` 写入、8 条 FIFO 上限、1 小时 TTL），跨 Daemon 重启、`daemon reload`、空闲退出或 Windows Job Object 回收后仍可直接从本地磁盘分页读取，且无后台 Daemon 运行时 `ghosthand output` 直接在当前进程读取磁盘缓存，无需拉起 Daemon 或重开 SSH/WSL 连接。
 
 ## 5. `patch`、`write`、`pull`、`push` 精确字节与防覆盖细则
 - 原子写入共性：`write`、`patch`、`push` 均要求目标为常规文件、拒绝目标符号链接、通过同目录 `0600` 临时文件原子重命名提交，并在覆盖已有文件时尽力保留原 `uid`/`gid` 与权限（WSL `/mnt/*` DrvFs 上若文件系统不支持硬链接与 `RENAME_NOREPLACE`，`--create-only` 会安全报错 `ATOMIC_UNSUPPORTED` 而非覆盖）。`patch` 强制要求 `--sha256`；`write` 与 `push` 仅在显式传入 `--sha256` 或 `--create-only` 时启用防覆盖校验。

@@ -967,3 +967,293 @@ def test_cli_daemon_start_text_and_json(monkeypatch, capsys, tmp_path: Path):
     # Non-project subcommand still rejects -C.
     assert cli.main(["-C", str(tmp_path), "daemon", "start"]) == 1
     assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+
+
+def test_cli_output_reads_local_cache_directly_when_daemon_not_running(
+    tmp_path: Path, monkeypatch, capsys
+):
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("GHOSTHAND_STATE_DIR", str(state_dir))
+    for name in ("SSH_HOST", "SSH_USER", "REMOTE_PROJECT_ROOT", "SSH_MAX_OUTPUT_CHARS"):
+        monkeypatch.delenv(name, raising=False)
+
+    monkeypatch.setattr(
+        ipc,
+        "_spawn",
+        lambda: pytest.fail("cli output must not spawn a daemon when none is running"),
+    )
+
+    proj = tmp_path / "Proj"
+    sub = proj / "sub" / "nested"
+    sub.mkdir(parents=True)
+    (proj / ".ghosthand.env").write_text(
+        "SSH_HOST=file.example\nSSH_USER=dev\nREMOTE_PROJECT_ROOT=/srv/app\n"
+        "SSH_MAX_OUTPUT_CHARS=1200\n",
+        encoding="utf-8",
+    )
+
+    stdout_text = "".join(f"row-{i:04d}中文\n" for i in range(400))
+    stderr_text = "err-line-1\nerr-line-2\n"
+    cache = OutputCache(storage_dir=ipc.output_cache_dir(proj))
+    oid = cache.store(_make_streams(stdout_text, stderr_text, limit=1_200))
+    assert not ipc.daemon_running()
+
+    # 1. Text mode --omitted-only from project root without starting a daemon.
+    assert cli.main(["-C", str(proj), "output", oid, "--omitted-only"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    lines = captured.out.splitlines()
+    assert lines[0].startswith("# stream=stdout ")
+    assert "omitted_only=true" in lines[0]
+    assert lines[-1].startswith("[stream=stdout ")
+    assert not ipc.daemon_running()
+    assert not (state_dir / ipc.STATE_FILE).exists()
+
+    # 2. --json mode, --length clamping to SSH_MAX_OUTPUT_CHARS (1200), --offset, and --stream stderr.
+    assert (
+        cli.main(
+            [
+                "-C",
+                str(proj),
+                "output",
+                oid,
+                "--omitted-only",
+                "--length",
+                "5000",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    page1 = json.loads(capsys.readouterr().out)
+    assert page1["target"] == "dev@file.example:22"
+    assert page1["output_id"] == oid
+    assert isinstance(page1["request_id"], str) and len(page1["request_id"]) == 12
+    assert page1["stream"] == "stdout"
+    assert page1["omitted_only"] is True
+    assert len(page1["content"]) <= 1_200
+    assert page1["next_offset"] is not None
+
+    assert (
+        cli.main(
+            [
+                "-C",
+                str(proj),
+                "output",
+                oid,
+                "--omitted-only",
+                "--offset",
+                str(page1["next_offset"]),
+                "--length",
+                "400",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    page2 = json.loads(capsys.readouterr().out)
+    assert page2["offset"] == page1["next_offset"]
+    assert len(page2["content"]) <= 400
+
+    assert (
+        cli.main(
+            [
+                "-C",
+                str(proj),
+                "output",
+                oid,
+                "--stream",
+                "stderr",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    err_page = json.loads(capsys.readouterr().out)
+    assert err_page["stream"] == "stderr"
+    assert err_page["content"] == stderr_text
+    assert err_page["next_offset"] is None
+
+    # 3. Subdirectory upward search (-C <proj>/sub/nested and cwd=<proj>/sub/nested) resolves same cache dir.
+    assert cli.main(["-C", str(sub), "output", oid, "--stream", "stderr", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["content"] == stderr_text
+    monkeypatch.chdir(sub)
+    assert cli.main(["output", oid, "--stream", "stderr", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["content"] == stderr_text
+    if os.name == "nt":
+        assert ipc.output_cache_dir(Path(str(proj).lower())) == ipc.output_cache_dir(
+            Path(str(proj).upper())
+        )
+    assert not ipc.daemon_running()
+
+
+def test_cli_output_local_errors_never_spawn_daemon(
+    tmp_path: Path, monkeypatch, capsys
+):
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("GHOSTHAND_STATE_DIR", str(state_dir))
+    monkeypatch.setattr(
+        ipc,
+        "_spawn",
+        lambda: pytest.fail("local output error path must not spawn a daemon"),
+    )
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".ghosthand.env").write_text(
+        "WSL_DISTRO=*\nREMOTE_PROJECT_ROOT=/home/dev/app\n",
+        encoding="utf-8",
+    )
+
+    # 1. Missing and invalid output_id (text + JSON).
+    missing_oid = "a" * 32
+    assert cli.main(["-C", str(proj), "output", missing_oid]) == 1
+    assert "ERROR [OUTPUT_NOT_FOUND]" in capsys.readouterr().err
+
+    assert cli.main(["-C", str(proj), "output", "../not-hex", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    err_json = json.loads(captured.err)
+    assert err_json["error_code"] == "OUTPUT_NOT_FOUND"
+    assert err_json["details"]["target"] == "wsl:*"
+    assert err_json["details"]["output_id"] == "../not-hex"
+    assert len(err_json["details"]["request_id"]) == 12
+
+    # 2. Expired output_id unlinks cache file and returns OUTPUT_NOT_FOUND without spawning daemon.
+    clock = [10_000.0]
+    monkeypatch.setattr(exec_output.time, "time", lambda: clock[0])
+    cache = OutputCache(storage_dir=ipc.output_cache_dir(proj), ttl_seconds=3600.0)
+    expired_oid = cache.store(_make_streams("ephemeral\n"))
+    persisted = ipc.output_cache_dir(proj) / f"{expired_oid}.json"
+    assert persisted.is_file()
+    clock[0] = 13_601.0
+    assert cli.main(["-C", str(proj), "output", expired_oid, "--json"]) == 1
+    assert json.loads(capsys.readouterr().err)["error_code"] == "OUTPUT_NOT_FOUND"
+    assert not persisted.exists()
+
+    # 3. Invalid offset / length -> INVALID_ARGUMENT without spawning daemon.
+    clock[0] = 20_000.0
+    valid_oid = cache.store(_make_streams("ok\n"))
+    assert cli.main(["-C", str(proj), "output", valid_oid, "--offset=-1"]) == 1
+    assert "ERROR [INVALID_ARGUMENT]" in capsys.readouterr().err
+    assert (
+        cli.main(["-C", str(proj), "output", valid_oid, "--length", "0", "--json"]) == 1
+    )
+    bad_len = json.loads(capsys.readouterr().err)
+    assert bad_len["error_code"] == "INVALID_ARGUMENT"
+    assert bad_len["details"]["target"] == "wsl:*"
+    assert bad_len["details"]["output_id"] == valid_oid
+
+    # 4. Missing .ghosthand.env ignores caller process env (process_env=False, matching Daemon).
+    unconfigured = tmp_path / "empty_dir"
+    unconfigured.mkdir()
+    monkeypatch.setenv("SSH_HOST", "ambient.example")
+    monkeypatch.setenv("SSH_USER", "ambient")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/ambient")
+    assert cli.main(["-C", str(unconfigured), "output", valid_oid, "--json"]) == 1
+    missing_cfg = json.loads(capsys.readouterr().err)
+    assert missing_cfg["error_code"] == "CONFIG_MISSING"
+    assert missing_cfg["details"]["target"] is None
+    assert missing_cfg["details"]["output_id"] == valid_oid
+    assert not ipc.daemon_running()
+
+
+async def test_cli_output_uses_running_daemon_for_in_memory_entries_and_disk_after_stop(
+    tmp_path: Path, monkeypatch, capsys, process
+):
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("GHOSTHAND_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    for name in ("SSH_HOST", "SSH_USER", "REMOTE_PROJECT_ROOT", "SSH_MCP_ENABLE_SUDO"):
+        monkeypatch.delenv(name, raising=False)
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".ghosthand.env").write_text(ENV_TEXT, encoding="utf-8")
+
+    payload = "".join(f"daemon-line-{i:04d}\n" for i in range(1_200))
+    sftp = SimpleNamespace(
+        realpath=AsyncMock(return_value="/srv/app"),
+        isdir=AsyncMock(return_value=True),
+        exit=lambda: None,
+        wait_closed=AsyncMock(),
+    )
+    connection = SimpleNamespace(
+        is_closed=lambda: False,
+        start_sftp_client=AsyncMock(return_value=sftp),
+        create_process=AsyncMock(return_value=process(payload, "")),
+        close=lambda: None,
+        wait_closed=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "ghosthand.project.asyncssh.connect", AsyncMock(return_value=connection)
+    )
+    monkeypatch.setattr(
+        ipc,
+        "_spawn",
+        lambda: pytest.fail("must not spawn another daemon"),
+    )
+
+    lock = ipc.try_lock(state_dir / ipc.LOCK_FILE)
+    assert lock is not None
+    try:
+        async with _running_daemon() as (daemon, state, _task):
+            assert ipc.daemon_running()
+            reply = await _send(
+                state,
+                {
+                    "action": "exec",
+                    "project_dir": str(proj),
+                    "params": {"command": "emit"},
+                },
+            )
+            assert reply["ok"] is True
+            disk_oid = reply["result"]["output_id"]
+
+            # Inject an in-memory-only entry into the live daemon session (no disk file).
+            session_project = daemon.sessions[proj.resolve()].project
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    exec_output.os,
+                    "open",
+                    lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("ro")),
+                )
+                mem_oid = session_project.outputs.store(
+                    _make_streams("in-memory-live-only\n")
+                )
+            assert not (ipc.output_cache_dir(proj) / f"{mem_oid}.json").exists()
+
+            # While daemon is running, cli.main routes through IPC and reads the in-memory entry.
+            code_mem = await asyncio.to_thread(
+                cli.main, ["-C", str(proj), "output", mem_oid, "--json"]
+            )
+            assert code_mem == 0
+            live_mem_page = json.loads(capsys.readouterr().out)
+            assert live_mem_page["content"] == "in-memory-live-only\n"
+
+            code_disk_live = await asyncio.to_thread(
+                cli.main,
+                ["-C", str(proj), "output", disk_oid, "--length", "500", "--json"],
+            )
+            assert code_disk_live == 0
+            live_disk_page = json.loads(capsys.readouterr().out)
+    finally:
+        ipc.release_lock(lock)
+
+    assert not ipc.daemon_running()
+
+    # After daemon stops, disk_oid is read directly from disk with identical schema/content,
+    # and mem_oid cleanly fails with OUTPUT_NOT_FOUND — neither spawns a daemon.
+    assert (
+        cli.main(["-C", str(proj), "output", disk_oid, "--length", "500", "--json"])
+        == 0
+    )
+    direct_disk_page = json.loads(capsys.readouterr().out)
+    assert {k: v for k, v in direct_disk_page.items() if k != "request_id"} == {
+        k: v for k, v in live_disk_page.items() if k != "request_id"
+    }
+
+    assert cli.main(["-C", str(proj), "output", mem_oid, "--json"]) == 1
+    assert json.loads(capsys.readouterr().err)["error_code"] == "OUTPUT_NOT_FOUND"
+    assert not ipc.daemon_running()

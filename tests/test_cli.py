@@ -2861,3 +2861,65 @@ def test_cli_main_preserves_raw_lf_and_remote_crlf_without_windows_translation(
     assert cli.main(["exec", "true"]) == 0
     out_stream.flush()
     assert out_buf.getvalue() == b"\\u4e2d\\u6587\nline2\n"
+
+
+def test_output_subprocess_direct_local_read_never_starts_daemon(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    proj = tmp_path / "proj"
+    sub = proj / "nested"
+    sub.mkdir(parents=True)
+    (proj / ".ghosthand.env").write_text(
+        "SSH_HOST=direct.example\nSSH_USER=alice\nREMOTE_PROJECT_ROOT=/srv/app\n"
+        "SSH_TARGET_NAME=prod-box\n",
+        encoding="utf-8",
+    )
+
+    from ghosthand import ipc
+    from ghosthand.exec_output import OutputCache, PagedOutputBuffer
+
+    monkeypatch.setenv("GHOSTHAND_STATE_DIR", str(state))
+    out_buf = PagedOutputBuffer(500)
+    out_buf.append("".join(f"line-{i:03d}\n" for i in range(150)), final=True)
+    err_buf = PagedOutputBuffer(500)
+    err_buf.append("stderr-note\n", final=True)
+    oid = OutputCache(storage_dir=ipc.output_cache_dir(proj)).store(
+        {"stdout": out_buf, "stderr": err_buf}
+    )
+
+    env = {
+        **os.environ,
+        "GHOSTHAND_STATE_DIR": str(state),
+        "APPDATA": str(tmp_path / "config"),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+    }
+
+    def ghosthand(*args):
+        return subprocess.run(
+            [sys.executable, "-m", "ghosthand.cli", *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+
+    done = ghosthand("-C", str(sub), "output", oid, "--omitted-only", "--json")
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+    payload = json.loads(done.stdout)
+    assert payload["target"] == "prod-box"
+    assert payload["output_id"] == oid
+    assert payload["omitted_only"] is True
+    assert payload["omitted_start"] < payload["omitted_end"]
+    assert not (state / ipc.STATE_FILE).exists()
+
+    missing = ghosthand("-C", str(sub), "output", "0" * 32, "--json")
+    assert missing.returncode == 1
+    assert missing.stdout == ""
+    err_payload = json.loads(missing.stderr)
+    assert err_payload["error_code"] == "OUTPUT_NOT_FOUND"
+    assert err_payload["details"]["target"] == "prod-box"
+    assert not (state / ipc.STATE_FILE).exists()
+    assert json.loads(ghosthand("daemon", "status", "--json").stdout) == {
+        "running": False
+    }

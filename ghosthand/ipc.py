@@ -6,6 +6,7 @@ fast; the daemon reuses the same state paths and lock helpers.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -58,6 +59,17 @@ def state_dir() -> Path:
         return (Path(base) if base else Path.home() / "AppData" / "Local") / "ghosthand"
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     return (Path(runtime) if runtime else Path.home() / ".cache") / "ghosthand"
+
+
+def canonical_path(path: Path) -> str:
+    """Case-normalized resolved path string for consistent per-project scoping."""
+    return os.path.normcase(str(path.resolve()))
+
+
+def output_cache_dir(project_root: Path) -> Path:
+    """Per-project directory under state_dir()/outputs/ holding persisted exec output entries."""
+    scope = hashlib.sha256(canonical_path(project_root).encode("utf-8")).hexdigest()[:16]
+    return state_dir() / "outputs" / scope
 
 
 def user_config_path() -> Path:
