@@ -50,6 +50,9 @@ _DIRECTORY_ENTRY_TYPES = {
     FILEXFER_TYPE_SYMLINK: "symlink",
 }
 MAX_FILE_BYTES = 32 * 1024 * 1024
+MAX_TAIL_BYTES = 4 * 1024 * 1024
+MAX_TAIL_LINES = 100_000
+MAX_TAIL_SCAN_BYTES = 4 * 1024 * 1024
 _SFTP_READ_SIZE = 256 * 1024
 _LS_SCAN_MIN = 2000
 
@@ -272,6 +275,261 @@ async def _read_file_range(
         "total_lines": complete_lines + int(partial_line),
         "eol": eol,
         "sha256": digest.hexdigest(),
+    }
+
+
+class _TailShortReadError(Exception):
+    """Internal signal that a remote file shrank or rotated between stat and read."""
+
+
+async def _read_byte_range(file: RemoteFile, start: int, end: int) -> bytes:
+    """Read [start, end) from a remote file in chunks, rejecting binary NUL bytes."""
+    pos = start
+    parts: list[bytes] = []
+    while pos < end:
+        chunk = await file.read(min(_SFTP_READ_SIZE, end - pos), offset=pos)
+        if not chunk:
+            break
+        if b"\x00" in chunk:
+            raise GhosthandError(
+                "BINARY_FILE", "File appears to be binary (contains NUL byte)"
+            )
+        parts.append(chunk)
+        pos += len(chunk)
+    return b"".join(parts)
+
+
+def _skip_utf8_continuations(data: bytes) -> int:
+    """Return number of leading UTF-8 continuation bytes (at most 3) to skip after mid-file seek."""
+    skip = 0
+    while skip < 3 and skip < len(data) and 0x80 <= data[skip] <= 0xBF:
+        skip += 1
+    return skip
+
+
+def _count_eol_bytes(chunk: bytes, end: int, next_byte: int | None) -> int:
+    """Count LF and standalone CR terminators in chunk[:end], treating CRLF as one terminator."""
+    lf_count = chunk.count(b"\n", 0, end)
+    cr_total = chunk.count(b"\r", 0, end)
+    if cr_total == 0:
+        return lf_count
+    if end < len(chunk):
+        crlf_count = chunk.count(b"\r\n", 0, end + 1)
+    else:
+        crlf_count = chunk.count(b"\r\n") + int(
+            chunk.endswith(b"\r") and next_byte == 0x0A
+        )
+    return lf_count + (cr_total - crlf_count)
+
+
+def _rfind_eol_byte(chunk: bytes, end: int, next_byte: int | None) -> int:
+    """Find the rightmost LF or standalone CR byte index in chunk[:end]."""
+    lf_idx = chunk.rfind(b"\n", 0, end)
+    cr_end = end
+    while True:
+        cr_idx = chunk.rfind(b"\r", lf_idx + 1, cr_end)
+        if cr_idx < 0:
+            return lf_idx
+        following = chunk[cr_idx + 1] if cr_idx + 1 < len(chunk) else next_byte
+        if following != 0x0A:
+            return cr_idx
+        cr_end = cr_idx
+
+
+def _find_eol_char(text: str) -> int:
+    """Find the leftmost LF or standalone CR index in text without splitting CRLF."""
+    lf_idx = text.find("\n")
+    search_end = lf_idx if lf_idx >= 0 else len(text)
+    cr_idx = text.find("\r", 0, search_end)
+    if cr_idx < 0:
+        return lf_idx
+    if cr_idx + 1 < len(text) and text[cr_idx + 1] == "\n":
+        return cr_idx + 1
+    return cr_idx
+
+
+def _utf8_char_to_byte_offset(raw: bytes, target_chars: int) -> int:
+    """Map a character offset in raw.decode('utf-8', errors='replace') to its exact byte offset in raw."""
+    if target_chars <= 0:
+        return 0
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    chars = 0
+    pos = 0
+    total = len(raw)
+    block_size = 1024
+    while pos < total:
+        block_end = min(total, pos + block_size)
+        state = decoder.getstate()
+        piece = decoder.decode(raw[pos:block_end], final=(block_end == total))
+        if chars + len(piece) < target_chars:
+            chars += len(piece)
+            pos = block_end
+            continue
+        decoder.setstate(state)
+        for i in range(pos, block_end):
+            is_final = i + 1 == total
+            emitted = decoder.decode(raw[i : i + 1], final=is_final)
+            if not emitted:
+                continue
+            if chars + len(emitted) >= target_chars:
+                if len(emitted) > 1 and chars + 1 == target_chars:
+                    return i
+                buffered = len(decoder.getstate()[0])
+                return i + 1 - buffered
+            chars += len(emitted)
+        pos = block_end
+    return total
+
+
+async def _read_file_tail(
+    file: RemoteFile,
+    file_size: int,
+    limit: int,
+    *,
+    tail_lines: int | None,
+    tail_bytes: int | None,
+) -> dict[str, Any]:
+    """Read the tail of a regular file by line count or byte count without reading from byte 0."""
+    tail_param_key = "tail_lines" if tail_lines is not None else "tail_bytes"
+    tail_param_value = tail_lines if tail_lines is not None else tail_bytes
+
+    if file_size == 0:
+        return {
+            "mode": "tail",
+            "content": "",
+            "content_truncated": False,
+            "file_size": 0,
+            "byte_offset": 0,
+            "bytes_read": 0,
+            "lines_returned": 0,
+            "eol": "none",
+            "sha256": None,
+            tail_param_key: tail_param_value,
+        }
+
+    content_truncated = False
+    actual_end = file_size
+    if tail_bytes is not None:
+        start_offset = max(0, file_size - tail_bytes)
+        expected = file_size - start_offset
+        raw = await _read_byte_range(file, start_offset, file_size)
+        if len(raw) < expected:
+            raise _TailShortReadError
+        if start_offset > 0:
+            skip = _skip_utf8_continuations(raw)
+            byte_offset = start_offset + skip
+            raw = raw[skip:]
+        else:
+            byte_offset = 0
+    else:
+        assert tail_lines is not None
+        scan_floor = max(0, file_size - MAX_TAIL_SCAN_BYTES)
+        pos = file_size
+        needed = tail_lines
+        checked_eof_eol = False
+        found_boundary = False
+        byte_offset = scan_floor
+        next_byte: int | None = None
+        chunks: list[bytes] = []
+
+        while pos > scan_floor:
+            chunk_start = max(scan_floor, pos - _SFTP_READ_SIZE)
+            expected = pos - chunk_start
+            chunk = await _read_byte_range(file, chunk_start, pos)
+            if len(chunk) < expected:
+                raise _TailShortReadError
+
+            # Ignore a single trailing EOL ('\r\n', '\n', or '\r') at EOF so "a\nb\n", "a\r\nb\r\n",
+            # and "a\rb\r" all count as 2 lines; next_byte tracks cross-chunk CRLF boundaries.
+            search_end = len(chunk)
+            if not checked_eof_eol:
+                checked_eof_eol = True
+                if chunk[-1] in (0x0A, 0x0D):
+                    search_end = len(chunk) - 1
+
+            eol_count = _count_eol_bytes(chunk, search_end, next_byte)
+            if eol_count >= needed:
+                idx = search_end
+                for _ in range(needed):
+                    idx = _rfind_eol_byte(chunk, idx, next_byte)
+                chunks.append(chunk[idx + 1 :])
+                byte_offset = chunk_start + idx + 1
+                found_boundary = True
+                break
+
+            needed -= eol_count
+            chunks.append(chunk)
+            next_byte = chunk[0]
+            pos = chunk_start
+
+        raw = b"".join(reversed(chunks))
+        if not found_boundary:
+            byte_offset = scan_floor
+            if scan_floor > 0:
+                content_truncated = True
+                skip = _skip_utf8_continuations(raw)
+                byte_offset += skip
+                raw = raw[skip:]
+
+    content = raw.decode("utf-8", errors="replace")
+    stripped_bom = False
+    if byte_offset == 0 and content.startswith("\ufeff"):
+        content = content.removeprefix("\ufeff")
+        stripped_bom = True
+
+    if len(content) > limit:
+        content_truncated = True
+        # Keep the newest (trailing) characters, aligning to the next line boundary
+        # (LF or standalone CR, never splitting CRLF) inside the kept window when non-empty.
+        cut_start = len(content) - limit
+        tail_slice = content[cut_start:]
+        prev_char = content[cut_start - 1]
+        if prev_char == "\n" or (prev_char == "\r" and tail_slice[0] != "\n"):
+            kept_len = limit
+        else:
+            idx = _find_eol_char(tail_slice)
+            if idx >= 0 and idx + 1 < len(tail_slice):
+                kept_len = len(tail_slice) - (idx + 1)
+            else:
+                kept_len = limit
+        cut = len(content) - kept_len
+        content = content[cut:]
+        target_chars = cut + (1 if stripped_bom else 0)
+        byte_offset = min(
+            actual_end, byte_offset + _utf8_char_to_byte_offset(raw, target_chars)
+        )
+
+    lines = list(io.StringIO(content, newline="")) if content else []
+    has_crlf = False
+    has_lf = False
+    has_cr = False
+    for fragment in lines:
+        if fragment.endswith("\r\n"):
+            has_crlf = True
+        elif fragment.endswith("\n"):
+            has_lf = True
+        elif fragment.endswith("\r"):
+            has_cr = True
+    if has_crlf and not has_lf and not has_cr:
+        eol = "crlf"
+    elif has_lf and not has_crlf and not has_cr:
+        eol = "lf"
+    elif not (has_crlf or has_lf or has_cr):
+        eol = "none"
+    else:
+        eol = "mixed"
+
+    return {
+        "mode": "tail",
+        "content": content,
+        "content_truncated": content_truncated,
+        "file_size": file_size,
+        "byte_offset": byte_offset,
+        "bytes_read": max(0, actual_end - byte_offset),
+        "lines_returned": len(lines),
+        "eol": eol,
+        "sha256": None,
+        tail_param_key: tail_param_value,
     }
 
 
@@ -635,15 +893,51 @@ async def read_file(
     project: ProjectContext,
     details: dict[str, Any],
     rel_path: str,
-    start_line: int,
+    start_line: int = 1,
     end_line: int | None = None,
+    *,
+    tail_lines: int | None = None,
+    tail_bytes: int | None = None,
 ) -> dict[str, Any]:
     restrict = project.settings.effective_restrict_to_root
     read_roots = project.settings.all_read_roots
     parsed = parse_read_path(rel_path, read_roots, restrict=restrict)
-    resolved_end_line = start_line + 199 if end_line is None else end_line
-    if start_line < 1 or resolved_end_line < start_line:
-        raise GhosthandError("INVALID_ARGUMENT", "Expected 1 <= start_line <= end_line")
+    tail_mode = tail_lines is not None or tail_bytes is not None
+    if tail_lines is not None and tail_bytes is not None:
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "tail_lines and tail_bytes are mutually exclusive"
+        )
+    resolved_end_line = 0
+    if tail_mode:
+        if isinstance(start_line, bool) or start_line != 1 or end_line is not None:
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "tail_lines and tail_bytes cannot be combined with start_line or end_line",
+            )
+        if tail_lines is not None and (
+            isinstance(tail_lines, bool)
+            or not isinstance(tail_lines, int)
+            or not 1 <= tail_lines <= MAX_TAIL_LINES
+        ):
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                f"Expected 1 <= tail_lines <= {MAX_TAIL_LINES}",
+            )
+        if tail_bytes is not None and (
+            isinstance(tail_bytes, bool)
+            or not isinstance(tail_bytes, int)
+            or not 1 <= tail_bytes <= MAX_TAIL_BYTES
+        ):
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                f"Expected 1 <= tail_bytes <= {MAX_TAIL_BYTES}",
+            )
+    else:
+        resolved_end_line = start_line + 199 if end_line is None else end_line
+        if start_line < 1 or resolved_end_line < start_line:
+            raise GhosthandError(
+                "INVALID_ARGUMENT", "Expected 1 <= start_line <= end_line"
+            )
 
     async def _op(
         _connection: RemoteConnection,
@@ -663,6 +957,40 @@ async def read_file(
             )
         if attrs.type != FILEXFER_TYPE_REGULAR:
             raise GhosthandError("PATH_NOT_FOUND", "Path must be a regular file")
+        if tail_mode:
+            for attempt in range(2):
+                if attempt > 0:
+                    attrs = await sftp.stat(resolved)
+                    if attrs.type == FILEXFER_TYPE_DIRECTORY:
+                        raise GhosthandError(
+                            "IS_A_DIRECTORY",
+                            "Path is a directory, not a regular file (use ls)",
+                        )
+                    if attrs.type != FILEXFER_TYPE_REGULAR:
+                        raise GhosthandError(
+                            "PATH_NOT_FOUND", "Path must be a regular file"
+                        )
+                file_size = attrs.size
+                if file_size is None:
+                    raise GhosthandError(
+                        "IO_ERROR", "Unable to determine remote file size"
+                    )
+                try:
+                    async with sftp.open(resolved, "rb") as file:
+                        return await _read_file_tail(
+                            file,
+                            file_size,
+                            project.settings.output_limit,
+                            tail_lines=tail_lines,
+                            tail_bytes=tail_bytes,
+                        )
+                except _TailShortReadError:
+                    if attempt == 1:
+                        raise GhosthandError(
+                            "IO_ERROR",
+                            "Remote file changed size during tail read",
+                        ) from None
+            raise RuntimeError("Unreachable")
         if attrs.size is not None and attrs.size > MAX_FILE_BYTES:
             raise GhosthandError(
                 "FILE_TOO_LARGE",

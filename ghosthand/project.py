@@ -15,7 +15,7 @@ import anyio
 import asyncssh
 from pydantic import Field
 
-from . import remote_exec, remote_files, remote_jobs, sudo
+from . import remote_exec, remote_files, remote_info, remote_jobs, sudo
 from .backend import RemoteConnection, RemoteFileSystem
 from .errors import (
     FS_ERRORS,
@@ -368,6 +368,11 @@ class SSHProject:
                 logger.warning("SSH session lost (%s); reconnecting", exc)
         raise RuntimeError("Unreachable")
 
+    async def ssh_info(self) -> dict[str, Any]:
+        """Show read-only remote host, user, root directory, path policy, sudo status, and toolchain overview."""
+        async with self._request("path", ".") as details:
+            return self._with_target(await remote_info.gather_info(self, details))
+
     async def ssh_exec(
         self,
         command: str,
@@ -375,8 +380,9 @@ class SSHProject:
         timeout: int = 30,
         max_output_chars: Annotated[int, Field(strict=True, ge=100)] | None = None,
         merge_stderr: Annotated[bool, Field(strict=True)] = False,
+        stdin: str | None = None,
     ) -> dict[str, Any]:
-        """Run a non-interactive shell command; use ssh_output when an output_id is returned."""
+        """Run a non-interactive shell command with optional UTF-8 stdin; use ssh_output when an output_id is returned."""
         async with self._request("cwd", cwd) as details:
             return self._with_target(
                 await remote_exec.execute(
@@ -387,6 +393,7 @@ class SSHProject:
                     timeout,
                     max_output_chars=max_output_chars,
                     merge_stderr=merge_stderr,
+                    stdin=stdin,
                 )
             )
 
@@ -534,13 +541,24 @@ class SSHProject:
             )
 
     async def ssh_read_file(
-        self, rel_path: str, start_line: int = 1, end_line: int | None = None
+        self,
+        rel_path: str,
+        start_line: Annotated[int, Field(strict=True, ge=1)] = 1,
+        end_line: Annotated[int, Field(strict=True, ge=1)] | None = None,
+        tail_lines: Annotated[int, Field(strict=True, ge=1)] | None = None,
+        tail_bytes: Annotated[int, Field(strict=True, ge=1)] | None = None,
     ) -> dict[str, Any]:
-        """Read a 1-based inclusive range with capped content and full-file SHA-256 and line count."""
+        """Read a 1-based inclusive line range (with full-file SHA-256 and line count) or the tail of a file by lines/bytes."""
         async with self._request("path", rel_path) as details:
             return self._with_target(
                 await remote_files.read_file(
-                    self, details, rel_path, start_line, end_line
+                    self,
+                    details,
+                    rel_path,
+                    start_line,
+                    end_line,
+                    tail_lines=tail_lines,
+                    tail_bytes=tail_bytes,
                 )
             )
 

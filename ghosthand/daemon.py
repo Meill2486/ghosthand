@@ -51,6 +51,7 @@ _NONE = type(None)
 
 # action -> (SSHProject method, {parameter: (accepted types, default)}); names mirror the MCP tool arguments.
 _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]]]] = {
+    "info": ("ssh_info", {}),
     "ls": ("ssh_ls", {"rel_path": ((str,), "."), "max_entries": ((int,), 100)}),
     "search": (
         "ssh_search",
@@ -71,6 +72,8 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
             "rel_path": ((str,), _REQUIRED),
             "start_line": ((int,), 1),
             "end_line": ((int, _NONE), None),
+            "tail_lines": ((int, _NONE), None),
+            "tail_bytes": ((int, _NONE), None),
         },
     ),
     "write": (
@@ -115,6 +118,7 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
             "timeout": ((int,), 30),
             "max_output_chars": ((int, _NONE), None),
             "merge_stderr": ((bool,), False),
+            "stdin": ((str, _NONE), None),
         },
     ),
     "output": (
@@ -159,7 +163,18 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
 # Mutating / non-idempotent actions (write, patch, push, job_start, job_kill, job_prune, daemon.*) stay
 # excluded so a late disconnect cannot abort them mid-commit.
 _CANCELLABLE_ACTIONS = frozenset(
-    {"ls", "search", "read", "pull", "exec", "output", "job_status", "job_list", "sudo"}
+    {
+        "info",
+        "ls",
+        "search",
+        "read",
+        "pull",
+        "exec",
+        "output",
+        "job_status",
+        "job_list",
+        "sudo",
+    }
 )
 _LOCK_RETRY_ATTEMPTS = 13
 _LOCK_RETRY_INTERVAL = 0.02
@@ -256,6 +271,22 @@ def _arguments(action: str, params: object) -> dict[str, Any]:
             )
         arguments[name] = value
     # Element checks the MCP layer gets from pydantic models.
+    if (
+        action == "read"
+        and (
+            params.get("tail_lines") is not None
+            or params.get("tail_bytes") is not None
+        )
+        and (
+            params.get("start_line") is not None
+            or params.get("end_line") is not None
+        )
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "tail_lines and tail_bytes cannot be combined with start_line or end_line",
+            fields=["start_line", "end_line", "tail_lines", "tail_bytes"],
+        )
     if action == "output" and arguments["stream"] not in ("stdout", "stderr"):
         raise GhosthandError(
             "INVALID_ARGUMENT", "stream must be stdout or stderr", fields=["stream"]

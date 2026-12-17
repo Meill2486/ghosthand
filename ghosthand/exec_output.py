@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import inspect
 import io
 import re
 from typing import Any, Literal
@@ -13,6 +15,7 @@ from .errors import GhosthandError
 _OUTPUT_CAPTURE_CHARS = 200_000
 _OUTPUT_CACHE_SIZE = 8
 _FRAME_LIMIT = 64 * 1024
+_STDIN_CHUNK_CHARS = 16_384
 OUTPUT_PAGE_CHARS = 8_000
 _PRIVATE_KEY_BEGIN = re.compile(
     r"-----BEGIN ([A-Z0-9 -]{0,64}PRIVATE KEY(?: BLOCK)?)-----"
@@ -273,26 +276,61 @@ class PagedOutputBuffer(TerminalOutputBuffer):
         self.capture.write(text[:remaining])
 
 
+def _is_peer_closed_pipe(exc: BaseException) -> bool:
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+        return True
+    return isinstance(exc, OSError) and (
+        exc.errno in (errno.EPIPE, errno.ECONNRESET)
+        or getattr(exc, "winerror", None) in (109, 232)
+    )
+
+
+async def drain_stream(stream: Any) -> None:
+    """Await stream.drain() when provided by the backend writer (AsyncSSH / WSL)."""
+    drain = getattr(stream, "drain", None)
+    if callable(drain):
+        awaited = drain()
+        if inspect.isawaitable(awaited):
+            await awaited
+
+
 async def collect_streams(
-    process, stdout: OutputBuffer, stderr: OutputBuffer
+    process,
+    stdout: OutputBuffer,
+    stderr: OutputBuffer,
+    *,
+    stdin_data: str | None = None,
 ) -> int | None:
-    # Drain stdout and stderr concurrently to avoid pipe deadlocks before waiting for process exit.
+    # Drain stdout/stderr (and optionally feed stdin) concurrently to avoid pipe deadlocks before process exit.
     async def drain(reader, output):
         while chunk := await reader.read(8192):
             output.append(chunk)
 
-    readers = [
+    async def feed(data: str) -> None:
+        # Ignore peer pipe close if the remote command exits without consuming all of stdin.
+        try:
+            for offset in range(0, len(data), _STDIN_CHUNK_CHARS):
+                process.stdin.write(data[offset : offset + _STDIN_CHUNK_CHARS])
+                await drain_stream(process.stdin)
+            process.stdin.write_eof()
+        except OSError as exc:
+            if not _is_peer_closed_pipe(exc):
+                raise
+
+    tasks: list[asyncio.Task[Any]] = [
         asyncio.create_task(drain(process.stdout, stdout)),
         asyncio.create_task(drain(process.stderr, stderr)),
     ]
+    if stdin_data is not None:
+        tasks.append(asyncio.create_task(feed(stdin_data)))
     try:
-        await asyncio.gather(*readers)
+        await asyncio.gather(*tasks)
         await process.wait_closed()
         return process.returncode
     finally:
-        for reader in readers:
-            reader.cancel()
-        await asyncio.gather(*readers, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class OutputCache:

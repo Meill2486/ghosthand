@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
+import types
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any, Union, get_args, get_origin
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.tools import Tool
+from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
 from mcp.types import CallToolResult, TextContent
 from pydantic import ValidationError
 
@@ -31,8 +34,43 @@ TOOL_DESCRIPTIONS = {
 }
 
 
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _escape_control(match: re.Match[str]) -> str:
+    ch = match.group(0)
+    if ch == "\n":
+        return "\\n"
+    if ch == "\r":
+        return "\\r"
+    if ch == "\t":
+        return "\\t"
+    return f"\\x{ord(ch):02x}"
+
+
+def _sanitize_display(text: str) -> str:
+    return _CONTROL_CHAR_RE.sub(_escape_control, _ANSI_ESCAPE_RE.sub("", text))
+
+
 def _summarize_result(name: str, payload: dict[str, Any]) -> str:
     # Compact single-line text summary used when SSH_MCP_COMPAT_FULL_CONTENT is disabled.
+    if name == "ssh_info":
+        uid = "-" if payload.get("uid") is None else payload["uid"]
+        sudo_state = "on" if payload.get("sudo_enabled") else "off"
+        target = _sanitize_display(str(payload["target"]))
+        transport = _sanitize_display(str(payload["transport"]))
+        root = _sanitize_display(str(payload["root"]))
+        user = _sanitize_display(str(payload["user"]))
+        os_text = _sanitize_display(str(payload["os"] or "-"))
+        return (
+            f"target={target} transport={transport} "
+            f"root={root} root_writable={payload['root_writable']} "
+            f"user={user} uid={uid} "
+            f"os={os_text} sudo={sudo_state}"
+        )
     if name in ("ssh_exec", "ssh_sudo_exec"):
         extras: list[str] = []
         if "error_code" in payload:
@@ -92,6 +130,14 @@ def _summarize_result(name: str, payload: dict[str, Any]) -> str:
             f"exit_code={payload['exit_code']}"
         )
     if name == "ssh_read_file":
+        if payload.get("mode") == "tail":
+            return (
+                f"target={payload['target']} path={payload['path']} "
+                f"mode=tail file_size={payload['file_size']} "
+                f"byte_offset={payload['byte_offset']} "
+                f"lines_returned={payload['lines_returned']} "
+                f"content_truncated={payload['content_truncated']}"
+            )
         return (
             f"target={payload['target']} path={payload['path']} "
             f"total_lines={payload['total_lines']} sha256={payload['sha256']} "
@@ -134,14 +180,50 @@ class GhosthandMCP(FastMCP):
                     name,
                     [{"type": "bool_type", "loc": ("merge_stderr",), "input": None}],
                 )
+            if name == "ssh_read_file":
+                for int_field in ("start_line", "end_line", "tail_lines", "tail_bytes"):
+                    if isinstance(arguments.get(int_field), str):
+                        raise ValidationError.from_exception_data(
+                            name,
+                            [{"type": "int_type", "loc": (int_field,), "input": None}],
+                        )
+                if (
+                    arguments.get("tail_lines") is not None
+                    or arguments.get("tail_bytes") is not None
+                ) and (
+                    arguments.get("start_line") is not None
+                    or arguments.get("end_line") is not None
+                ):
+                    rel_path = arguments.get("rel_path")
+                    details = self.project._request_details(
+                        "path",
+                        rel_path if isinstance(rel_path, str) else None,
+                        load=True,
+                    )
+                    details["fields"] = [
+                        "start_line",
+                        "end_line",
+                        "tail_lines",
+                        "tail_bytes",
+                    ]
+                    raise GhosthandError(
+                        "INVALID_ARGUMENT",
+                        "tail_lines and tail_bytes cannot be combined with start_line or end_line",
+                        **details,
+                    )
             result = await super().call_tool(name, arguments)
-        except (ToolError, ValidationError) as exc:
+        except (GhosthandError, ToolError, ValidationError) as exc:
             # Convert GhosthandError and Pydantic ValidationError into structured MCP errors without leaking raw inputs or tracebacks.
-            cause = exc if isinstance(exc, ValidationError) else exc.__cause__
+            cause = (
+                exc
+                if isinstance(exc, (GhosthandError, ValidationError))
+                else exc.__cause__
+            )
             if isinstance(cause, GhosthandError):
                 payload = cause.payload()
             elif isinstance(cause, ValidationError):
                 location, parameter, default = {
+                    "ssh_info": ("path", "path", "."),
                     "ssh_exec": ("cwd", "cwd", "."),
                     "ssh_sudo_exec": ("cwd", "cwd", "."),
                     "ssh_job_start": ("cwd", "cwd", "."),
@@ -193,6 +275,40 @@ class GhosthandMCP(FastMCP):
         )
 
 
+def _accepts_raw_str(annotation: Any) -> bool:
+    if annotation is str:
+        return True
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        return bool(args) and _accepts_raw_str(args[0])
+    if origin in (Union, types.UnionType):
+        return any(_accepts_raw_str(arg) for arg in get_args(annotation))
+    return False
+
+
+class _StrictFuncMetadata(FuncMetadata):
+    """Preserve raw string arguments for str-accepting fields without JSON pre-parsing."""
+
+    def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+        preserved: dict[str, Any] = {}
+        remaining: dict[str, Any] = {}
+        fields = self.arg_model.model_fields
+        for field_name, value in data.items():
+            field_info = fields.get(field_name)
+            if (
+                field_info is not None
+                and isinstance(value, str)
+                and _accepts_raw_str(field_info.annotation)
+            ):
+                preserved[field_name] = value
+            else:
+                remaining[field_name] = value
+        parsed = super().pre_parse_json(remaining)
+        parsed.update(preserved)
+        return parsed
+
+
 def create_server(project: SSHProject | None = None) -> FastMCP:
     target = project if project is not None else SSHProject()
 
@@ -205,6 +321,7 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
 
     tools = []
     functions: list[Callable[..., Any]] = [
+        target.ssh_info,
         target.ssh_exec,
         target.ssh_output,
         target.ssh_job_start,
@@ -226,6 +343,12 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
         # Reject unknown tool arguments strictly instead of silently ignoring typos in client calls.
         model.model_config["extra"] = "forbid"
         model.model_rebuild(force=True)
+        tool.fn_metadata = _StrictFuncMetadata(
+            arg_model=model,
+            output_schema=tool.fn_metadata.output_schema,
+            output_model=tool.fn_metadata.output_model,
+            wrap_output=tool.fn_metadata.wrap_output,
+        )
         tool.parameters = model.model_json_schema(by_alias=True)
         tools.append(tool)
     return GhosthandMCP(target, tools=tools, lifespan=lifespan)

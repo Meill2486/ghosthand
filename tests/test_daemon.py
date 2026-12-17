@@ -241,6 +241,7 @@ async def test_session_pool_reuse_and_rebuild_on_env_edit(daemon_env, monkeypatc
                     "timeout": 30,
                     "max_output_chars": None,
                     "merge_stderr": False,
+                    "stdin": None,
                 },
             ),
             (
@@ -251,6 +252,7 @@ async def test_session_pool_reuse_and_rebuild_on_env_edit(daemon_env, monkeypatc
                     "timeout": 5,
                     "max_output_chars": 4000,
                     "merge_stderr": True,
+                    "stdin": None,
                 },
             ),
         ]

@@ -572,8 +572,12 @@ def test_exec_command_sources_and_exit_codes(monkeypatch, capsys):
     assert cli.main(["exec", "false"]) == 3
     captured = capsys.readouterr()
     assert captured.err == "boom\n"
-    assert captured.out.startswith("partial\n[exit_code=3 process_state=exited duration_ms=5")
-    assert f"ghosthand output {'f' * 32}" in captured.out
+    out_lines = captured.out.splitlines()
+    assert out_lines[0].startswith("[truncated stdout_truncated=true output_id=" + "f" * 32)
+    assert out_lines[1] == "partial"
+    assert out_lines[2].startswith("[exit_code=3 process_state=exited duration_ms=5")
+    assert f"ghosthand output {'f' * 32}" in out_lines[0]
+    assert f"ghosthand output {'f' * 32}" in out_lines[2]
 
     result.update(exit_code=None, timed_out=True, error_code="TIMEOUT", output_id=None)
     del result["output_id"]
@@ -637,6 +641,7 @@ def test_sudo_output_and_jobs(monkeypatch, capsys):
         "omitted_only": False,
     }
     assert capsys.readouterr().out == (
+        "# stream=stderr offset=10 next_offset=eof cached_chars=14 total_chars=14\n"
         "page\n[stream=stderr offset=10 next_offset=eof cached_chars=14 total_chars=14]\n"
     )
 
@@ -665,8 +670,9 @@ def test_sudo_output_and_jobs(monkeypatch, capsys):
     assert len(fake.calls) == calls_before + 1
     assert fake.calls[-1]["params"] == {"job_id": job_id, "tail_lines": 3}
     out = capsys.readouterr().out.splitlines()
-    assert out[:3] == ["line 27", "line 28", "line 29"]
-    assert out[3].startswith(f"[job_id={job_id} state=running exit_code=- ")
+    assert out[0].startswith(f"# job_id={job_id} state=running exit_code=- ")
+    assert out[1:4] == ["line 27", "line 28", "line 29"]
+    assert out[4].startswith(f"[job_id={job_id} state=running exit_code=- ")
 
     calls_before = len(fake.calls)
     for bad in (
@@ -990,6 +996,8 @@ def test_exec_omitted_end_hint_and_output_omitted_only_cli(monkeypatch, capsys):
         "omitted_only": True,
     }
     assert capsys.readouterr().out == (
+        "# stream=stdout offset=4000 next_offset=12000 cached_chars=50000 total_chars=60000 "
+        "omitted=4000..44000 omitted_only=true capture_truncated=true\n"
         "middle line\n"
         "[stream=stdout offset=4000 next_offset=12000 cached_chars=50000 total_chars=60000 "
         "omitted=4000..44000 omitted_only=true capture_truncated=true]\n"

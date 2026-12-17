@@ -25,7 +25,40 @@ _B64_WS = str.maketrans("", "", " \t\r\n")
 _TARGET_ERROR_CODES = frozenset(
     {"CONNECTION_FAILED", "AUTH_FAILED", "HOST_KEY_FAILED", "TIMEOUT"}
 )
+_EXEC_VALUE_OPTIONS = frozenset(
+    {
+        "-C",
+        "--project-dir",
+        "--timeout",
+        "--max-output-chars",
+        "--input",
+        "--input-b64",
+        "--input-file",
+        "--command-b64",
+        "--from-file",
+        "--script-file",
+        "--cwd",
+    }
+)
+_EXEC_KNOWN_OPTIONS = _EXEC_VALUE_OPTIONS | frozenset(
+    {
+        "-h",
+        "--help",
+        "--json",
+        "--merge-stderr",
+        "--input-stdin",
+        "--input-stdin-b64",
+        "--stdin",
+        "--stdin-b64",
+        "--argv",
+        "--shell",
+    }
+)
 _VALUE_OPTIONS_BY_CMD: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "exec": (
+        frozenset({"--input"}),
+        _EXEC_KNOWN_OPTIONS,
+    ),
     "search": (
         frozenset({"-g", "--glob", "-e", "--pattern"}),
         frozenset(
@@ -110,6 +143,44 @@ _SEARCH_VALUE_OPTIONS = frozenset(
 _SEARCH_FLAG_OPTIONS = frozenset(
     {"-h", "--help", "--json", "--include-hidden", "-E", "--regex", "-i", "--ignore-case"}
 )
+
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _escape_control(match: re.Match[str]) -> str:
+    ch = match.group(0)
+    if ch == "\n":
+        return "\\n"
+    if ch == "\r":
+        return "\\r"
+    if ch == "\t":
+        return "\\t"
+    return f"\\x{ord(ch):02x}"
+
+
+def _sanitize_display(text: str) -> str:
+    return _CONTROL_CHAR_RE.sub(_escape_control, _ANSI_ESCAPE_RE.sub("", text))
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    """Work around CPython argparse stripping literal `--` from single-value options (e.g. --input=--)."""
+
+    def _get_values(
+        self, action: argparse.Action, arg_strings: list[str]
+    ) -> Any:
+        if (
+            action.option_strings
+            and action.nargs in (None, argparse.OPTIONAL)
+            and arg_strings == ["--"]
+        ):
+            value = self._get_value(action, "--")
+            self._check_value(action, value)
+            return value
+        return super()._get_values(action, arg_strings)
 
 
 def _project_dir(args: argparse.Namespace) -> Path:
@@ -219,6 +290,17 @@ def _command_text(args: argparse.Namespace) -> str:
     stdin_b64 = bool(getattr(args, "stdin_b64", False))
     command_b64 = getattr(args, "command_b64", None)
     from_file = getattr(args, "from_file", None)
+    if (
+        getattr(args, "subcommand", None) == "exec"
+        and (args.stdin or stdin_b64)
+        and raw_words
+    ):
+        raise ClientError(
+            "INVALID_ARGUMENT",
+            "--stdin/--stdin-b64 supplies the shell command itself and cannot be combined with command arguments; "
+            "to pipe stdin data into a command, use --input-stdin or --input-stdin-b64 "
+            "(e.g. `... | ghosthand exec --input-stdin-b64 -- python3 -`)",
+        )
     has_source = bool(
         args.stdin or stdin_b64 or command_b64 is not None or from_file is not None
     )
@@ -255,22 +337,13 @@ def _exit_code(result: dict[str, Any]) -> int:
     return 0 if code == 0 and "error_code" not in result else 1
 
 
-def _print_exec(result: dict[str, Any]) -> None:
-    stdout = result.get("stdout") or ""
-    sys.stdout.write(stdout)
-    sys.stdout.flush()
-    if result.get("stderr"):
-        _write_text(result["stderr"], stream=sys.stderr)
+def _exec_truncation_notes(result: dict[str, Any]) -> list[str]:
     notes: list[str] = []
-    if result.get("timed_out"):
-        notes.append("timed_out=true")
-    if "error_code" in result:
-        notes.append(f"error_code={result['error_code']}")
     for stream in ("stdout", "stderr"):
         if result.get(f"{stream}_truncated"):
             notes.append(f"{stream}_truncated=true")
-    if "output_id" in result:
-        oid = result["output_id"]
+    oid = result.get("output_id")
+    if oid:
         hints: list[str] = []
         for stream in ("stdout", "stderr"):
             if not result.get(f"{stream}_truncated"):
@@ -304,6 +377,24 @@ def _print_exec(result: dict[str, Any]) -> None:
             notes.append(
                 f"output_id={oid} (read all: ghosthand output {oid} [--stream stderr])"
             )
+    return notes
+
+
+def _print_exec(result: dict[str, Any]) -> None:
+    truncation_notes = _exec_truncation_notes(result)
+    if truncation_notes:
+        sys.stdout.write(f"[truncated {' '.join(truncation_notes)}]\n")
+    stdout = result.get("stdout") or ""
+    sys.stdout.write(stdout)
+    sys.stdout.flush()
+    if result.get("stderr"):
+        _write_text(result["stderr"], stream=sys.stderr)
+    notes: list[str] = []
+    if result.get("timed_out"):
+        notes.append("timed_out=true")
+    if "error_code" in result:
+        notes.append(f"error_code={result['error_code']}")
+    notes.extend(truncation_notes)
     if notes or result.get("exit_code") != 0:
         if stdout and not stdout.endswith("\n"):
             sys.stdout.write("\n")
@@ -311,6 +402,59 @@ def _print_exec(result: dict[str, Any]) -> None:
             f"[exit_code={result.get('exit_code')} process_state={result.get('process_state')} "
             f"duration_ms={result.get('duration_ms')}{''.join(' ' + n for n in notes)}]"
         )
+
+
+def _cmd_info(args: argparse.Namespace) -> int:
+    result = _call(args, "info")
+    if _wants_json(args):
+        _print_json(result)
+        return 0
+    target = _sanitize_display(str(result.get("target") or "-"))
+    transport = _sanitize_display(str(result.get("transport") or "-"))
+    distro_part = (
+        f" wsl_distro={_sanitize_display(str(result['wsl_distro']))}"
+        if result.get("wsl_distro")
+        else ""
+    )
+    raw_root = result.get("root") or "-"
+    root = _sanitize_display(str(raw_root))
+    configured = result.get("configured_root")
+    cfg_part = (
+        f" configured_root={_sanitize_display(str(configured))}"
+        if configured and configured != raw_root
+        else ""
+    )
+    writable = "yes" if result.get("root_writable") else "no"
+    exists_part = ",exists=no" if result.get("root_exists") is False else ""
+    sudo_flag = "on" if result.get("sudo_enabled") else "off"
+    print(
+        f"target={target} transport={transport}{distro_part} root={root}{cfg_part} "
+        f"(writable={writable}{exists_part}) sudo={sudo_flag}"
+    )
+
+    host = _sanitize_display(str(result.get("hostname") or "-"))
+    user = _sanitize_display(str(result.get("user") or "-"))
+    uid = result.get("uid")
+    uid_text = "-" if uid is None else str(uid)
+    os_text = _sanitize_display(str(result.get("os") or "-"))
+    shell_text = _sanitize_display(str(result.get("shell") or "-"))
+    print(f"host={host} user={user}(uid={uid_text}) os={os_text} shell={shell_text}")
+
+    policy = "restricted" if result.get("restrict_to_root") else "unrestricted"
+    ro = [_sanitize_display(str(item)) for item in (result.get("readonly_roots") or [])]
+    rw = [_sanitize_display(str(item)) for item in (result.get("writable_roots") or [])]
+    ro_part = f" readonly_roots={','.join(ro)}" if ro else ""
+    rw_part = f" writable_roots={','.join(rw)}" if rw else ""
+    tools = result.get("tools") or {}
+    tools_text = ",".join(
+        f"{name}:{'y' if tools.get(name) else 'n'}"
+        for name in ("rg", "git", "python3", "sudo")
+    )
+    print(
+        f"policy={policy}{ro_part}{rw_part} output_limit={result.get('output_limit')} "
+        f"tools={tools_text}"
+    )
+    return 0
 
 
 def _cmd_ls(args: argparse.Namespace) -> int:
@@ -402,17 +546,60 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
 
 def _cmd_read(args: argparse.Namespace) -> int:
+    tail_mode = args.tail_lines is not None or args.tail_bytes is not None
+    if tail_mode:
+        if args.tail_lines is not None and args.tail_bytes is not None:
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                "--tail-lines and --tail-bytes are mutually exclusive",
+            )
+        if args.start_line is not None or args.end_line is not None or args.line_numbers:
+            raise ClientError(
+                "INVALID_ARGUMENT",
+                "--tail-lines/--tail-bytes cannot be combined with --start-line, --end-line, or -n/--line-numbers",
+            )
+        if args.tail_lines is not None and args.tail_lines < 1:
+            raise ClientError("INVALID_ARGUMENT", "--tail-lines must be >= 1")
+        if args.tail_bytes is not None and args.tail_bytes < 1:
+            raise ClientError("INVALID_ARGUMENT", "--tail-bytes must be >= 1")
+        result = _call(
+            args,
+            "read",
+            rel_path=args.path,
+            tail_lines=args.tail_lines,
+            tail_bytes=args.tail_bytes,
+        )
+        if _wants_json(args):
+            _print_json(result)
+            return 0
+        eol = result.get("eol")
+        eol_suffix = f" eol={eol}" if eol in ("crlf", "mixed") else ""
+        trunc_suffix = " truncated=true" if result.get("content_truncated") else ""
+        print(
+            f"# path={result['path']} mode=tail lines={result['lines_returned']} "
+            f"byte_offset={result['byte_offset']}/{result['file_size']} "
+            f"sha256=none{eol_suffix}{trunc_suffix}"
+        )
+        _write_text(result["content"])
+        if result.get("content_truncated"):
+            print(
+                "[tail content truncated (output limit or 4 MiB scan cap reached); showing newest content; "
+                "use smaller --tail-lines/--tail-bytes or inspect with ghosthand exec]"
+            )
+        return 0
+
+    start_line = 1 if args.start_line is None else args.start_line
     result = _call(
         args,
         "read",
         rel_path=args.path,
-        start_line=args.start_line,
+        start_line=start_line,
         end_line=args.end_line,
     )
     if _wants_json(args):
         _print_json(result)
         return 0
-    if args.start_line > result["total_lines"]:
+    if start_line > result["total_lines"]:
         shown_end: int | None = None
         lines_label = "empty"
     else:
@@ -420,15 +607,15 @@ def _cmd_read(args: argparse.Namespace) -> int:
             shown_end = result["end_line"]
         else:
             default_end = (
-                args.start_line + 199 if args.end_line is None else args.end_line
+                start_line + 199 if args.end_line is None else args.end_line
             )
             shown_end = min(default_end, result["total_lines"])
         if shown_end is None:
             lines_label = "empty"
         elif result.get("content_truncated"):
-            lines_label = f"{args.start_line}-{shown_end} (truncated)"
+            lines_label = f"{start_line}-{shown_end} (truncated)"
         else:
-            lines_label = f"{args.start_line}-{shown_end}"
+            lines_label = f"{start_line}-{shown_end}"
     eol = result.get("eol")
     eol_suffix = f" eol={eol}" if eol in ("crlf", "mixed") else ""
     print(
@@ -439,10 +626,10 @@ def _cmd_read(args: argparse.Namespace) -> int:
     content = raw_content
     if args.line_numbers and content:
         lines = list(io.StringIO(content, newline=""))
-        width = len(str(args.start_line + len(lines) - 1))
+        width = len(str(start_line + len(lines) - 1))
         content = "".join(
             f"{line_no:>{width}} | {line}"
-            for line_no, line in enumerate(lines, args.start_line)
+            for line_no, line in enumerate(lines, start_line)
         )
     _write_text(content)
     if result.get("content_truncated"):
@@ -450,7 +637,7 @@ def _cmd_read(args: argparse.Namespace) -> int:
             resume = (
                 shown_end + 1 if raw_content.endswith(("\n", "\r")) else shown_end
             )
-            if resume == args.start_line:
+            if resume == start_line:
                 print(
                     f"[content truncated at output limit; line {shown_end} exceeds output limit; "
                     f"skip with --start-line {shown_end + 1} or slice with ghosthand exec]"
@@ -784,15 +971,37 @@ def _cmd_push(args: argparse.Namespace) -> int:
     return 0
 
 
+def _exec_stdin_data(args: argparse.Namespace) -> str | None:
+    if args.input_text is not None:
+        return args.input_text
+    if args.input_b64 is not None:
+        return _decode_b64_utf8(args.input_b64, source="--input-b64")
+    if args.input_stdin:
+        return _read_stdin_text()
+    if args.input_stdin_b64:
+        return _read_stdin_b64()
+    if args.input_file is not None:
+        return _read_local_text(args.input_file)
+    return None
+
+
 def _cmd_exec(args: argparse.Namespace) -> int:
+    if (args.stdin or args.stdin_b64) and (args.input_stdin or args.input_stdin_b64):
+        raise ClientError(
+            "INVALID_ARGUMENT",
+            "Cannot read both the command and --input-stdin/--input-stdin-b64 from local stdin",
+        )
+    command = _command_text(args)
+    stdin_data = _exec_stdin_data(args)
     result = _call(
         args,
         "exec",
-        command=_command_text(args),
+        command=command,
         cwd=args.cwd,
         timeout=args.timeout,
         max_output_chars=args.max_output_chars,
         merge_stderr=True if args.merge_stderr else None,
+        stdin=stdin_data,
     )
     if _wants_json(args):
         _print_json(result)
@@ -869,7 +1078,6 @@ def _cmd_output(args: argparse.Namespace) -> int:
     if _wants_json(args):
         _print_json(result)
         return 0
-    _write_text(result["content"])
     next_offset = "eof" if result["next_offset"] is None else result["next_offset"]
     extras: list[str] = []
     if "omitted_start" in result and "omitted_end" in result:
@@ -879,10 +1087,13 @@ def _cmd_output(args: argparse.Namespace) -> int:
     if result["cached_chars"] < result["total_chars"]:
         extras.append("capture_truncated=true")
     suffix = "".join(f" {item}" for item in extras)
-    print(
-        f"[stream={result['stream']} offset={result['offset']} next_offset={next_offset} "
-        f"cached_chars={result['cached_chars']} total_chars={result['total_chars']}{suffix}]"
+    meta = (
+        f"stream={result['stream']} offset={result['offset']} next_offset={next_offset} "
+        f"cached_chars={result['cached_chars']} total_chars={result['total_chars']}{suffix}"
     )
+    print(f"# {meta}")
+    _write_text(result["content"])
+    print(f"[{meta}]")
     return 0
 
 
@@ -919,13 +1130,15 @@ def _cmd_job_status(args: argparse.Namespace) -> int:
     if _wants_json(args):
         _print_json(result)
         return 0
-    _write_text(result.get("content") or "")
     exit_code = "-" if result.get("exit_code") is None else result["exit_code"]
     truncated = " log_truncated=true" if result.get("log_truncated") else ""
-    print(
-        f"[job_id={result['job_id']} state={result.get('state')} exit_code={exit_code} "
-        f"next_offset={result.get('next_offset')} available_chars={result.get('available_chars')}{truncated}]"
+    meta = (
+        f"job_id={result['job_id']} state={result.get('state')} exit_code={exit_code} "
+        f"next_offset={result.get('next_offset')} available_chars={result.get('available_chars')}{truncated}"
     )
+    print(f"# {meta}")
+    _write_text(result.get("content") or "")
+    print(f"[{meta}]")
     return 0
 
 
@@ -1266,14 +1479,14 @@ def _cmd_update(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     # Shared options with SUPPRESS defaults so they work before or after the subcommand
     # without a subparser resetting a value given earlier.
-    json_only = argparse.ArgumentParser(add_help=False)
+    json_only = _ArgumentParser(add_help=False)
     json_only.add_argument(
         "--json",
         action="store_true",
         default=argparse.SUPPRESS,
         help="print the raw structured JSON result",
     )
-    common = argparse.ArgumentParser(add_help=False, parents=[json_only])
+    common = _ArgumentParser(add_help=False, parents=[json_only])
     common.add_argument(
         "-C",
         "--project-dir",
@@ -1281,7 +1494,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="local project directory; .ghosthand.env is searched upward from it (default: .)",
     )
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="ghosthand",
         parents=[common],
         description="Operate a remote SSH / local WSL project configured by .ghosthand.env "
@@ -1381,6 +1594,13 @@ def build_parser() -> argparse.ArgumentParser:
             help="custom skills directory: <PATH>/ghosthand/SKILL.md",
         )
 
+    add(
+        commands,
+        "info",
+        "Show remote host, user, root, and toolchain overview",
+        _cmd_info,
+    )
+
     sub = add(commands, "ls", "List a remote directory", _cmd_ls)
     sub.add_argument(
         "path",
@@ -1445,25 +1665,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="filter files by glob pattern; repeatable, prefix with ! to exclude",
     )
 
-    sub = add(commands, "read", "Read a line range with full-file sha256", _cmd_read)
+    sub = add(
+        commands,
+        "read",
+        "Read a line range with full-file sha256, or the tail of a file",
+        _cmd_read,
+    )
     sub.add_argument(
         "path",
         help="remote file path: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config",
     )
     sub.add_argument(
-        "--start-line", type=int, default=1, help="1-based start line inclusive (default: 1)"
+        "--start-line",
+        type=int,
+        default=None,
+        help="1-based start line inclusive (default: 1; mutually exclusive with --tail-lines/--tail-bytes)",
     )
     sub.add_argument(
         "--end-line",
         type=int,
         default=None,
-        help="end line inclusive (default: start_line + 199)",
+        help="end line inclusive (default: start_line + 199; mutually exclusive with --tail-lines/--tail-bytes)",
+    )
+    sub.add_argument(
+        "--tail-lines",
+        type=int,
+        default=None,
+        metavar="N",
+        help="read the last N lines (bypasses 32 MiB limit; mutually exclusive with --tail-bytes/--start-line/--end-line/-n)",
+    )
+    sub.add_argument(
+        "--tail-bytes",
+        type=int,
+        default=None,
+        metavar="N",
+        help="read the last N bytes, up to 4 MiB (bypasses 32 MiB limit; mutually exclusive with --tail-lines/--start-line/--end-line/-n)",
     )
     sub.add_argument(
         "-n",
         "--line-numbers",
         action="store_true",
-        help="prefix each line with its 1-based line number (text output)",
+        help="prefix each line with its 1-based line number (text output; line-range mode only)",
     )
 
     sub = add(commands, "write", "Atomically write a whole UTF-8 file", _cmd_write)
@@ -1584,6 +1826,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub = add(commands, "exec", "Run a non-interactive shell command", _cmd_exec)
+    sub.epilog = (
+        "PowerShell tip: for commands containing $, Go templates ({{...}}), mixed quotes, "
+        "pipes (|), or non-ASCII text, pass the command via --stdin-b64 or --command-b64. "
+        "To feed stdin data into a command (e.g. `python3 -`), use --input-stdin-b64, "
+        "--input-b64, --input-stdin, --input-file, or --input."
+    )
     sub.add_argument("--timeout", type=int, default=30, help="seconds (default: 30)")
     sub.add_argument(
         "--max-output-chars",
@@ -1595,6 +1843,36 @@ def build_parser() -> argparse.ArgumentParser:
         "--merge-stderr",
         action="store_true",
         help="merge remote stderr into stdout chronologically (2>&1)",
+    )
+    stdin_input = sub.add_mutually_exclusive_group()
+    stdin_input.add_argument(
+        "--input",
+        dest="input_text",
+        metavar="TEXT",
+        default=None,
+        help="inline UTF-8 stdin data for the remote command",
+    )
+    stdin_input.add_argument(
+        "--input-b64",
+        metavar="BASE64",
+        default=None,
+        help="inline ASCII Base64-encoded UTF-8 stdin data for the remote command (exact bytes)",
+    )
+    stdin_input.add_argument(
+        "--input-stdin",
+        action="store_true",
+        help="read UTF-8 stdin data for the remote command from local stdin",
+    )
+    stdin_input.add_argument(
+        "--input-stdin-b64",
+        action="store_true",
+        help="read ASCII Base64-encoded UTF-8 stdin data for the remote command from local stdin (exact bytes)",
+    )
+    stdin_input.add_argument(
+        "--input-file",
+        metavar="LOCAL_PATH",
+        default=None,
+        help="read UTF-8 stdin data for the remote command from a local file",
     )
     add_command_input(sub)
 
@@ -1845,11 +2123,12 @@ def _skip_global_options(argv: list[str]) -> list[str]:
 
 
 def _normalize_dash_values(arguments: list[str]) -> list[str]:
-    """Allow leading-dash values after -e/--pattern/-g/--glob/--old/--new/--content without requiring `=`."""
+    """Allow leading-dash values after -e/--pattern/-g/--glob/--old/--new/--content/--input without requiring `=`."""
     rest = _skip_global_options(arguments)
     if not rest or rest[0] not in _VALUE_OPTIONS_BY_CMD:
         return arguments
-    value_opts, known_opts = _VALUE_OPTIONS_BY_CMD[rest[0]]
+    cmd = rest[0]
+    value_opts, known_opts = _VALUE_OPTIONS_BY_CMD[cmd]
     start = len(arguments) - len(rest) + 1
     out = list(arguments[:start])
     index = start
@@ -1870,9 +2149,34 @@ def _normalize_dash_values(arguments: list[str]) -> list[str]:
                 out.append(f"{token}={nxt}")
                 index += 2
                 continue
+            if cmd == "exec" and not nxt.startswith("-"):
+                out.extend((token, nxt))
+                index += 2
+                continue
+        if cmd == "exec":
+            # Stop before the REMAINDER command so flags inside the remote command are never rewritten.
+            if token in _EXEC_VALUE_OPTIONS and token not in value_opts:
+                if index + 1 < len(arguments):
+                    out.extend((token, arguments[index + 1]))
+                    index += 2
+                    continue
+                out.append(token)
+                index += 1
+                continue
+            opt_name = token.split("=", 1)[0]
+            if (
+                token in known_opts
+                or opt_name in _EXEC_VALUE_OPTIONS
+                or (token.startswith("-C") and len(token) > 2)
+            ):
+                out.append(token)
+                index += 1
+                continue
+            out.extend(arguments[index:])
+            break
         out.append(token)
         index += 1
-    if rest[0] == "search":
+    if cmd == "search":
         # Allow intermixed recognized search flags between pattern and sub_paths (e.g. `search pat -i src`).
         opt_tokens: list[str] = []
         pos_tokens: list[str] = []

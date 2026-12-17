@@ -22,6 +22,7 @@ from uuid import uuid4
 import anyio
 
 from .errors import GhosthandError
+from .exec_output import _is_peer_closed_pipe
 from .settings import Settings
 
 logger = logging.getLogger("ghosthand")
@@ -221,6 +222,15 @@ class _TextStreamWriter:
             return
         with suppress(BrokenPipeError, ConnectionResetError, OSError):
             self._stream.write(data.encode("utf-8"))
+
+    async def drain(self) -> None:
+        if self._stream.is_closing():
+            return
+        try:
+            await self._stream.drain()
+        except OSError as exc:
+            if not _is_peer_closed_pipe(exc):
+                raise
 
     def write_eof(self) -> None:
         if self._stream.is_closing():

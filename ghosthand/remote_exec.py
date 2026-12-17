@@ -9,6 +9,7 @@ from contextlib import suppress
 from pathlib import PurePosixPath
 from time import monotonic
 from typing import Any
+from uuid import uuid4
 
 import anyio
 import asyncssh
@@ -16,7 +17,7 @@ from asyncssh.constants import FILEXFER_TYPE_DIRECTORY, FILEXFER_TYPE_REGULAR
 
 from .backend import ProjectContext, RemoteConnection, RemoteFileSystem
 from .errors import GhosthandError
-from .exec_output import OutputBuffer, PagedOutputBuffer, collect_streams
+from .exec_output import OutputBuffer, PagedOutputBuffer, collect_streams, drain_stream
 from .remote_files import (
     parse_read_path,
     parse_write_path,
@@ -135,6 +136,7 @@ async def run_command(
     search: bool = False,
     max_output_chars: int | None = None,
     merge_stderr: bool = False,
+    stdin: str | None = None,
 ) -> dict[str, Any]:
     limit = _resolve_output_limit(project.settings.output_limit, max_output_chars)
     streams = (
@@ -154,17 +156,22 @@ async def run_command(
     async def run() -> int | None:
         nonlocal process, group
         # Wait for the isolated process group ID before starting the command.
-        if merge_stderr and not search:
+        redir = " 2>&1" if merge_stderr and not search else ""
+        if stdin is None:
+            ready_marker: str | None = None
             wrapper = (
                 'printf "%s\\n" "$$" >&2; '
                 'IFS= read -r start && [ "$start" = start ] || exit 125; '
-                'exec "${SHELL:-/bin/sh}" -c "$1" 2>&1'
+                f'exec "${{SHELL:-/bin/sh}}" -c "$1"{redir}'
             )
         else:
+            # Two-step stderr handshake guarantees `read -r start` finishes before any stdin bytes are sent.
+            ready_marker = f"GH-STDIN-{uuid4().hex}"
             wrapper = (
                 'printf "%s\\n" "$$" >&2; '
                 'IFS= read -r start && [ "$start" = start ] || exit 125; '
-                'exec "${SHELL:-/bin/sh}" -c "$1"'
+                f'printf "%s\\n" "{ready_marker}" >&2; '
+                f'exec "${{SHELL:-/bin/sh}}" -c "$1"{redir}'
             )
         # setsid --wait keeps the session leader alive so PGID stays pinned until the command exits.
         q_cwd = shlex.quote(str(cwd))
@@ -184,8 +191,17 @@ async def run_command(
             )
         group = int(header)
         process.stdin.write("start\n")
-        process.stdin.write_eof()
-        return await collect_streams(process, stdout, stderr)
+        if ready_marker is None:
+            process.stdin.write_eof()
+            return await collect_streams(process, stdout, stderr)
+        await drain_stream(process.stdin)
+        ack = (await process.stderr.readline()).rstrip("\r\n")
+        if ack != ready_marker:
+            raise GhosthandError(
+                "EXEC_START_FAILED",
+                "Could not initialize remote process stdin",
+            )
+        return await collect_streams(process, stdout, stderr, stdin_data=stdin)
 
     async def cancel_group() -> str:
         # Use clean_path on WSL so ps/awk/kill resolve to Linux binaries instead of Windows tools.
@@ -216,7 +232,7 @@ async def run_command(
         try:
             exit_code = await asyncio.wait_for(run(), timeout)
             state = "exited" if exit_code is not None else "unknown"
-        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        except BaseException as exc:
             state = "unknown"
             # Kill the Linux process group BEFORE closing wsl.exe in finally; killing wsl.exe alone orphans Linux children.
             if group is not None:
@@ -227,7 +243,7 @@ async def run_command(
                     ),
                 ):
                     state = await cancel_group()
-            if isinstance(exc, asyncio.CancelledError):
+            if not isinstance(exc, asyncio.TimeoutError):
                 raise
             # Re-raise external cancellation if it arrived while cancel_group was shielded.
             await anyio.lowlevel.checkpoint_if_cancelled()
@@ -290,6 +306,7 @@ async def execute(
     timeout: int,
     max_output_chars: int | None = None,
     merge_stderr: bool = False,
+    stdin: str | None = None,
 ) -> dict[str, Any]:
     settings = project.settings
     restrict = settings.effective_restrict_to_root
@@ -302,6 +319,8 @@ async def execute(
         )
     if not isinstance(merge_stderr, bool):
         raise GhosthandError("INVALID_ARGUMENT", "merge_stderr must be a boolean")
+    if stdin is not None and not isinstance(stdin, str):
+        raise GhosthandError("INVALID_ARGUMENT", "stdin must be a string")
     _resolve_output_limit(settings.output_limit, max_output_chars)
     settings.check_command(command)
     async with project._session() as (connection, sftp, root):
@@ -320,6 +339,7 @@ async def execute(
             timeout,
             max_output_chars=max_output_chars,
             merge_stderr=merge_stderr,
+            stdin=stdin,
         )
     return with_exec_details(result, details)
 

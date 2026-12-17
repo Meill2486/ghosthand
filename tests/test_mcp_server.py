@@ -181,6 +181,7 @@ async def test_stdio_lists_default_tools(project_env, remote_root, server_script
             tool.inputSchema["additionalProperties"] is False for tool in tools.tools
         )
         assert {tool.name for tool in tools.tools} == {
+            "ssh_info",
             "ssh_exec",
             "ssh_job_start",
             "ssh_job_status",
@@ -231,6 +232,7 @@ async def test_stdio_lists_sudo_guidance_when_enabled(project_env, server_script
 
     descriptions = {tool.name: tool.description for tool in tools.tools}
     assert set(descriptions) == {
+        "ssh_info",
         "ssh_exec",
         "ssh_job_start",
         "ssh_job_status",
@@ -274,6 +276,7 @@ async def test_stdio_defers_missing_settings_until_tool_call(
         env={},
     )
     calls = {
+        "ssh_info": {},
         "ssh_exec": {"command": "true"},
         "ssh_job_start": {"command": "true"},
         "ssh_job_status": {"job_id": "a" * 32},
@@ -334,7 +337,7 @@ async def test_stdio_loads_project_dotenv_with_precedence(
     ):
         await session.initialize()
         tools = await session.list_tools()
-        assert len(tools.tools) == 12
+        assert len(tools.tools) == 13
         result = await session.call_tool("ssh_read_file", {"rel_path": "../outside"})
         assert result.isError
         assert result.structuredContent is not None

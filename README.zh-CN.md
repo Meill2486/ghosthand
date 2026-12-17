@@ -108,9 +108,12 @@ ghosthand -C D:\work\my-app ls .
 
 ## 日常使用与维护
 
-装好 Skill 并在项目目录配置 `.ghosthand.env` 后，AI Agent 会自动通过 `ghosthand` 完成远端操作（`ls`、`search`、`read`、`patch`、`write`、`pull`、`push`、`exec`、`output`、`job`、`sudo`）。完整命令约定与面向 Agent 的调用规范请见 [ghosthand/templates/skill/SKILL.md](ghosthand/templates/skill/SKILL.md) 或执行 `ghosthand <command> --help`。
+装好 Skill 并在项目目录配置 `.ghosthand.env` 后，AI Agent 会自动通过 `ghosthand` 完成远端操作（`info`、`ls`、`search`、`read`、`patch`、`write`、`pull`、`push`、`exec`、`output`、`job`、`sudo`）。完整命令约定与面向 Agent 的调用规范请见 [ghosthand/templates/skill/SKILL.md](ghosthand/templates/skill/SKILL.md) 或执行 `ghosthand <command> --help`。
 
+- `ghosthand info` / `ssh_info`：单次只读往返探测远端目标、传输模式（`ssh`/`wsl`）、解析后的 `root` 与可写性、路径策略、`sudo_enabled`、`output_limit`、主机/用户/OS/内核/Shell 及可用工具（`rg`、`git`、`python3`、`sudo`），WSL 模式额外返回 `wsl_distro`。
+- `ghosthand read --tail-lines N` / `--tail-bytes N`（`ssh_read_file`）：以偏移读取绕过 32 MiB 全量限制（扫描或字节上限 4 MiB），受 `SSH_MAX_OUTPUT_CHARS` 截断时优先保留最新末尾内容。
 - `ghosthand search` / `ssh_search`：支持多路径搜索（CLI 可传多个位置参数如 `ghosthand search "pattern" src app.py`；MCP/Daemon 新增与非默认 `sub_path` 互斥的 `paths` 列表）、`-e`/`--pattern`（或 `--`）传入 `-` 开头模式，并自动探测低版本 `rg` / `git grep` 能力（无额外 SSH 往返）。
+- `ghosthand exec` / `ssh_exec` 标准输入与 PowerShell 传参：通过 `--input`、`--input-b64`、`--input-stdin`、`--input-stdin-b64` 或 `--input-file`（MCP 为 `stdin`）传递独立 UTF-8 标准输入数据，`--stdin`/`--stdin-b64` 仅用于 Shell 命令本身。在 Windows PowerShell（5.1 与 7）下，含 `$` 变量、Go 模板（`{{...}}`）、混合引号、`awk`/`jq` 或管道 `|` 的命令请直接用 `--stdin-b64` 或 `--command-b64` 传入而不要手工转义；向内联解释器传数据可用 `--input-stdin-b64 -- python3 -`。截断后的 `exec` 输出会在 `stdout` 前置 `[truncated ... output_id=...]`，`output` / `job status` 会在正文前前置 `# ...` 分页头，防止外层终端尾部截断丢失 `output_id`、`next_offset` 或 `state`。
 - `ghosthand patch`：支持单处编辑 `--old-b64` / `--new-b64`（精确 UTF-8 字节，可与 `--old`/`--new`/`--delete` 组合），以及 `--unified` 搭配 `--stdin` / `--stdin-b64` / `--edits-file` / `--edits-b64` 传入单文件多 hunk unified diff（自动将 CRLF 规范为 LF，兼容 Windows PowerShell 5.1 与 PowerShell 7 的 here-string）：
 
 ```powershell

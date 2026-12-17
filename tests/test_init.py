@@ -37,7 +37,7 @@ def test_ssh_default_init_parses_with_settings(project_env, capsys):
     assert not settings.is_wsl
     assert settings.host == "dev.example.com"
     assert settings.user == "developer"
-    assert settings.root == PurePosixPath("/srv/project")
+    assert settings.root == PurePosixPath("/")
     assert settings.known_hosts == str(Path("~/.ssh/known_hosts").expanduser())
 
 
@@ -160,7 +160,7 @@ def test_wsl_default_and_explicit_init_parse_with_settings(project_env):
     assert default_settings.is_wsl
     assert default_settings.wsl_distro == "*"
     assert default_settings.wsl_user is None
-    assert default_settings.root == PurePosixPath("/home/developer/project")
+    assert default_settings.root == PurePosixPath("/home")
     assert (default_target / "AGENTS.md").read_text(encoding="utf-8") == read_template(
         "wsl", "AGENTS.md"
     )
