@@ -6,6 +6,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import asyncssh
@@ -39,7 +40,8 @@ async def test_stat_regular_file_fast_sha256_and_no_sha256(
         mtime=1700000100,
     )
 
-    # Fast path: connection.run returns sha256sum output without opening SFTP file.
+    # 1. Backwards-compatible fast path: plain sha256sum output without owner markers skips SFTP open
+    # and does not poison the owner cache with None.
     connection.run = AsyncMock(
         return_value=SimpleNamespace(
             exit_status=0,
@@ -54,32 +56,58 @@ async def test_stat_regular_file_fast_sha256_and_no_sha256(
     assert res["mode"] == "0644"
     assert res["uid"] == 1000
     assert res["gid"] == 2000
+    assert res["user"] is None
+    assert res["group"] is None
     assert res["mtime"] == 1700000100
     assert res["sha256"] == expected_hash
     assert "symlink_target" not in res
     connection.run.assert_awaited_once()
     events.open.assert_not_called()
 
-    # Fallback path: when connection.run fails or returns invalid output, falls back to SFTP streaming.
+    # 2. Fallback path: when connection.run fails or returns invalid output, falls back to SFTP streaming
+    # and still does not poison the owner cache.
     connection.run.reset_mock()
     connection.run.return_value = SimpleNamespace(exit_status=127, stdout="not-a-hash")
     res_fallback = await project.ssh_stat("app.txt")
     assert res_fallback["sha256"] == expected_hash
+    assert res_fallback["user"] is None
+    assert res_fallback["group"] is None
     events.open.assert_called_once_with(f"{remote_root}/app.txt", "rb")
 
-    # include_sha256=False skips both remote command and SFTP open.
+    # 3. Combined single-RTT probe resolves sha256 + user + group together and populates connection cache.
+    connection.run.reset_mock()
+    events.open.reset_mock()
+    connection.run.return_value = SimpleNamespace(
+        exit_status=0,
+        stdout=f"GH_USER=staticsites\nGH_GROUP=www-data\n{expected_hash}  {remote_root}/app.txt\n",
+    )
+    res_combined = await project.ssh_stat("app.txt")
+    assert res_combined["sha256"] == expected_hash
+    assert res_combined["user"] == "staticsites"
+    assert res_combined["group"] == "www-data"
+    connection.run.assert_awaited_once()
+    events.open.assert_not_called()
+
+    # 4. include_sha256=False with cached uid/gid skips both remote command and SFTP open.
     connection.run.reset_mock()
     events.open.reset_mock()
     res_no_hash = await project.ssh_stat("app.txt", include_sha256=False)
     assert res_no_hash["sha256"] is None
     assert res_no_hash["size"] == len(payload)
+    assert res_no_hash["user"] == "staticsites"
+    assert res_no_hash["group"] == "www-data"
     connection.run.assert_not_awaited()
     events.open.assert_not_called()
 
 
 async def test_stat_directory_skips_sha256(remote, remote_root):
     project, _, connection, sftp = remote
-    connection.run = AsyncMock()
+    connection.run = AsyncMock(
+        return_value=SimpleNamespace(
+            exit_status=0,
+            stdout="GH_USER=root\nGH_GROUP=wheel\n",
+        )
+    )
     sftp.lstat.return_value = asyncssh.SFTPAttrs(
         type=FILEXFER_TYPE_DIRECTORY,
         size=4096,
@@ -92,7 +120,19 @@ async def test_stat_directory_skips_sha256(remote, remote_root):
     assert res["path"] == remote_root
     assert res["type"] == "directory"
     assert res["mode"] == "0755"
+    assert res["user"] == "root"
+    assert res["group"] == "wheel"
     assert res["sha256"] is None
+    connection.run.assert_awaited_once()
+    assert "sha256" not in connection.run.call_args.args[0]
+    sftp.open.assert_not_called()
+
+    # Repeated stat for the same uid/gid uses the per-connection cache with zero remote probes.
+    connection.run.reset_mock()
+    cached = await project.ssh_stat(".")
+    assert cached["user"] == "root"
+    assert cached["group"] == "wheel"
+    assert cached["sha256"] is None
     connection.run.assert_not_awaited()
     sftp.open.assert_not_called()
 
@@ -101,10 +141,15 @@ async def test_stat_symlinks_in_root_dangling_and_escape_blocked(
     remote, remote_root
 ):
     project, _, connection, sftp = remote
-    connection.run = AsyncMock()
+    connection.run = AsyncMock(
+        return_value=SimpleNamespace(
+            exit_status=0,
+            stdout="GH_USER=developer\nGH_GROUP=staff\n",
+        )
+    )
     sftp.readlink = AsyncMock()
 
-    # 1. Valid in-root symlink reports type="symlink", symlink_target, target_type, sha256=None.
+    # 1. Valid in-root symlink reports type="symlink", symlink_target, target_type, sha256=None, and resolves owner.
     sftp.realpath.side_effect = {
         remote_root: remote_root,
         f"{remote_root}/link": f"{remote_root}/real.txt",
@@ -127,11 +172,16 @@ async def test_stat_symlinks_in_root_dangling_and_escape_blocked(
     assert res["type"] == "symlink"
     assert res["symlink_target"] == "real.txt"
     assert res["target_type"] == "file"
+    assert res["user"] == "developer"
+    assert res["group"] == "staff"
     assert res["sha256"] is None
-    connection.run.assert_not_awaited()
+    connection.run.assert_awaited_once()
+    assert "sha256" not in connection.run.call_args.args[0]
     sftp.open.assert_not_called()
 
-    # 2. Dangling in-root symlink returns target_type=None and sha256=None.
+    # 2. Dangling in-root symlink with cached uid/gid returns target_type=None, sha256=None, and zero probes.
+    connection.run.reset_mock()
+
     async def dangling_realpath(path: str) -> str:
         if path == remote_root:
             return remote_root
@@ -143,13 +193,27 @@ async def test_stat_symlinks_in_root_dangling_and_escape_blocked(
     assert dangling["type"] == "symlink"
     assert dangling["symlink_target"] == "missing.txt"
     assert dangling["target_type"] is None
+    assert dangling["user"] == "developer"
+    assert dangling["group"] == "staff"
     assert dangling["sha256"] is None
+    connection.run.assert_not_awaited()
 
-    # 3. Dangling symlink pointing outside root is blocked with PATH_OUTSIDE_ROOT.
+    # Use uncached uid/gid on escaping symlinks to prove authorization blocks BEFORE any connection.run probe.
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_SYMLINK,
+        size=11,
+        permissions=0o120777,
+        uid=999,
+        gid=998,
+        mtime=1700000300,
+    )
+
+    # 3. Dangling symlink pointing outside root is blocked with PATH_OUTSIDE_ROOT before any probe.
     sftp.readlink.return_value = "/etc/shadow"
     with pytest.raises(GhosthandError) as dangling_esc:
         await project.ssh_stat("dangling_escape")
     assert dangling_esc.value.error_code == "PATH_OUTSIDE_ROOT"
+    connection.run.assert_not_awaited()
 
     # 4. Symlink resolving outside root is strictly blocked under relative path and restrict_to_root=True.
     project.settings = replace(project.settings, restrict_to_root=True)
@@ -171,6 +235,7 @@ async def test_stat_symlinks_in_root_dangling_and_escape_blocked(
     with pytest.raises(GhosthandError) as abs_blocked:
         await project.ssh_stat("/etc/passwd")
     assert abs_blocked.value.error_code == "PATH_OUTSIDE_ROOT"
+    connection.run.assert_not_awaited()
 
 
 async def test_stat_readonly_roots_and_unrestricted_absolute(
@@ -260,7 +325,202 @@ async def test_stat_wsl_fs_roundtrip(tmp_path, monkeypatch):
         assert res["path"] == "/root/data.bin"
         assert res["type"] == "file"
         assert res["size"] == len(payload)
+        assert res["user"] is None if os.name == "nt" else isinstance(res["user"], (str, type(None)))
+        assert res["group"] is None if os.name == "nt" else isinstance(res["group"], (str, type(None)))
         assert isinstance(res["mtime"], float)
         assert res["sha256"] == sha256(payload).hexdigest()
     finally:
         await project.close()
+
+
+async def test_stat_owner_attrs_unmapped_cache_and_wsl_posix_resolution(
+    remote, mock_files, remote_root, monkeypatch
+):
+    from ghosthand import remote_files, wsl_backend
+
+    # Verify all POSIX probe scripts avoid single quotes, '!', and newlines for shell-agnostic shlex.quote.
+    for script in (
+        remote_files._REMOTE_SHA256_SCRIPT,
+        remote_files._REMOTE_OWNER_ONLY_SCRIPT,
+        remote_files._REMOTE_STAT_SHA256_OWNER_SCRIPT,
+    ):
+        assert "'" not in script
+        assert "!" not in script
+        assert "\n" not in script
+
+    project, _, connection, sftp = remote
+    body = b"sftp4 payload\n"
+    mock_files(sftp, body)
+
+    # 1. SFTP v4+ attrs carrying owner/group directly skip remote owner lookup completely.
+    connection.run = AsyncMock()
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR,
+        size=len(body),
+        permissions=0o100640,
+        uid=995,
+        gid=994,
+        owner="staticsites",
+        group="staticsites",
+        mtime=1700000400,
+    )
+    direct = await project.ssh_stat("v4.txt", include_sha256=False)
+    assert direct["uid"] == 995
+    assert direct["gid"] == 994
+    assert direct["user"] == "staticsites"
+    assert direct["group"] == "staticsites"
+    connection.run.assert_not_awaited()
+
+    # 2. Unmapped numeric uid/gid (exit_status=0, empty GH_USER=/GH_GROUP=) resolves to None and caches None.
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR,
+        size=len(body),
+        permissions=0o100640,
+        uid=65534,
+        gid=65533,
+        mtime=1700000400,
+    )
+    connection.run = AsyncMock(
+        return_value=SimpleNamespace(
+            exit_status=0,
+            stdout="GH_USER=\nGH_GROUP=\n",
+        )
+    )
+    unmapped1 = await project.ssh_stat("orphan.txt", include_sha256=False)
+    assert unmapped1["user"] is None
+    assert unmapped1["group"] is None
+    connection.run.assert_awaited_once()
+
+    connection.run.reset_mock()
+    unmapped2 = await project.ssh_stat("orphan.txt", include_sha256=False)
+    assert unmapped2["user"] is None
+    assert unmapped2["group"] is None
+    connection.run.assert_not_awaited()
+
+    # 3. Non-numeric / negative / bool uid/gid never trigger a remote shell probe, and transient probe errors never break stat.
+    sftp.lstat.return_value = SimpleNamespace(
+        type=FILEXFER_TYPE_DIRECTORY,
+        size=4096,
+        permissions=0o755,
+        uid=True,
+        gid=-1,
+        mtime=1700000400,
+    )
+    weird = await project.ssh_stat("dir_bad_ugid", include_sha256=False)
+    assert weird["user"] is None
+    assert weird["group"] is None
+    connection.run.assert_not_awaited()
+
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_DIRECTORY,
+        size=4096,
+        permissions=0o755,
+        uid=4242,
+        gid=4243,
+        mtime=1700000400,
+    )
+    connection.run.side_effect = OSError("probe channel rejected")
+    degraded = await project.ssh_stat("dir_err", include_sha256=False)
+    assert degraded["uid"] == 4242
+    assert degraded["gid"] == 4243
+    assert degraded["user"] is None
+    assert degraded["group"] is None
+
+    # 4. WSL _stat_info on POSIX resolves pwd/grp in-process (catching KeyError -> None) and populates WSLFileAttrs.
+    monkeypatch.setattr(wsl_fs, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(
+        wsl_fs,
+        "pwd",
+        SimpleNamespace(
+            getpwuid=lambda u: (
+                SimpleNamespace(pw_name="wsl_alice")
+                if u == 1001
+                else (_ for _ in ()).throw(KeyError(u))
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        wsl_fs,
+        "grp",
+        SimpleNamespace(
+            getgrgid=lambda g: (
+                SimpleNamespace(gr_name="wsl_devs")
+                if g == 1002
+                else (_ for _ in ()).throw(KeyError(g))
+            )
+        ),
+    )
+    fake_st = SimpleNamespace(
+        st_mode=0o100644,
+        st_size=128,
+        st_mtime=1700000500.0,
+        st_uid=1001,
+        st_gid=1002,
+    )
+    meta = wsl_fs._stat_info(cast(os.stat_result, fake_st))
+    assert meta["uid"] == 1001 and meta["user"] == "wsl_alice"
+    assert meta["gid"] == 1002 and meta["group"] == "wsl_devs"
+    wsl_attrs = wsl_backend._attrs(meta)
+    assert wsl_attrs.user == "wsl_alice" and wsl_attrs.group == "wsl_devs"
+
+    unmapped_st = SimpleNamespace(
+        st_mode=0o100644,
+        st_size=128,
+        st_mtime=1700000500.0,
+        st_uid=9999,
+        st_gid=9998,
+    )
+    unmapped_meta = wsl_fs._stat_info(cast(os.stat_result, unmapped_st))
+    assert unmapped_meta["user"] is None and unmapped_meta["group"] is None
+    unmapped_attrs = wsl_backend._attrs(unmapped_meta)
+    assert unmapped_attrs.user is None and unmapped_attrs.group is None
+
+    # L3: _stat_info(..., include_names=False) skips pwd/grp lookups (used by scandir).
+    lookup_calls = 0
+
+    def _counting_pw(u):
+        nonlocal lookup_calls
+        lookup_calls += 1
+        return SimpleNamespace(pw_name="wsl_alice")
+
+    monkeypatch.setattr(wsl_fs, "pwd", SimpleNamespace(getpwuid=_counting_pw))
+    scandir_meta = wsl_fs._stat_info(cast(os.stat_result, fake_st), include_names=False)
+    assert lookup_calls == 0
+    assert "user" not in scandir_meta and "group" not in scandir_meta
+
+
+async def test_stat_owner_parser_rejects_multiline_spoofed_markers(
+    remote, remote_root
+):
+    project, _, connection, sftp = remote
+    payload = b"hello\n"
+    expected_hash = sha256(payload).hexdigest()
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR,
+        size=len(payload),
+        permissions=0o100644,
+        uid=7001,
+        gid=7002,
+        mtime=1700000100,
+    )
+    # M4: Trailing spoofed GH_USER= after digest line must not overwrite or poison owner cache.
+    connection.run = AsyncMock(
+        return_value=SimpleNamespace(
+            exit_status=0,
+            stdout=f"GH_USER=realuser\nGH_GROUP=realgrp\n{expected_hash}  -\nGH_USER=spoofed\n",
+        )
+    )
+    res = await project.ssh_stat("tricky.txt")
+    assert res["sha256"] == expected_hash
+    assert res["user"] is None
+    assert res["group"] is None
+
+    # Subsequent lookup must NOT see poisoned "spoofed" value from cache.
+    connection.run.return_value = SimpleNamespace(
+        exit_status=0,
+        stdout="GH_USER=realuser\nGH_GROUP=realgrp\n",
+    )
+    res2 = await project.ssh_stat("tricky.txt", include_sha256=False)
+    assert res2["user"] == "realuser"
+    assert res2["group"] == "realgrp"
+

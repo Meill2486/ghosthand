@@ -539,14 +539,22 @@ def test_ghosthand_mode_default_precedence_and_validation(project_env, monkeypat
     monkeypatch.setenv("SSH_HOST", "example.invalid")
     monkeypatch.setenv("SSH_USER", "tester")
     monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
-    assert Settings.from_env().mode == "remote-workspace"
+    default_cfg = Settings.from_env()
+    assert default_cfg.mode == "remote-workspace"
+    assert default_cfg.mode_explicit is False
+    assert default_cfg.project_dir == project_env.resolve()
 
     (project_env / ".env").write_text("GHOSTHAND_MODE=ops-target\n", encoding="utf-8")
-    assert Settings.from_env().mode == "ops-target"
+    env_cfg = Settings.from_env()
+    assert env_cfg.mode == "ops-target"
+    assert env_cfg.mode_explicit is True
+    assert env_cfg.project_dir == project_env.resolve()
 
     # Empty override in .ghosthand.env clears .env back to default remote-workspace.
     (project_env / ".ghosthand.env").write_text("GHOSTHAND_MODE=\n", encoding="utf-8")
-    assert Settings.from_env().mode == "remote-workspace"
+    cleared_cfg = Settings.from_env()
+    assert cleared_cfg.mode == "remote-workspace"
+    assert cleared_cfg.mode_explicit is False
 
     # Case and whitespace insensitivity across process env and WSL mode.
     for raw, expected in (
@@ -555,7 +563,9 @@ def test_ghosthand_mode_default_precedence_and_validation(project_env, monkeypat
         ("  remote-workspace\t", "remote-workspace"),
     ):
         monkeypatch.setenv("GHOSTHAND_MODE", raw)
-        assert Settings.from_env().mode == expected
+        parsed_cfg = Settings.from_env()
+        assert parsed_cfg.mode == expected
+        assert parsed_cfg.mode_explicit is True
 
     monkeypatch.delenv("SSH_HOST")
     monkeypatch.delenv("SSH_USER")
@@ -564,6 +574,15 @@ def test_ghosthand_mode_default_precedence_and_validation(project_env, monkeypat
     wsl_cfg = Settings.from_env()
     assert wsl_cfg.is_wsl
     assert wsl_cfg.mode == "ops-target"
+    assert wsl_cfg.mode_explicit is True
+    assert wsl_cfg.project_dir == project_env.resolve()
+
+    monkeypatch.delenv("GHOSTHAND_MODE")
+    wsl_unset = Settings.from_env()
+    assert wsl_unset.is_wsl
+    assert wsl_unset.mode == "remote-workspace"
+    assert wsl_unset.mode_explicit is False
+    assert wsl_unset.project_dir == project_env.resolve()
 
     for bad_mode in ("local", "hybrid", "private-secret-mode"):
         monkeypatch.setenv("GHOSTHAND_MODE", bad_mode)

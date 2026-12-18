@@ -11,6 +11,7 @@ import os
 import posixpath
 import re
 import shlex
+from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from hashlib import sha256
@@ -19,6 +20,7 @@ from stat import S_IMODE, S_ISGID, S_ISREG, S_ISUID
 from time import monotonic
 from typing import Annotated, Any, NamedTuple, cast
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 import anyio
 import asyncssh
@@ -62,19 +64,62 @@ MAX_TAIL_SCAN_BYTES = 4 * 1024 * 1024
 MAX_BATCH_READ_FILES = 20
 _BATCH_READ_CONCURRENCY = 4
 _SFTP_READ_SIZE = 256 * 1024
+_SFTP_PIPELINE_CONCURRENCY = 6
+_OWNER_CACHE_LIMIT = 256
+_OWNER_CACHE_ATTR = "_ghosthand_owner_cache"
 _LS_SCAN_MIN = 2000
 _PROGRESS_INTERVAL_SECONDS = 1.5
-# Pure POSIX sh remote SHA-256 probe (no single quotes or newlines so shlex.quote stays shell-agnostic).
-_REMOTE_SHA256_SCRIPT = (
-    'if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"; '
-    'elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- "$1"; '
+# Pure POSIX sh remote SHA-256 and owner probes (no single quotes, '!', or newlines so shlex.quote stays shell-agnostic).
+# Feed the file via stdin redirection so filenames (which may contain newlines) never enter digest output.
+_REMOTE_SHA256_BODY = (
+    'if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; '
+    'elif command -v shasum >/dev/null 2>&1; then shasum -a 256 < "$1"; '
     'elif command -v python3 >/dev/null 2>&1; then '
     'python3 -c "import hashlib,sys; h=hashlib.sha256(); '
     'fh=open(sys.argv[1], chr(114)+chr(98)); '
     '[h.update(c) for c in iter(lambda: fh.read(262144), bytes())]; '
     'fh.close(); print(h.hexdigest())" "$1"; '
-    "else exit 127; fi"
 )
+_REMOTE_SHA256_SCRIPT = _REMOTE_SHA256_BODY + "else exit 127; fi"
+
+
+def _build_owner_probe_script(uid_arg: str, gid_arg: str) -> str:
+    return (
+        f'if [ -n "{uid_arg}" ]; then '
+        'u=""; '
+        "if command -v getent >/dev/null 2>&1; then "
+        f'e=$(getent passwd "{uid_arg}" 2>/dev/null) || e=""; u=${{e%%:*}}; '
+        "fi; "
+        'if [ -z "$u" ] && [ -r /etc/passwd ] && command -v awk >/dev/null 2>&1; then '
+        f'u=$(awk -F: -v id="{uid_arg}" "\\$3 == id {{ print \\$1; exit }}" /etc/passwd 2>/dev/null) || u=""; '
+        "fi; "
+        'printf "GH_USER=%s\\n" "$u"; '
+        "fi; "
+        f'if [ -n "{gid_arg}" ]; then '
+        'g=""; '
+        "if command -v getent >/dev/null 2>&1; then "
+        f'e=$(getent group "{gid_arg}" 2>/dev/null) || e=""; g=${{e%%:*}}; '
+        "fi; "
+        'if [ -z "$g" ] && [ -r /etc/group ] && command -v awk >/dev/null 2>&1; then '
+        f'g=$(awk -F: -v id="{gid_arg}" "\\$3 == id {{ print \\$1; exit }}" /etc/group 2>/dev/null) || g=""; '
+        "fi; "
+        'printf "GH_GROUP=%s\\n" "$g"; '
+        "fi"
+    )
+
+
+_REMOTE_OWNER_ONLY_SCRIPT = _build_owner_probe_script("$1", "$2")
+_REMOTE_STAT_SHA256_OWNER_SCRIPT = (
+    _build_owner_probe_script("$2", "$3") + "; " + _REMOTE_SHA256_BODY + "fi"
+)
+
+
+class _OwnerCache(NamedTuple):
+    users: dict[int, str | None]
+    groups: dict[int, str | None]
+
+
+_FALLBACK_OWNER_CACHES: WeakKeyDictionary[Any, _OwnerCache] = WeakKeyDictionary()
 
 
 def _accepts_max_entries(fn: Any) -> bool:
@@ -909,54 +954,212 @@ async def list_directory(
     return {**await project._run_idempotent(_op), **details}
 
 
+def _get_owner_cache(connection: Any) -> _OwnerCache | None:
+    existing = getattr(connection, _OWNER_CACHE_ATTR, None)
+    if isinstance(existing, _OwnerCache):
+        return existing
+    cache = _OwnerCache({}, {})
+    try:
+        setattr(connection, _OWNER_CACHE_ATTR, cache)
+        return cache
+    except (AttributeError, TypeError):
+        pass
+    try:
+        return _FALLBACK_OWNER_CACHES.setdefault(connection, cache)
+    except TypeError:
+        return None
+
+
+def _cache_put(table: dict[int, str | None], key: int, value: str | None) -> None:
+    if key in table:
+        del table[key]
+    elif len(table) >= _OWNER_CACHE_LIMIT:
+        table.pop(next(iter(table)))
+    table[key] = value
+
+
+def _attr_name(attrs: Any, *fields: str) -> str | None:
+    for field in fields:
+        value = getattr(attrs, field, None)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _valid_ugid(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _command_path_prefix(connection: RemoteConnection) -> str:
+    clean_path = getattr(connection, "clean_path", None)
+    return (
+        f"PATH={shlex.quote(clean_path)} "
+        if isinstance(clean_path, str) and clean_path
+        else ""
+    )
+
+
+async def _run_probe_command(connection: RemoteConnection, cmd: str) -> str | None:
+    run_fn: Any = getattr(connection, "run", None)
+    if run_fn is None:
+        return None
+    try:
+        completed = await run_fn(cmd, encoding="utf-8")
+    except RECONNECT_ERRORS:
+        raise
+    except (
+        GhosthandError,
+        asyncssh.Error,
+        OSError,
+        asyncio.TimeoutError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+    if completed is None or getattr(completed, "exit_status", None) != 0:
+        return None
+    raw_out = getattr(completed, "stdout", None)
+    if isinstance(raw_out, bytes):
+        return raw_out.decode("utf-8", errors="replace")
+    if isinstance(raw_out, str):
+        return raw_out
+    return ""
+
+
+async def _stream_sftp_sha256(sftp: RemoteFileSystem, resolved_path: str) -> str:
+    digest = sha256()
+    async with sftp.open(resolved_path, "rb") as remote_file:
+        while chunk := await remote_file.read(_SFTP_READ_SIZE):
+            digest.update(bytes(chunk))
+    return digest.hexdigest()
+
+
 async def _remote_file_sha256(
     connection: RemoteConnection,
     sftp: RemoteFileSystem,
     resolved_path: str,
 ) -> str:
     """Compute SHA-256 on the remote host via one shell probe, falling back to SFTP streaming."""
-    run_fn: Any = getattr(connection, "run", None)
-    if run_fn is not None:
-        clean_path = getattr(connection, "clean_path", None)
-        path_prefix = (
-            f"PATH={shlex.quote(clean_path)} "
-            if isinstance(clean_path, str) and clean_path
-            else ""
-        )
-        cmd = (
-            f"{path_prefix}/bin/sh -c {shlex.quote(_REMOTE_SHA256_SCRIPT)} "
-            f"_ {shlex.quote(resolved_path)}"
-        )
-        try:
-            completed = await run_fn(cmd, encoding="utf-8")
-        except RECONNECT_ERRORS:
-            raise
-        except (
-            GhosthandError,
-            asyncssh.Error,
-            OSError,
-            asyncio.TimeoutError,
-            TypeError,
-            ValueError,
-        ):
-            completed = None
-        if completed is not None and getattr(completed, "exit_status", None) == 0:
-            raw_out = getattr(completed, "stdout", None)
-            if isinstance(raw_out, bytes):
-                text = raw_out.decode("utf-8", errors="replace")
-            elif isinstance(raw_out, str):
-                text = raw_out
-            else:
-                text = ""
-            parts = text.strip().lstrip("\\").split(None, 1)
-            if parts and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
-                return parts[0].lower()
+    cmd = (
+        f"{_command_path_prefix(connection)}/bin/sh -c "
+        f"{shlex.quote(_REMOTE_SHA256_SCRIPT)} _ {shlex.quote(resolved_path)}"
+    )
+    text = await _run_probe_command(connection, cmd)
+    if text is not None:
+        parts = text.strip().lstrip("\\").split(None, 1)
+        if parts and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            return parts[0].lower()
+    return await _stream_sftp_sha256(sftp, resolved_path)
 
-    digest = sha256()
-    async with sftp.open(resolved_path, "rb") as remote_file:
-        while chunk := await remote_file.read(_SFTP_READ_SIZE):
-            digest.update(bytes(chunk))
-    return digest.hexdigest()
+
+async def _remote_stat_probe(
+    connection: RemoteConnection,
+    sftp: RemoteFileSystem,
+    resolved_path: str,
+    *,
+    attrs: Any,
+    include_sha256: bool,
+    uid: int | None,
+    gid: int | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve optional SHA-256 and user/group names in at most one remote command, caching names per connection."""
+    cache = _get_owner_cache(connection)
+    user_name = _attr_name(attrs, "user", "owner")
+    group_name = _attr_name(attrs, "group")
+
+    if cache is not None:
+        if uid is not None:
+            if user_name is not None:
+                _cache_put(cache.users, uid, user_name)
+            elif uid in cache.users:
+                user_name = cache.users[uid]
+        if gid is not None:
+            if group_name is not None:
+                _cache_put(cache.groups, gid, group_name)
+            elif gid in cache.groups:
+                group_name = cache.groups[gid]
+
+    need_user = (
+        uid is not None
+        and user_name is None
+        and (cache is None or uid not in cache.users)
+    )
+    need_group = (
+        gid is not None
+        and group_name is None
+        and (cache is None or gid not in cache.groups)
+    )
+
+    if not need_user and not need_group:
+        if not include_sha256:
+            return None, user_name, group_name
+        return (
+            await _remote_file_sha256(connection, sftp, resolved_path),
+            user_name,
+            group_name,
+        )
+
+    uid_arg = str(uid) if need_user and uid is not None else ""
+    gid_arg = str(gid) if need_group and gid is not None else ""
+    prefix = _command_path_prefix(connection)
+    if include_sha256:
+        cmd = (
+            f"{prefix}/bin/sh -c {shlex.quote(_REMOTE_STAT_SHA256_OWNER_SCRIPT)} "
+            f"_ {shlex.quote(resolved_path)} {shlex.quote(uid_arg)} {shlex.quote(gid_arg)}"
+        )
+    else:
+        cmd = (
+            f"{prefix}/bin/sh -c {shlex.quote(_REMOTE_OWNER_ONLY_SCRIPT)} "
+            f"_ {shlex.quote(uid_arg)} {shlex.quote(gid_arg)}"
+        )
+
+    text = await _run_probe_command(connection, cmd)
+    resolved_sha256: str | None = None
+    if text is not None:
+        user_seen = 0
+        resolved_user: str | None = None
+        group_seen = 0
+        resolved_group: str | None = None
+        marker_after_digest = False
+        for raw_line in text.split("\n"):
+            line = raw_line.rstrip("\r")
+            if line.startswith("GH_USER="):
+                if resolved_sha256 is not None:
+                    marker_after_digest = True
+                    break
+                user_seen += 1
+                if user_seen == 1:
+                    resolved_user = line[len("GH_USER=") :] or None
+            elif line.startswith("GH_GROUP="):
+                if resolved_sha256 is not None:
+                    marker_after_digest = True
+                    break
+                group_seen += 1
+                if group_seen == 1:
+                    resolved_group = line[len("GH_GROUP=") :] or None
+            elif include_sha256 and resolved_sha256 is None:
+                parts = line.strip().lstrip("\\").split(None, 1)
+                if parts and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                    resolved_sha256 = parts[0].lower()
+
+        ambiguous_owners = marker_after_digest or user_seen > 1 or group_seen > 1
+        if not ambiguous_owners:
+            if need_user and user_seen == 1:
+                user_name = resolved_user
+                if cache is not None and uid is not None:
+                    _cache_put(cache.users, uid, resolved_user)
+            if need_group and group_seen == 1:
+                group_name = resolved_group
+                if cache is not None and gid is not None:
+                    _cache_put(cache.groups, gid, resolved_group)
+
+    if include_sha256:
+        if resolved_sha256 is None:
+            resolved_sha256 = await _stream_sftp_sha256(sftp, resolved_path)
+        return resolved_sha256, user_name, group_name
+    return None, user_name, group_name
 
 
 async def _readlink_optional(sftp: RemoteFileSystem, path: str) -> str | None:
@@ -1103,18 +1306,26 @@ async def stat_path(
         entry_type = _DIRECTORY_ENTRY_TYPES.get(attrs.type, "other")
         perms = S_IMODE(attrs.permissions) if attrs.permissions is not None else None
         mode_str = f"{perms:04o}" if perms is not None else None
-        file_sha256 = (
-            await _remote_file_sha256(connection, sftp, resolved_str)
-            if entry_type == "file" and include_sha256
-            else None
+        raw_uid = getattr(attrs, "uid", None)
+        raw_gid = getattr(attrs, "gid", None)
+        file_sha256, user_name, group_name = await _remote_stat_probe(
+            connection,
+            sftp,
+            resolved_str,
+            attrs=attrs,
+            include_sha256=(entry_type == "file" and include_sha256),
+            uid=_valid_ugid(raw_uid),
+            gid=_valid_ugid(raw_gid),
         )
         result: dict[str, Any] = {
             "type": entry_type,
             "size": attrs.size,
             "permissions": perms,
             "mode": mode_str,
-            "uid": getattr(attrs, "uid", None),
-            "gid": getattr(attrs, "gid", None),
+            "uid": raw_uid,
+            "gid": raw_gid,
+            "user": user_name,
+            "group": group_name,
             "mtime": getattr(attrs, "mtime", None),
             "sha256": file_sha256,
         }
@@ -1883,6 +2094,12 @@ async def _commit_staged_file(
         ) from exc
 
 
+def _supports_offset_pipeline(remote_file: Any) -> bool:
+    return isinstance(remote_file, asyncssh.SFTPClientFile) or bool(
+        getattr(remote_file, "_supports_offset_pipeline", False)
+    )
+
+
 def _write_all_fd(fd: int, data: bytes) -> None:
     view = memoryview(data)
     written = 0
@@ -2005,37 +2222,124 @@ async def download_file(
                     f"Cannot create local temporary file {temp_path}: {exc}",
                 ) from exc
 
+            local_fd = fd
             started = monotonic()
             last_progress = started
+
+            async def _consume_chunk(raw: bytes) -> None:
+                nonlocal total_bytes, last_progress
+                try:
+                    _write_all_fd(local_fd, raw)
+                except PermissionError as exc:
+                    raise GhosthandError(
+                        "PERMISSION_DENIED",
+                        f"Local file access denied: {temp_path}",
+                    ) from exc
+                except OSError as exc:
+                    raise GhosthandError(
+                        "IO_ERROR",
+                        f"Failed writing local temporary file {temp_path}: {exc}",
+                    ) from exc
+                digest.update(raw)
+                total_bytes += len(raw)
+                now = monotonic()
+                if now - last_progress >= _PROGRESS_INTERVAL_SECONDS:
+                    last_progress = now
+                    await events.emit_event(
+                        {
+                            "event": "transfer_progress",
+                            "op": "pull",
+                            "bytes_transferred": total_bytes,
+                            "total_bytes": attrs.size,
+                            "elapsed_ms": round((now - started) * 1000),
+                        }
+                    )
+
             async with sftp.open(resolved, "rb") as remote_file:
-                while chunk := await remote_file.read(_SFTP_READ_SIZE):
-                    raw = bytes(chunk)
+                target_size = attrs.size
+                if (
+                    _supports_offset_pipeline(remote_file)
+                    and target_size is not None
+                    and target_size > _SFTP_READ_SIZE
+                ):
+                    read_fn: Any = remote_file.read
+                    queue: deque[tuple[int, int, asyncio.Task[bytes]]] = deque()
+                    schedule_offset = 0
+                    reached_eof = False
+
+                    async def _read_at(req_len: int, req_offset: int) -> bytes:
+                        return bytes(await read_fn(req_len, offset=req_offset))
+
+                    def _fill_read_window() -> None:
+                        nonlocal schedule_offset
+                        while (
+                            len(queue) < _SFTP_PIPELINE_CONCURRENCY
+                            and schedule_offset < target_size
+                        ):
+                            req_len = min(
+                                _SFTP_READ_SIZE, target_size - schedule_offset
+                            )
+                            req_offset = schedule_offset
+                            schedule_offset += req_len
+                            queue.append(
+                                (
+                                    req_offset,
+                                    req_len,
+                                    asyncio.create_task(
+                                        _read_at(req_len, req_offset)
+                                    ),
+                                )
+                            )
+
+                    async def _cancel_read_window() -> None:
+                        if not queue:
+                            return
+                        pending = [task for _, _, task in queue]
+                        queue.clear()
+                        for pending_task in pending:
+                            if not pending_task.done():
+                                pending_task.cancel()
+                        with anyio.move_on_after(3, shield=True):
+                            await asyncio.gather(*pending, return_exceptions=True)
+
                     try:
-                        _write_all_fd(fd, raw)
-                    except PermissionError as exc:
-                        raise GhosthandError(
-                            "PERMISSION_DENIED",
-                            f"Local file access denied: {temp_path}",
-                        ) from exc
-                    except OSError as exc:
-                        raise GhosthandError(
-                            "IO_ERROR",
-                            f"Failed writing local temporary file {temp_path}: {exc}",
-                        ) from exc
-                    digest.update(raw)
-                    total_bytes += len(raw)
-                    now = monotonic()
-                    if now - last_progress >= _PROGRESS_INTERVAL_SECONDS:
-                        last_progress = now
-                        await events.emit_event(
-                            {
-                                "event": "transfer_progress",
-                                "op": "pull",
-                                "bytes_transferred": total_bytes,
-                                "total_bytes": attrs.size,
-                                "elapsed_ms": round((now - started) * 1000),
-                            }
-                        )
+                        _fill_read_window()
+                        while queue:
+                            chunk_offset, expected_len, head_task = queue[0]
+                            raw = await head_task
+                            queue.popleft()
+                            if not raw:
+                                reached_eof = True
+                                await _cancel_read_window()
+                                break
+                            await _consume_chunk(raw)
+                            filled = len(raw)
+                            if filled < expected_len:
+                                while filled < expected_len:
+                                    more = await _read_at(
+                                        expected_len - filled,
+                                        chunk_offset + filled,
+                                    )
+                                    if not more:
+                                        reached_eof = True
+                                        break
+                                    await _consume_chunk(more)
+                                    filled += len(more)
+                                if reached_eof:
+                                    await _cancel_read_window()
+                                    break
+                            _fill_read_window()
+
+                        if not reached_eof:
+                            pos = target_size
+                            while trailing := await _read_at(_SFTP_READ_SIZE, pos):
+                                await _consume_chunk(trailing)
+                                pos += len(trailing)
+                    finally:
+                        await _cancel_read_window()
+                else:
+                    while chunk := await remote_file.read(_SFTP_READ_SIZE):
+                        await _consume_chunk(bytes(chunk))
 
             try:
                 os.close(fd)
@@ -2257,32 +2561,107 @@ async def upload_file(
                     temporary, "xb", attrs=asyncssh.SFTPAttrs(permissions=0o600)
                 ) as remote_file:
                     created = True
-                    while True:
-                        try:
-                            chunk = await local_file.read(_SFTP_READ_SIZE)
-                        except OSError as exc:
-                            raise GhosthandError(
-                                "IO_ERROR",
-                                f"Failed reading local source file {src}: {exc}",
-                            ) from exc
-                        if not chunk:
-                            break
-                        if await remote_file.write(chunk) != len(chunk):
-                            raise GhosthandError("IO_ERROR", "Incomplete SFTP write")
-                        digest.update(chunk)
-                        total_bytes += len(chunk)
-                        now = monotonic()
-                        if now - last_progress >= _PROGRESS_INTERVAL_SECONDS:
-                            last_progress = now
-                            await events.emit_event(
-                                {
-                                    "event": "transfer_progress",
-                                    "op": "push",
-                                    "bytes_transferred": total_bytes,
-                                    "total_bytes": src_stat.st_size,
-                                    "elapsed_ms": round((now - started) * 1000),
-                                }
+                    if (
+                        _supports_offset_pipeline(remote_file)
+                        and src_stat.st_size > _SFTP_READ_SIZE
+                    ):
+                        write_fn: Any = remote_file.write
+                        in_flight: dict[asyncio.Task[int], int] = {}
+                        next_offset = 0
+
+                        async def _write_at(
+                            chunk_data: bytes, chunk_offset: int
+                        ) -> int:
+                            return int(await write_fn(chunk_data, offset=chunk_offset))
+
+                        async def _drain_one_batch() -> None:
+                            nonlocal total_bytes, last_progress
+                            done, _ = await asyncio.wait(
+                                in_flight.keys(),
+                                return_when=asyncio.FIRST_COMPLETED,
                             )
+                            for finished in done:
+                                expected_len = in_flight.pop(finished)
+                                if finished.result() != expected_len:
+                                    raise GhosthandError(
+                                        "IO_ERROR", "Incomplete SFTP write"
+                                    )
+                                total_bytes += expected_len
+                            now = monotonic()
+                            if now - last_progress >= _PROGRESS_INTERVAL_SECONDS:
+                                last_progress = now
+                                await events.emit_event(
+                                    {
+                                        "event": "transfer_progress",
+                                        "op": "push",
+                                        "bytes_transferred": total_bytes,
+                                        "total_bytes": src_stat.st_size,
+                                        "elapsed_ms": round((now - started) * 1000),
+                                    }
+                                )
+
+                        try:
+                            while True:
+                                try:
+                                    chunk = await local_file.read(_SFTP_READ_SIZE)
+                                except OSError as exc:
+                                    raise GhosthandError(
+                                        "IO_ERROR",
+                                        f"Failed reading local source file {src}: {exc}",
+                                    ) from exc
+                                if not chunk:
+                                    break
+                                raw = bytes(chunk)
+                                chunk_len = len(raw)
+                                chunk_offset = next_offset
+                                next_offset += chunk_len
+                                digest.update(raw)
+                                task = asyncio.create_task(
+                                    _write_at(raw, chunk_offset)
+                                )
+                                in_flight[task] = chunk_len
+                                if len(in_flight) >= _SFTP_PIPELINE_CONCURRENCY:
+                                    await _drain_one_batch()
+                            while in_flight:
+                                await _drain_one_batch()
+                        finally:
+                            if in_flight:
+                                pending_writes = list(in_flight.keys())
+                                in_flight.clear()
+                                for pending_task in pending_writes:
+                                    if not pending_task.done():
+                                        pending_task.cancel()
+                                with anyio.move_on_after(3, shield=True):
+                                    await asyncio.gather(
+                                        *pending_writes, return_exceptions=True
+                                    )
+                    else:
+                        while True:
+                            try:
+                                chunk = await local_file.read(_SFTP_READ_SIZE)
+                            except OSError as exc:
+                                raise GhosthandError(
+                                    "IO_ERROR",
+                                    f"Failed reading local source file {src}: {exc}",
+                                ) from exc
+                            if not chunk:
+                                break
+                            if await remote_file.write(chunk) != len(chunk):
+                                raise GhosthandError("IO_ERROR", "Incomplete SFTP write")
+                            digest.update(chunk)
+                            total_bytes += len(chunk)
+                            now = monotonic()
+                            if now - last_progress >= _PROGRESS_INTERVAL_SECONDS:
+                                last_progress = now
+                                await events.emit_event(
+                                    {
+                                        "event": "transfer_progress",
+                                        "op": "push",
+                                        "bytes_transferred": total_bytes,
+                                        "total_bytes": src_stat.st_size,
+                                        "elapsed_ms": round((now - started) * 1000),
+                                    }
+                                )
                     await _apply_staged_metadata(
                         sftp, remote_file, temporary, existing, mode=mode
                     )

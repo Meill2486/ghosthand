@@ -492,6 +492,7 @@ async def test_pull_and_push_dispatch(daemon_env, tmp_path):
                 "excludes": ["*.map"],
                 "chown": "www-data:www-data",
                 "mode": 0o644,
+                "concurrency": 4,
             },
         }
         bad_sync = await send(
@@ -506,6 +507,98 @@ async def test_pull_and_push_dispatch(daemon_env, tmp_path):
         )
         assert bad_sync["ok"] is False
         assert bad_sync["error"]["error_code"] == "INVALID_ARGUMENT"
+        for bad_concurrency in (0, 17, True):
+            bad_conc_resp = await send(
+                state,
+                project_request(
+                    project,
+                    "sync",
+                    local_dir=str(tmp_path),
+                    rel_path="dist",
+                    concurrency=bad_concurrency,
+                ),
+            )
+            assert bad_conc_resp["ok"] is False
+            assert bad_conc_resp["error"]["error_code"] == "INVALID_ARGUMENT"
+
+
+async def test_sync_dry_run_is_cancellable_but_mutating_sync_is_not(
+    daemon_env, tmp_path
+):
+    project, _ = daemon_env
+
+    # 1. dry_run=True sync is read-only and cancels on client disconnect.
+    dry_started = asyncio.Event()
+    dry_cancelled = asyncio.Event()
+
+    async def slow_dry_sync(**_kwargs):
+        dry_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            dry_cancelled.set()
+            raise
+
+    FakeProject.behavior["sync_directory"] = slow_dry_sync
+    async with running_daemon() as (_, state, _task):
+        reader, writer = await asyncio.open_connection("127.0.0.1", state["port"])
+        req = {
+            **project_request(
+                project,
+                "sync",
+                local_dir=str(tmp_path),
+                rel_path="dist",
+                dry_run=True,
+            ),
+            "token": state["token"],
+        }
+        writer.write(json.dumps(req).encode() + b"\n")
+        await writer.drain()
+        await asyncio.wait_for(dry_started.wait(), 2)
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.wait_for(dry_cancelled.wait(), 2)
+        _ = reader
+
+        # 2. Real mutating sync (dry_run=False) must NOT be cancelled mid-commit on disconnect.
+        mut_started = asyncio.Event()
+        mut_release = asyncio.Event()
+        mut_finished = asyncio.Event()
+        mut_was_cancelled = False
+
+        async def slow_mut_sync(**_kwargs):
+            nonlocal mut_was_cancelled
+            mut_started.set()
+            try:
+                await mut_release.wait()
+            except asyncio.CancelledError:
+                mut_was_cancelled = True
+                raise
+            mut_finished.set()
+            return {"ok": True}
+
+        FakeProject.behavior["sync_directory"] = slow_mut_sync
+        _r2, w2 = await asyncio.open_connection("127.0.0.1", state["port"])
+        req2 = {
+            **project_request(
+                project,
+                "sync",
+                local_dir=str(tmp_path),
+                rel_path="dist",
+                dry_run=False,
+            ),
+            "token": state["token"],
+        }
+        w2.write(json.dumps(req2).encode() + b"\n")
+        await w2.drain()
+        await asyncio.wait_for(mut_started.wait(), 2)
+        w2.close()
+        await w2.wait_closed()
+        await asyncio.sleep(0.08)
+        assert not mut_was_cancelled
+        mut_release.set()
+        await asyncio.wait_for(mut_finished.wait(), 2)
+        assert not mut_was_cancelled
 
 
 async def test_sudo_policy_comes_only_from_user_config(daemon_env, monkeypatch, tmp_path):

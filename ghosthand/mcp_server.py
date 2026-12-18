@@ -129,12 +129,26 @@ def _summarize_result(name: str, payload: dict[str, Any]) -> str:
             f"skipped_entries={payload['skipped_entries']}"
         )
     if name == "ssh_stat":
+        def _fmt_owner(raw_id: object, raw_name: object) -> str:
+            name = raw_name if isinstance(raw_name, str) and raw_name else None
+            if raw_id is not None and name is not None:
+                return f"{_sanitize_display(str(raw_id))}({_sanitize_display(name)})"
+            if raw_id is not None:
+                return _sanitize_display(str(raw_id))
+            if name is not None:
+                return _sanitize_display(name)
+            return "-"
+
+        uid_text = _fmt_owner(payload.get("uid"), payload.get("user"))
+        gid_text = _fmt_owner(payload.get("gid"), payload.get("group"))
         parts = [
             f"target={_sanitize_display(str(payload['target']))}",
             f"path={_sanitize_display(str(payload['path']))}",
             f"type={_sanitize_display(str(payload['type']))}",
             f"size={payload['size']}",
             f"mode={payload['mode']}",
+            f"uid={uid_text}",
+            f"gid={gid_text}",
         ]
         if payload.get("sha256") is not None:
             parts.append(f"sha256={_sanitize_display(str(payload['sha256']))}")

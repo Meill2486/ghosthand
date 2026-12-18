@@ -188,16 +188,22 @@ class WSLFileAttrs:
     permissions: int | None = None
     uid: int | None = None
     gid: int | None = None
+    user: str | None = None
+    group: str | None = None
     mtime: float | int | None = None
 
 
 def _attrs(meta: dict[str, Any]) -> WSLFileAttrs:
+    raw_user = meta.get("user")
+    raw_group = meta.get("group")
     return WSLFileAttrs(
         type=int(meta["type"]),
         size=meta.get("size"),
         permissions=meta.get("permissions"),
         uid=meta.get("uid"),
         gid=meta.get("gid"),
+        user=raw_user if isinstance(raw_user, str) and raw_user else None,
+        group=raw_group if isinstance(raw_group, str) and raw_group else None,
         mtime=meta.get("mtime"),
     )
 

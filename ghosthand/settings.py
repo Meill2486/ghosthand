@@ -75,6 +75,8 @@ class Settings:
     wsl_distro: str | None = None
     wsl_user: str | None = None
     mode: Literal["remote-workspace", "ops-target"] = "remote-workspace"
+    mode_explicit: bool = False
+    project_dir: Path | None = None
 
     @property
     def is_wsl(self) -> bool:
@@ -331,6 +333,8 @@ class Settings:
                 wsl_distro=wsl_distro,
                 wsl_user=wsl_user or None,
                 mode=mode,
+                mode_explicit=bool(raw_mode),
+                project_dir=base_dir,
             )
 
         port = get_int("SSH_PORT", 22)
@@ -379,4 +383,6 @@ class Settings:
             target_name=target_name,
             compat_full_content=compat_full_content,
             mode=mode,
+            mode_explicit=bool(raw_mode),
+            project_dir=base_dir,
         )

@@ -832,8 +832,10 @@ async def test_stat_mcp_schema_validation_and_compact_summary(remote, mock_files
         type=FILEXFER_TYPE_REGULAR,
         size=len(body),
         permissions=0o644,
-        uid=1000,
-        gid=1000,
+        uid=995,
+        gid=994,
+        owner="staticsites",
+        group="staticsites\x1b[31m\n",
         mtime=1700000000,
     )
     ok = await server.call_tool("ssh_stat", {"rel_path": "a.txt"})
@@ -842,12 +844,34 @@ async def test_stat_mcp_schema_validation_and_compact_summary(remote, mock_files
     assert payload is not None
     assert payload["type"] == "file"
     assert payload["mode"] == "0644"
+    assert payload["user"] == "staticsites"
+    assert payload["group"] == "staticsites\x1b[31m\n"
     assert payload["sha256"] == sha256(body).hexdigest()
     summary = ok.content[0]
     assert isinstance(summary, TextContent)
     assert "type=file" in summary.text
     assert "mode=0644" in summary.text
+    assert "uid=995(staticsites)" in summary.text
+    assert r"gid=994(staticsites\n)" in summary.text
+    assert "\x1b" not in summary.text
     assert f"sha256={sha256(body).hexdigest()}" in summary.text
+
+    # Unresolved user/group falls back to numeric uid/gid, and None renders as '-'.
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR,
+        size=len(body),
+        permissions=0o644,
+        uid=1000,
+        gid=None,
+        mtime=1700000000,
+    )
+    ok_unresolved = await server.call_tool(
+        "ssh_stat", {"rel_path": "a.txt", "include_sha256": False}
+    )
+    assert isinstance(ok_unresolved, CallToolResult) and not ok_unresolved.isError
+    unresolved_summary = ok_unresolved.content[0]
+    assert isinstance(unresolved_summary, TextContent)
+    assert "uid=1000 gid=-" in unresolved_summary.text
 
 
 async def test_sudo_exec_rejects_string_argv_before_approval_or_ssh(

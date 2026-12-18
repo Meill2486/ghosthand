@@ -16,6 +16,11 @@ from contextlib import suppress
 from typing import Any, BinaryIO
 
 try:
+    import grp
+except ImportError:  # Windows unit tests invoke this script locally.
+    grp = None
+
+try:
     import pwd
 except ImportError:  # Windows unit tests invoke this script locally.
     pwd = None
@@ -133,7 +138,7 @@ def _resolve_identity() -> tuple[str, int]:
     return os.environ.get("USERNAME", "local"), -1
 
 
-def _stat_info(st: os.stat_result) -> dict[str, Any]:
+def _stat_info(st: os.stat_result, *, include_names: bool = True) -> dict[str, Any]:
     mode = st.st_mode
     if stat.S_ISREG(mode):
         kind = _TYPE_REGULAR
@@ -152,8 +157,21 @@ def _stat_info(st: os.stat_result) -> dict[str, Any]:
     if mtime is not None:
         info["mtime"] = mtime
     if os.name != "nt":
-        info["uid"] = st.st_uid
-        info["gid"] = st.st_gid
+        uid = st.st_uid
+        gid = st.st_gid
+        info["uid"] = uid
+        info["gid"] = gid
+        if include_names:
+            user: str | None = None
+            if pwd is not None:
+                with suppress(KeyError, OverflowError):
+                    user = pwd.getpwuid(uid).pw_name or None
+            group: str | None = None
+            if grp is not None:
+                with suppress(KeyError, OverflowError):
+                    group = grp.getgrgid(gid).gr_name or None
+            info["user"] = user
+            info["group"] = group
     return info
 
 
@@ -265,7 +283,7 @@ def _scandir_entries(
                 st = entry.stat(follow_symlinks=False)
             except FileNotFoundError:
                 continue
-            info = _stat_info(st)
+            info = _stat_info(st, include_names=False)
             info["name_b64"] = base64.b64encode(raw_name).decode("ascii")
             entries.append(info)
             if limit is not None and len(entries) >= limit:

@@ -136,6 +136,7 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
             "excludes": ((list, _NONE), None),
             "chown": ((str, _NONE), None),
             "mode": ((int, _NONE), None),
+            "concurrency": ((int,), 4),
         },
     ),
     "exec": (
@@ -188,8 +189,9 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
     ),
 }
 # Read-only or abortable actions cancelled if the CLI client disconnects before receiving a reply.
-# Mutating / non-idempotent actions (write, patch, push, job_start, job_kill, job_prune, daemon.*) stay
-# excluded so a late disconnect cannot abort them mid-commit.
+# Mutating / non-idempotent actions (write, patch, push, non-dry-run sync, job_start, job_kill, job_prune,
+# daemon.*) stay excluded so a late disconnect cannot abort them mid-commit; sync with dry_run=True is read-only
+# and cancelled on disconnect.
 _CANCELLABLE_ACTIONS = frozenset(
     {
         "info",
@@ -408,16 +410,21 @@ def _arguments(action: str, params: object) -> dict[str, Any]:
         raise GhosthandError(
             "INVALID_ARGUMENT", "argv must be a list of strings", fields=["argv"]
         )
-    if (
-        action == "sync"
-        and arguments["excludes"] is not None
-        and not all(isinstance(item, str) for item in arguments["excludes"])
-    ):
-        raise GhosthandError(
-            "INVALID_ARGUMENT",
-            "excludes must be a list of strings",
-            fields=["excludes"],
-        )
+    if action == "sync":
+        if arguments["excludes"] is not None and not all(
+            isinstance(item, str) for item in arguments["excludes"]
+        ):
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "excludes must be a list of strings",
+                fields=["excludes"],
+            )
+        if not 1 <= arguments["concurrency"] <= 16:
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "concurrency must be an integer between 1 and 16",
+                fields=["concurrency"],
+            )
     if action == "patch" and not all(
         isinstance(edit, dict)
         and set(edit) == {"old_text", "new_text"}
@@ -786,10 +793,18 @@ class Daemon:
                         counts_as_activity = action != "daemon.status"
                         if counts_as_activity:
                             self._last_activity = time.monotonic()
-                        if (
-                            isinstance(request, dict)
-                            and action in _CANCELLABLE_ACTIONS
-                        ):
+                        raw_params = (
+                            request.get("params") if isinstance(request, dict) else None
+                        )
+                        is_cancellable = isinstance(request, dict) and (
+                            action in _CANCELLABLE_ACTIONS
+                            or (
+                                action == "sync"
+                                and isinstance(raw_params, dict)
+                                and raw_params.get("dry_run") is True
+                            )
+                        )
+                        if is_cancellable:
                             response = await self._respond_cancellable(
                                 request, reader, on_event=write_event
                             )

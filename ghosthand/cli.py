@@ -467,6 +467,9 @@ def _cmd_info(args: argparse.Namespace) -> int:
         f"policy={policy}{ro_part}{rw_part} output_limit={result.get('output_limit')} "
         f"tools={tools_text}"
     )
+    hint = result.get("hint")
+    if isinstance(hint, str) and hint:
+        print(f"hint: {_sanitize_display(hint)}")
     return 0
 
 
@@ -495,6 +498,17 @@ def _format_mtime(mtime: object) -> str:
     return f"{mtime:.3f}".rstrip("0").rstrip(".")
 
 
+def _format_owner_id(raw_id: object, raw_name: object) -> str:
+    name = raw_name if isinstance(raw_name, str) and raw_name else None
+    if raw_id is not None and name is not None:
+        return f"{_sanitize_display(str(raw_id))}({_sanitize_display(name)})"
+    if raw_id is not None:
+        return _sanitize_display(str(raw_id))
+    if name is not None:
+        return _sanitize_display(name)
+    return "-"
+
+
 def _cmd_stat(args: argparse.Namespace) -> int:
     result = _call(
         args,
@@ -507,8 +521,8 @@ def _cmd_stat(args: argparse.Namespace) -> int:
         return 0
     size_text = "-" if result.get("size") is None else str(result["size"])
     mode_text = "-" if result.get("mode") is None else str(result["mode"])
-    uid_text = "-" if result.get("uid") is None else str(result["uid"])
-    gid_text = "-" if result.get("gid") is None else str(result["gid"])
+    uid_text = _format_owner_id(result.get("uid"), result.get("user"))
+    gid_text = _format_owner_id(result.get("gid"), result.get("group"))
     mtime_text = _format_mtime(result.get("mtime"))
     parts = [
         f"path={_sanitize_display(str(result['path']))}",
@@ -1068,6 +1082,17 @@ def _parse_octal_mode(raw: str) -> int:
     return value
 
 
+def _select_iec_unit(value: float) -> tuple[str, int]:
+    """Select an IEC binary unit accounting for 1-decimal display rollover (never 1024.0 KiB/MiB)."""
+    if value < 1024:
+        return "B", 1
+    if value < 1024**2 and round(value / 1024, 1) < 1024.0:
+        return "KiB", 1024
+    if value < 1024**3 and round(value / (1024**2), 1) < 1024.0:
+        return "MiB", 1024**2
+    return "GiB", 1024**3
+
+
 def _transfer_event_handler(
     args: argparse.Namespace,
 ) -> Callable[[dict[str, Any]], None] | None:
@@ -1080,12 +1105,14 @@ def _transfer_event_handler(
             return
         op = str(event.get("op") or "transfer")
         transferred = event.get("bytes_transferred")
-        if not isinstance(transferred, int) or isinstance(transferred, bool):
+        if not isinstance(transferred, int) or isinstance(transferred, bool) or transferred < 0:
             return
         raw_total = event.get("total_bytes")
         total = (
             raw_total
-            if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+            if isinstance(raw_total, int)
+            and not isinstance(raw_total, bool)
+            and raw_total >= 0
             else None
         )
         raw_elapsed = event.get("elapsed_ms")
@@ -1093,6 +1120,7 @@ def _transfer_event_handler(
             raw_elapsed
             if isinstance(raw_elapsed, (int, float))
             and not isinstance(raw_elapsed, bool)
+            and raw_elapsed >= 0
             else 0
         )
         if (
@@ -1101,16 +1129,30 @@ def _transfer_event_handler(
             and (total is None or total < 5 * 1024 * 1024)
         ):
             return
-        mib = 1024 * 1024
+        scale_ref = total if (total is not None and total > 0) else transferred
+        unit, divisor = _select_iec_unit(scale_ref)
+
         if total is not None and total > 0:
             pct = min(100, round(transferred * 100 / total))
-            size_part = f"{transferred / mib:.1f}/{total / mib:.1f} MiB ({pct}%)"
+            if divisor == 1:
+                size_part = f"{transferred}/{total} B ({pct}%)"
+            else:
+                size_part = (
+                    f"{transferred / divisor:.1f}/{total / divisor:.1f} {unit} ({pct}%)"
+                )
+        elif divisor == 1:
+            size_part = f"{transferred} B"
         else:
-            size_part = f"{transferred / mib:.1f} MiB"
+            size_part = f"{transferred / divisor:.1f} {unit}"
+
         speed_part = ""
         if elapsed_ms > 0 and transferred > 0:
-            rate = (transferred / mib) / (elapsed_ms / 1000)
-            speed_part = f" {rate:.1f} MiB/s"
+            bytes_per_sec = transferred / (elapsed_ms / 1000)
+            rate_unit, rate_div = _select_iec_unit(bytes_per_sec)
+            if rate_div == 1:
+                speed_part = f" {bytes_per_sec:.0f} B/s"
+            else:
+                speed_part = f" {bytes_per_sec / rate_div:.1f} {rate_unit}/s"
         if op == "sync":
             files_done = event.get("files_done")
             files_total = event.get("files_total")
@@ -1196,6 +1238,11 @@ def _cmd_push(args: argparse.Namespace) -> int:
 def _cmd_sync(args: argparse.Namespace) -> int:
     if not args.local_dir or "\0" in args.local_dir:
         raise ClientError("INVALID_ARGUMENT", "local_dir must not be empty")
+    if not 1 <= args.concurrency <= 16:
+        raise ClientError(
+            "INVALID_ARGUMENT",
+            "concurrency must be an integer between 1 and 16",
+        )
     mode = _parse_octal_mode(args.mode) if args.mode is not None else None
     local_dir = str(Path(args.local_dir).resolve())
     result = _call(
@@ -1209,6 +1256,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         excludes=args.excludes,
         chown=args.chown,
         mode=mode,
+        concurrency=args.concurrency,
     )
     if _wants_json(args):
         _print_json(result)
@@ -1508,9 +1556,13 @@ def _format_bytes(size: object) -> str:
         return "-"
     if size < 1024:
         return f"{size}B"
-    if size < 1024 * 1024:
-        return f"{round(size / 1024)}KB"
-    return f"{size / (1024 * 1024):.1f}MB"
+    if size < 1024**2:
+        kib = round(size / 1024)
+        return "1.0MiB" if kib >= 1024 else f"{kib}KiB"
+    if size < 1024**3:
+        mib = size / (1024**2)
+        return "1.0GiB" if round(mib, 1) >= 1024.0 else f"{mib:.1f}MiB"
+    return f"{size / (1024**3):.1f}GiB"
 
 
 def _cmd_job_list(args: argparse.Namespace) -> int:
@@ -1539,7 +1591,7 @@ def _cmd_job_list(args: argparse.Namespace) -> int:
             preview = "-"
         print(
             f"{item['job_id']}  {item['state']:<7}  exit={exit_text:<4}  "
-            f"{duration_text:>8}  {size_text:>6}  {age_text:>8}  {preview}"
+            f"{duration_text:>8}  {size_text:>8}  {age_text:>8}  {preview}"
         )
     if result.get("truncated"):
         print(
@@ -2223,6 +2275,12 @@ def build_parser() -> argparse.ArgumentParser:
         "Incrementally sync a local directory to a remote directory",
         _cmd_sync,
     )
+    sub.description = (
+        "Incrementally sync a local directory to a remote directory in three guaranteed phases: "
+        "created -> updated -> deleted (new files are atomically committed before existing files "
+        "are overwritten, and obsolete files are deleted last, except case-colliding obsolete "
+        "filenames removed pre-upload when --delete is enabled)."
+    )
     sub.add_argument("local_dir", help="local source directory path")
     sub.add_argument(
         "remote_dir",
@@ -2257,6 +2315,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="OCTAL",
         default=None,
         help="explicit remote permissions in octal for uploaded files, e.g. 0644 or 755",
+    )
+    sub.add_argument(
+        "--concurrency",
+        type=int,
+        metavar="N",
+        default=4,
+        help="bounded SFTP fallback and delete concurrency, range 1..16 (default: 4)",
     )
     sync_progress = sub.add_mutually_exclusive_group()
     sync_progress.add_argument(

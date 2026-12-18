@@ -1053,9 +1053,29 @@ def test_job_list_humanized_age_duration_and_size(monkeypatch, capsys):
     )
     assert cli.main(["job", "list"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert "6.8s" in lines[0] and "0B" in lines[0] and "12s ago" in lines[0]
-    assert "2m15s" in lines[1] and "27KB" in lines[1] and "5m ago" in lines[1]
-    assert "1h01m" in lines[2] and "2.0MB" in lines[2] and "3d ago" in lines[2]
+    assert "6.8s" in lines[0] and "       0B" in lines[0] and "12s ago" in lines[0]
+    assert "2m15s" in lines[1] and "   27KiB" in lines[1] and "5m ago" in lines[1]
+    assert "1h01m" in lines[2] and "  2.0MiB" in lines[2] and "3d ago" in lines[2]
+
+
+def test_format_bytes_adaptive_iec_and_rollover():
+    assert cli._format_bytes(None) == "-"
+    assert cli._format_bytes(-1) == "-"
+    assert cli._format_bytes(True) == "-"
+    assert cli._format_bytes(False) == "-"
+    assert cli._format_bytes("1024") == "-"
+    assert cli._format_bytes(0) == "0B"
+    assert cli._format_bytes(512) == "512B"
+    assert cli._format_bytes(1023) == "1023B"
+    assert cli._format_bytes(1024) == "1KiB"
+    assert cli._format_bytes(811 * 1024) == "811KiB"
+    assert cli._format_bytes(1023 * 1024) == "1023KiB"
+    assert cli._format_bytes(1024 * 1024 - 1) == "1.0MiB"
+    assert cli._format_bytes(1024 * 1024) == "1.0MiB"
+    assert cli._format_bytes(int(12.4 * 1024 * 1024)) == "12.4MiB"
+    assert cli._format_bytes(1024**3 - 1) == "1.0GiB"
+    assert cli._format_bytes(1024**3) == "1.0GiB"
+    assert cli._format_bytes(int(1.5 * 1024**3)) == "1.5GiB"
 
 
 def test_daemon_status_cli_shows_idle_connection_and_config_error(monkeypatch, capsys):
@@ -2935,8 +2955,18 @@ def test_stat_cli_text_json_and_no_sha256(monkeypatch, capsys):
                 "size": 1234,
                 "permissions": 0o644,
                 "mode": "0644",
-                "uid": 1000,
-                "gid": 1000,
+                "uid": (
+                    None
+                    if params["rel_path"] == "nougid"
+                    else (995 if params["rel_path"] == "owned" else 1000)
+                ),
+                "gid": (
+                    None
+                    if params["rel_path"] == "nougid"
+                    else (994 if params["rel_path"] == "owned" else 1000)
+                ),
+                "user": "staticsites" if params["rel_path"] == "owned" else None,
+                "group": "staticsites\x1b[32m\t" if params["rel_path"] == "owned" else None,
                 "mtime": 1700000000.0,
                 "sha256": SHA if params.get("include_sha256", True) and params["rel_path"] != "link" else None,
                 **(
@@ -2956,6 +2986,18 @@ def test_stat_cli_text_json_and_no_sha256(monkeypatch, capsys):
         f"mtime=1700000000 sha256={SHA}"
     )
 
+    assert cli.main(["stat", "owned", "--no-sha256"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert out == (
+        r"path=/srv/app/owned type=file size=1234 mode=0644 "
+        r"uid=995(staticsites) gid=994(staticsites\t) mtime=1700000000"
+    )
+    assert "\x1b" not in out
+
+    assert cli.main(["stat", "nougid", "--no-sha256"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert "uid=- gid=-" in out
+
     assert cli.main(["stat", "app.bin", "--no-sha256"]) == 0
     assert fake.calls[-1]["params"] == {"rel_path": "app.bin", "include_sha256": False}
     out = capsys.readouterr().out.strip()
@@ -2968,9 +3010,10 @@ def test_stat_cli_text_json_and_no_sha256(monkeypatch, capsys):
     assert "symlink_target=target.txt" in out
     assert "target_type=file" in out
 
-    assert cli.main(["stat", "app.bin", "--json"]) == 0
+    assert cli.main(["stat", "owned", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["sha256"] == SHA
+    assert payload["user"] == "staticsites"
 
 
 def test_push_force_overwrite_mode_and_transfer_progress_cli(
@@ -3150,13 +3193,36 @@ def test_sync_cli_options_text_json_and_progress(monkeypatch, capsys, tmp_path):
         "excludes": ["*.map", "node_modules"],
         "chown": "www-data:www-data",
         "mode": 0o644,
+        "concurrency": 4,
     }
     captured = capsys.readouterr()
-    assert "[ghosthand] sync: 4/11 files, 12.0/24.0 MiB (50%)" in captured.err
-    assert "ok path=/srv/app/web/dist created=1 updated=1 deleted=1 unchanged=3 skipped_symlinks=1" in captured.out
+    assert "[ghosthand] sync: 4/11 files, 12.0/24.0 MiB (50%) 4.0 MiB/s" in captured.err
+    assert (
+        "ok path=/srv/app/web/dist created=1 updated=1 deleted=1 unchanged=3 "
+        "skipped_symlinks=1 bytes=4KiB duration=150ms"
+    ) in captured.out
     assert "+ index.html" in captured.out
     assert "~ assets/app.js" in captured.out
     assert "- old.js" in captured.out
+
+    # --concurrency forwards valid values and rejects out-of-range values before IPC.
+    assert cli.main(["sync", str(src_dir), "web/dist", "--concurrency", "8", "--json"]) == 0
+    assert calls[-1]["params"]["concurrency"] == 8
+    capsys.readouterr()
+
+    calls_before = len(calls)
+    for bad_conc in ("0", "17", "-1"):
+        assert cli.main(["sync", str(src_dir), "web/dist", "--concurrency", bad_conc]) == 1
+        err_out = capsys.readouterr().err
+        assert "INVALID_ARGUMENT" in err_out
+        assert "concurrency" in err_out
+    assert len(calls) == calls_before
+
+    # sync --help documents guaranteed created -> updated -> deleted phase order and --concurrency.
+    assert cli.main(["sync", "--help"]) == 0
+    help_text = capsys.readouterr().out
+    assert "created -> updated -> deleted" in help_text
+    assert "--concurrency" in help_text
 
     # --dry-run + --json disables events and outputs clean JSON.
     assert cli.main(["sync", str(src_dir), "web/dist", "--dry-run", "--json"]) == 0
@@ -3166,3 +3232,118 @@ def test_sync_cli_options_text_json_and_progress(monkeypatch, capsys, tmp_path):
     payload = json.loads(captured.out)
     assert payload["dry_run"] is True
     assert payload["created"] == ["index.html"]
+
+
+def test_transfer_progress_adaptive_iec_units_and_rates(capsys):
+    args = cli.build_parser().parse_args(["push", "a", "b", "--progress"])
+    handler = cli._transfer_event_handler(args)
+    assert handler is not None
+
+    # Bytes scale (< 1024) with and without total, plus B/s rate.
+    handler(
+        {
+            "event": "transfer_progress",
+            "op": "push",
+            "bytes_transferred": 512,
+            "total_bytes": 800,
+            "elapsed_ms": 1000,
+        }
+    )
+    handler(
+        {
+            "event": "transfer_progress",
+            "op": "pull",
+            "bytes_transferred": 512,
+            "total_bytes": None,
+            "elapsed_ms": 2000,
+        }
+    )
+    # KiB scale (< 1 MiB) with and without total, plus KiB/s rate.
+    handler(
+        {
+            "event": "transfer_progress",
+            "op": "push",
+            "bytes_transferred": int(405.5 * 1024),
+            "total_bytes": 811 * 1024,
+            "elapsed_ms": 1000,
+        }
+    )
+    handler(
+        {
+            "event": "transfer_progress",
+            "op": "pull",
+            "bytes_transferred": int(405.5 * 1024),
+            "total_bytes": None,
+            "elapsed_ms": 0,
+        }
+    )
+    # MiB scale without total, plus MiB/s rate.
+    handler(
+        {
+            "event": "transfer_progress",
+            "op": "push",
+            "bytes_transferred": 12 * 1024 * 1024,
+            "total_bytes": None,
+            "elapsed_ms": 2000,
+        }
+    )
+    # GiB scale (>= 1 GiB) with and without total, plus GiB/s rate.
+    handler(
+        {
+            "event": "transfer_progress",
+            "op": "sync",
+            "files_done": 1,
+            "files_total": 2,
+            "bytes_transferred": int(1.2 * 1024**3),
+            "total_bytes": int(2.5 * 1024**3),
+            "elapsed_ms": 1000,
+        }
+    )
+    handler(
+        {
+            "event": "transfer_progress",
+            "op": "pull",
+            "bytes_transferred": int(1.2 * 1024**3),
+            "total_bytes": None,
+            "elapsed_ms": 500,
+        }
+    )
+
+    err_lines = capsys.readouterr().err.splitlines()
+    assert err_lines == [
+        "[ghosthand] push: 512/800 B (64%) 512 B/s",
+        "[ghosthand] pull: 512 B 256 B/s",
+        "[ghosthand] push: 405.5/811.0 KiB (50%) 405.5 KiB/s",
+        "[ghosthand] pull: 405.5 KiB",
+        "[ghosthand] push: 12.0 MiB 6.0 MiB/s",
+        "[ghosthand] sync: 1/2 files, 1.2/2.5 GiB (48%) 1.2 GiB/s",
+        "[ghosthand] pull: 1.2 GiB 2.4 GiB/s",
+    ]
+
+    # L2: Boundaries right below 1 MiB / 1 GiB promote cleanly (never 1024.0 KiB), and negative counters are ignored.
+    handler(
+        {
+            "event": "transfer_progress",
+            "op": "push",
+            "bytes_transferred": 1024 * 1024 - 1,
+            "total_bytes": 1024 * 1024 - 1,
+            "elapsed_ms": 1000,
+        }
+    )
+    handler(
+        {
+            "event": "transfer_progress",
+            "op": "push",
+            "bytes_transferred": -5,
+            "total_bytes": 100,
+            "elapsed_ms": 1000,
+        }
+    )
+    assert capsys.readouterr().err.splitlines() == [
+        "[ghosthand] push: 1.0/1.0 MiB (100%) 1.0 MiB/s",
+    ]
+    # L1: SFTP v4+ name-only owners without numeric IDs still display sanitized names.
+    assert cli._format_owner_id(None, "alice") == "alice"
+    assert cli._format_owner_id(None, None) == "-"
+    assert cli._format_owner_id(995, "staticsites") == "995(staticsites)"
+    assert cli._format_owner_id(995, None) == "995"

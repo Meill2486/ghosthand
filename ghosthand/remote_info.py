@@ -6,8 +6,8 @@ import asyncio
 import re
 import shlex
 from contextlib import suppress
-from pathlib import PurePosixPath
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 
@@ -15,8 +15,35 @@ from .backend import ProjectContext, RemoteConnection, RemoteFileSystem
 from .errors import GhosthandError
 from .exec_output import OutputBuffer, collect_streams
 
+if TYPE_CHECKING:
+    from .settings import Settings
+
 _PROBE_OUTPUT_LIMIT = 16_384
 _TOOL_NAMES = ("rg", "git", "python3", "sudo")
+_MANIFEST_MARKERS = (
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "composer.json",
+    "Gemfile",
+    "CMakeLists.txt",
+    "Makefile",
+    "setup.py",
+)
+_SOURCE_DIR_MARKERS = (
+    "src",
+    "app",
+    "pkg",
+    "cmd",
+    "lib",
+    "web",
+    "frontend",
+    "backend",
+)
 _PROBE_KEYS = frozenset(
     {
         "hostname",
@@ -103,6 +130,50 @@ def _parse_probe_output(raw_stdout: str | bytes | None) -> dict[str, str]:
     return parsed
 
 
+def _path_matches(path: Path, kind: Literal["file", "dir", "any"]) -> bool:
+    try:
+        if kind == "file":
+            return path.is_file()
+        if kind == "dir":
+            return path.is_dir()
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _ops_target_hint(
+    settings: Settings, resolved_root: PurePosixPath
+) -> str | None:
+    if (
+        settings.mode_explicit
+        or settings.mode != "remote-workspace"
+        or settings.project_dir is None
+    ):
+        return None
+    project_dir = settings.project_dir
+    has_manifest = any(
+        _path_matches(project_dir / name, "file") for name in _MANIFEST_MARKERS
+    )
+    if str(resolved_root) == "/":
+        has_git = _path_matches(project_dir / ".git", "any")
+        has_src_dir = any(
+            _path_matches(project_dir / name, "dir") for name in _SOURCE_DIR_MARKERS
+        )
+        if has_manifest or has_git or has_src_dir:
+            return (
+                "GHOSTHAND_MODE is unset (default: remote-workspace) with root=/ in a local repository; "
+                "if you develop locally and use the remote host for deployment/ops, "
+                "set GHOSTHAND_MODE=ops-target in .ghosthand.env"
+            )
+    elif has_manifest:
+        return (
+            "GHOSTHAND_MODE is unset (default: remote-workspace) in a directory with local project files; "
+            "if you develop locally and use the remote host only for deployment/ops, "
+            "set GHOSTHAND_MODE=ops-target in .ghosthand.env"
+        )
+    return None
+
+
 async def gather_info(
     project: ProjectContext, details: dict[str, Any]
 ) -> dict[str, Any]:
@@ -171,6 +242,7 @@ async def gather_info(
             **details,
             "transport": "wsl" if settings.is_wsl else "ssh",
             "mode": settings.mode,
+            "mode_explicit": settings.mode_explicit,
             "configured_root": str(settings.root),
             "root": str(root),
             "root_exists": parsed.get("root_exists") == "1",
@@ -194,6 +266,9 @@ async def gather_info(
         }
         if resolved_wsl is not None:
             result["wsl_distro"] = resolved_wsl[0]
+        hint = _ops_target_hint(settings, root)
+        if hint is not None:
+            result["hint"] = hint
         return result
 
     return await project._run_idempotent(_op)

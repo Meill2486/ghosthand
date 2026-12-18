@@ -143,6 +143,8 @@ async def test_ssh_info_restricted_policy_symlink_root_and_no_secret_leak(remote
     assert info["target"] == "developer@example.com:22"
     assert info["transport"] == "ssh"
     assert info["mode"] == "remote-workspace"
+    assert info["mode_explicit"] is False
+    assert "hint" not in info
     assert "wsl_distro" not in info
     assert info["configured_root"] == "/srv/current"
     assert info["root"] == "/srv/releases/v42"
@@ -526,3 +528,109 @@ def test_info_sanitizes_control_chars_in_cli_text_and_mcp_summary(monkeypatch, c
 
     assert cli.main(["info", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == dirty
+
+
+async def test_info_ops_target_hint_conditions_and_cli_display(
+    remote, monkeypatch, capsys, tmp_path
+):
+    project, _, connection, sftp = remote
+    connection.create_process = AsyncMock(
+        side_effect=lambda *_a, **_kw: _probe_process(_probe_stdout())
+    )
+
+    # 1. Pure control directory (only .ghosthand.env) with root=/ stays uncluttered.
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    (control_dir / ".ghosthand.env").write_text("", encoding="utf-8")
+    sftp.realpath.side_effect = None
+    sftp.realpath.return_value = "/"
+    project.settings = replace(
+        project.settings,
+        root=PurePosixPath("/"),
+        mode="remote-workspace",
+        mode_explicit=False,
+        project_dir=control_dir,
+    )
+    info = await project.ssh_info()
+    assert info["mode_explicit"] is False
+    assert "hint" not in info
+
+    # 2. Local repo markers (.git or src dir) with root=/ trigger the root=/ hint.
+    git_dir = tmp_path / "git_only"
+    git_dir.mkdir()
+    (git_dir / ".git").mkdir()
+    project.settings = replace(project.settings, project_dir=git_dir)
+    git_info = await project.ssh_info()
+    assert (
+        git_info["hint"]
+        == "GHOSTHAND_MODE is unset (default: remote-workspace) with root=/ in a local repository; "
+        "if you develop locally and use the remote host for deployment/ops, "
+        "set GHOSTHAND_MODE=ops-target in .ghosthand.env"
+    )
+
+    src_only = tmp_path / "src_only"
+    (src_only / "src").mkdir(parents=True)
+    project.settings = replace(project.settings, project_dir=src_only)
+    assert "with root=/ in a local repository" in (await project.ssh_info())["hint"]
+
+    # 3. Non-root remote path suppresses .git/src-only hint to avoid false positives,
+    #    but triggers when a strong manifest marker is present.
+    await project.close()
+    sftp.realpath.return_value = "/srv/app"
+    project.settings = replace(
+        project.settings, root=PurePosixPath("/srv/app"), project_dir=git_dir
+    )
+    assert "hint" not in await project.ssh_info()
+
+    manifest_dir = tmp_path / "manifest_proj"
+    manifest_dir.mkdir()
+    (manifest_dir / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    project.settings = replace(project.settings, project_dir=manifest_dir)
+    manifest_info = await project.ssh_info()
+    assert (
+        manifest_info["hint"]
+        == "GHOSTHAND_MODE is unset (default: remote-workspace) in a directory with local project files; "
+        "if you develop locally and use the remote host only for deployment/ops, "
+        "set GHOSTHAND_MODE=ops-target in .ghosthand.env"
+    )
+
+    # 4. Explicit GHOSTHAND_MODE or ops-target mode or unreadable/missing project_dir suppresses hint.
+    await project.close()
+    project.settings = replace(
+        project.settings,
+        root=PurePosixPath("/"),
+        mode_explicit=True,
+        project_dir=manifest_dir,
+    )
+    sftp.realpath.return_value = "/"
+    explicit_info = await project.ssh_info()
+    assert explicit_info["mode_explicit"] is True
+    assert "hint" not in explicit_info
+
+    project.settings = replace(
+        project.settings, mode="ops-target", mode_explicit=False
+    )
+    assert "hint" not in await project.ssh_info()
+
+    project.settings = replace(
+        project.settings, mode="remote-workspace", mode_explicit=False, project_dir=None
+    )
+    assert "hint" not in await project.ssh_info()
+
+    project.settings = replace(
+        project.settings, project_dir=tmp_path / "does_not_exist"
+    )
+    assert "hint" not in await project.ssh_info()
+
+    # 5. CLI renders trailing sanitized hint line only when hint is non-empty.
+    sample = dict(manifest_info)
+    sample["hint"] = "set GHOSTHAND_MODE=ops-target\x1b[31m\nnow"
+    monkeypatch.setattr(cli, "request", lambda *_a, **_kw: dict(sample))
+    assert cli.main(["info"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 4
+    assert lines[3] == "hint: set GHOSTHAND_MODE=ops-target\\nnow"
+
+    sample["hint"] = ""
+    assert cli.main(["info"]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 3

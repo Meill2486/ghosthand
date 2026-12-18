@@ -695,6 +695,7 @@ class SSHProject:
         excludes: list[str] | None = None,
         chown: str | None = None,
         mode: int | None = None,
+        concurrency: int = 4,
     ) -> dict[str, Any]:
         """Incrementally sync a local directory to a remote directory with SHA-256 diffing and atomic replacement."""
         async with self._request("path", rel_path) as details:
@@ -709,5 +710,6 @@ class SSHProject:
                     excludes=excludes,
                     chown=chown,
                     mode=mode,
+                    concurrency=concurrency,
                 )
             )

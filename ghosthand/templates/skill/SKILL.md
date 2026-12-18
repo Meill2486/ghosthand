@@ -28,7 +28,7 @@ ghosthand patch src/app.py --sha256 <sha256> --unified --stdin
 ghosthand write docs/new.md --create-only --from-file ./new.md
 ghosthand pull <remote_path> [local_path] [--force] [--progress | --no-progress]
 ghosthand push <local_path> <remote_path> [--sha256 <sha256> | --create-only | --force | --overwrite] [--mode 0644] [--progress | --no-progress]
-ghosthand sync <local_dir> <remote_dir> [--delete] [--dry-run] [--exclude GLOB]... [--chown USER:GROUP] [--mode 0644] [--progress | --no-progress]
+ghosthand sync <local_dir> <remote_dir> [--delete] [--dry-run] [--exclude GLOB]... [--chown USER:GROUP] [--mode 0644] [--concurrency 4] [--progress | --no-progress]
 ghosthand exec --cwd . --timeout 120 [--max-output-chars 8000] [--merge-stderr] -- pytest -q
 ghosthand exec --shell -- ls -la '|' head -n 5
 ghosthand exec --input-stdin -- python3 -c "import sys; print(len(sys.stdin.read()))"
@@ -40,8 +40,8 @@ ghosthand job prune --keep 20
 ```
 
 ## 核心规则与红线
-- 探测与防覆盖：查存在性、类型、大小、权限或哈希用 `ghosthand stat`（仅元数据加 `--no-sha256`）。修改前先 `read`/`stat` 取 `sha256`（多文件用 `ghosthand read f1 f2 ...`，`--tail-lines` 无 `sha256`），再 `patch` / `write --sha256` / `push --sha256`；直接覆盖用 `push --force`（或 `--overwrite`），目录同步用 `sync`（先 `--dry-run`，慎用 `--delete`）。
-- 权限与进度：新建远端文件默认 `0644`（`sync` 保留本地可执行位 `0755`，覆盖保留原权限与属主，支持 `--mode`）；大文件传输默认节流输出进度心跳到 `stderr`（`--json` 与 `--no-progress` 静默）。
+- 探测与防覆盖：`ghosthand stat` 查元数据、属主（`uid=995(user)`）与哈希（免哈希加 `--no-sha256`）。修改前先 `read`/`stat` 取 `sha256`（批量用 `read f1 f2`，`--tail-lines` 无哈希），再 `patch`/`write --sha256`/`push --sha256`；覆盖用 `push --force`；目录同步用 `sync`（先 `--dry-run`，慎用 `--delete`；按 `created->updated->deleted` 提交，SSH 流式加速/回退 `--concurrency`）。
+- 权限与进度：新文件默认 `0644`（`sync` 保留 `0755`，覆盖保留原权限与属主，支持 `--mode`）；进度按 IEC 单位输出到 `stderr`（`--json`/`--no-progress` 静默）。
 - 截断续读：单流输出默认上限 `12000` 字符（可用 `SSH_MAX_OUTPUT_CHARS` 或 `exec --max-output-chars` 调整）；截断时用 `ghosthand output <id> [--stream stderr] --omitted-only` 续读省略段。
 - `exec` 选项与输入分离：所有选项须写在远端命令（及 `--`）之前；`--stdin` / `--stdin-b64` 传命令脚本，`--input` / `--input-stdin` / `--input-stdin-b64` / `--input-file` / `--input-b64` 传命令标准输入。
 - `patch --unified` 与 Shell：`--unified` 自动将 CRLF 转为 LF，仅适用于远端 LF 文件（`eol=crlf` 请用 JSON 编辑或 `--old-b64`/`--new-b64`）。`exec` 与 `job start` 均优先使用远端登录 Shell（`$SHELL`，回退 `/bin/sh`）；单参数按 shell 执行，多参数按 argv 引用（拼语句加 `--shell`）。

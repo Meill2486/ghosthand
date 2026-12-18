@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import anyio
@@ -892,3 +893,312 @@ async def test_upload_file_explicit_mode_remote_sha256_and_progress_events(
         and ev.get("total_bytes") == len(payload)
         for ev in dl_events
     )
+
+
+async def test_sftp_sliding_window_pipelined_upload_concurrency_and_cleanup(
+    remote, remote_root, tmp_path, monkeypatch
+):
+    from ghosthand import events, remote_files
+    from ghosthand.wsl_backend import _WSLRemoteFile
+
+    # Capability check enables pipelining for real AsyncSSH SFTPClientFile and explicit test doubles,
+    # while keeping plain mocks and WSL file handles on the sequential loop.
+    sftp_spec = object.__new__(asyncssh.SFTPClientFile)
+    assert remote_files._supports_offset_pipeline(sftp_spec) is True
+    assert remote_files._supports_offset_pipeline(SimpleNamespace()) is False
+    assert (
+        remote_files._supports_offset_pipeline(
+            _WSLRemoteFile(cast(WSLFileClient, SimpleNamespace()), 1)
+        )
+        is False
+    )
+
+    project, _, _, sftp = remote
+    chunk_size = remote_files._SFTP_READ_SIZE
+    payload = _make_binary_payload(chunk_size * 10 + 1337)
+    src = tmp_path / "pipelined_push.bin"
+    src.write_bytes(payload)
+
+    remote_buf = bytearray()
+    active_writes = 0
+    max_active_writes = 0
+    offsets_seen: list[int] = []
+    file_closed = False
+
+    class _PipelinedWriter:
+        _supports_offset_pipeline = True
+
+        async def write(self, data: bytes, *, offset: int) -> int:
+            nonlocal active_writes, max_active_writes
+            assert not file_closed
+            offsets_seen.append(offset)
+            active_writes += 1
+            max_active_writes = max(max_active_writes, active_writes)
+            try:
+                # Reverse completion delay so chunks finish out of order over the SFTP channel.
+                chunk_idx = offset // chunk_size
+                await asyncio.sleep(0.005 * (10 - (chunk_idx % 6)))
+                end = offset + len(data)
+                if len(remote_buf) < end:
+                    remote_buf.extend(b"\x00" * (end - len(remote_buf)))
+                remote_buf[offset:end] = data
+                return len(data)
+            finally:
+                active_writes -= 1
+
+    @asynccontextmanager
+    async def open_pipelined(_path, _mode, **_kwargs):
+        nonlocal file_closed
+        file_closed = False
+        try:
+            yield _PipelinedWriter()
+        finally:
+            assert active_writes == 0
+            file_closed = True
+
+    sftp.lstat.side_effect = asyncssh.SFTPNoSuchFile("new")
+    sftp.open.side_effect = open_pipelined
+    monkeypatch.setattr("ghosthand.remote_files._PROGRESS_INTERVAL_SECONDS", 0.0)
+    progress_events: list[dict[str, object]] = []
+    with events.event_sink(progress_events.append):
+        res = await project.upload_file(str(src), "artifacts/big.bin")
+
+    assert res["path"] == f"{remote_root}/artifacts/big.bin"
+    assert res["bytes_transferred"] == len(payload)
+    assert res["sha256"] == sha256(payload).hexdigest()
+    assert bytes(remote_buf) == payload
+    assert 1 < max_active_writes <= remote_files._SFTP_PIPELINE_CONCURRENCY
+    assert max_active_writes == remote_files._SFTP_PIPELINE_CONCURRENCY
+    assert offsets_seen == list(range(0, len(payload), chunk_size))
+    assert any(
+        ev.get("event") == "transfer_progress" and ev.get("op") == "push"
+        for ev in progress_events
+    )
+
+    # Short write on one pipelined chunk cancels sibling tasks cleanly before closing SFTP file and removing .tmp.
+    sibling_cancelled = 0
+    in_flight_now = 0
+
+    class _ShortWritePipelined:
+        _supports_offset_pipeline = True
+
+        async def write(self, data: bytes, *, offset: int) -> int:
+            nonlocal sibling_cancelled, in_flight_now
+            in_flight_now += 1
+            try:
+                if offset == chunk_size * 2:
+                    await asyncio.sleep(0.005)
+                    return len(data) - 1
+                await asyncio.sleep(1.0)
+                return len(data)
+            except asyncio.CancelledError:
+                sibling_cancelled += 1
+                raise
+            finally:
+                in_flight_now -= 1
+
+    @asynccontextmanager
+    async def open_short(_path, _mode, **_kwargs):
+        try:
+            yield _ShortWritePipelined()
+        finally:
+            assert in_flight_now == 0
+
+    sftp.open.side_effect = open_short
+    sftp.remove.reset_mock()
+    sftp.rename.reset_mock()
+    with pytest.raises(GhosthandError, match="Incomplete SFTP write") as short_err:
+        await project.upload_file(str(src), "artifacts/short.bin")
+    assert short_err.value.error_code == "IO_ERROR"
+    assert sibling_cancelled > 0
+    sftp.remove.assert_awaited_once()
+    sftp.rename.assert_not_awaited()
+
+    # External CancelScope cancellation drains all in-flight tasks before closing handle and removing .tmp.
+    window_full = asyncio.Event()
+    active_cancel = 0
+
+    class _HangingPipelinedWriter:
+        _supports_offset_pipeline = True
+
+        async def write(self, _data: bytes, *, offset: int) -> int:
+            _ = offset
+            nonlocal active_cancel
+            active_cancel += 1
+            if active_cancel == remote_files._SFTP_PIPELINE_CONCURRENCY:
+                window_full.set()
+            try:
+                await asyncio.Future()
+                return 0
+            finally:
+                active_cancel -= 1
+
+    @asynccontextmanager
+    async def open_hanging(_path, _mode, **_kwargs):
+        try:
+            yield _HangingPipelinedWriter()
+        finally:
+            assert active_cancel == 0
+
+    sftp.open.side_effect = open_hanging
+    sftp.remove.reset_mock()
+    scope = anyio.CancelScope()
+
+    async def _run_cancelled_push() -> None:
+        with scope:
+            await project.upload_file(str(src), "artifacts/cancel.bin")
+
+    push_task = asyncio.create_task(_run_cancelled_push())
+    await asyncio.wait_for(window_full.wait(), 2)
+    scope.cancel()
+    await push_task
+    assert active_cancel == 0
+    sftp.remove.assert_awaited_once()
+
+
+async def test_sftp_sliding_window_pipelined_download_order_size_changes_and_cancel(
+    remote, tmp_path, monkeypatch
+):
+    from ghosthand import events, remote_files
+
+    project, _, _, sftp = remote
+    chunk_size = remote_files._SFTP_READ_SIZE
+    payload = _make_binary_payload(chunk_size * 10 + 4321)
+
+    active_reads = 0
+    max_active_reads = 0
+
+    class _PipelinedReader:
+        _supports_offset_pipeline = True
+
+        def __init__(self, source: bytearray | bytes, *, max_packet: int | None = None):
+            self._source = source
+            self._max_packet = max_packet
+
+        async def read(self, size: int, *, offset: int) -> bytes:
+            nonlocal active_reads, max_active_reads
+            active_reads += 1
+            max_active_reads = max(max_active_reads, active_reads)
+            try:
+                chunk_idx = offset // chunk_size
+                await asyncio.sleep(0.004 * (6 - (chunk_idx % 6)))
+                take = min(size, self._max_packet) if self._max_packet else size
+                return bytes(self._source[offset : offset + take])
+            finally:
+                active_reads -= 1
+
+    # 1. Out-of-order SFTP reads are written strictly in offset order with bounded window = 6.
+    @asynccontextmanager
+    async def open_normal(_path, _mode):
+        try:
+            yield _PipelinedReader(payload)
+        finally:
+            assert active_reads == 0
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, size=len(payload)
+    )
+    sftp.open.side_effect = open_normal
+    monkeypatch.setattr("ghosthand.remote_files._PROGRESS_INTERVAL_SECONDS", 0.0)
+    dl_events: list[dict[str, object]] = []
+    dest1 = tmp_path / "pulled_normal.bin"
+    with events.event_sink(dl_events.append):
+        res1 = await project.download_file("big.bin", str(dest1))
+    assert res1["bytes_transferred"] == len(payload)
+    assert res1["sha256"] == sha256(payload).hexdigest()
+    assert dest1.read_bytes() == payload
+    assert max_active_reads == remote_files._SFTP_PIPELINE_CONCURRENCY
+    assert any(
+        ev.get("event") == "transfer_progress" and ev.get("op") == "pull"
+        for ev in dl_events
+    )
+
+    # 2. Partial SFTP short reads (64 KiB packets for 256 KiB requests) refill each range without data loss.
+    @asynccontextmanager
+    async def open_short_packets(_path, _mode):
+        yield _PipelinedReader(payload, max_packet=64 * 1024)
+
+    sftp.open.side_effect = open_short_packets
+    dest_short = tmp_path / "pulled_short_packets.bin"
+    res_short = await project.download_file("big.bin", str(dest_short))
+    assert res_short["bytes_transferred"] == len(payload)
+    assert res_short["sha256"] == sha256(payload).hexdigest()
+    assert dest_short.read_bytes() == payload
+
+    # 3. Remote file shrinking mid-transfer stops cleanly at new EOF and cancels tail tasks.
+    shrunk_payload = payload[: chunk_size + 12345]
+
+    @asynccontextmanager
+    async def open_shrunk(_path, _mode):
+        try:
+            yield _PipelinedReader(shrunk_payload)
+        finally:
+            assert active_reads == 0
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, size=len(payload)
+    )
+    sftp.open.side_effect = open_shrunk
+    dest_shrunk = tmp_path / "pulled_shrunk.bin"
+    res_shrunk = await project.download_file("big.bin", str(dest_shrunk))
+    assert res_shrunk["bytes_transferred"] == len(shrunk_payload)
+    assert res_shrunk["sha256"] == sha256(shrunk_payload).hexdigest()
+    assert dest_shrunk.read_bytes() == shrunk_payload
+
+    # 4. Remote file growing mid-transfer drains trailing bytes beyond initial attrs.size.
+    initial_size = chunk_size * 3
+    grown_payload = payload[: initial_size + chunk_size + 777]
+
+    @asynccontextmanager
+    async def open_grown(_path, _mode):
+        yield _PipelinedReader(grown_payload)
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, size=initial_size
+    )
+    sftp.open.side_effect = open_grown
+    dest_grown = tmp_path / "pulled_grown.bin"
+    res_grown = await project.download_file("big.bin", str(dest_grown))
+    assert res_grown["bytes_transferred"] == len(grown_payload)
+    assert res_grown["sha256"] == sha256(grown_payload).hexdigest()
+    assert dest_grown.read_bytes() == grown_payload
+
+    # 5. Cancellation during pipelined download cancels all 6 pending reads and cleans local temp file.
+    reads_ready = asyncio.Event()
+    in_flight_reads = 0
+
+    class _HangingReader:
+        _supports_offset_pipeline = True
+
+        async def read(self, _size: int, *, offset: int) -> bytes:
+            _ = offset
+            nonlocal in_flight_reads
+            in_flight_reads += 1
+            if in_flight_reads == remote_files._SFTP_PIPELINE_CONCURRENCY:
+                reads_ready.set()
+            try:
+                await asyncio.Future()
+                return b""
+            finally:
+                in_flight_reads -= 1
+
+    @asynccontextmanager
+    async def open_hanging_read(_path, _mode):
+        try:
+            yield _HangingReader()
+        finally:
+            assert in_flight_reads == 0
+
+    sftp.stat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, size=len(payload)
+    )
+    sftp.open.side_effect = open_hanging_read
+    dest_cancel = tmp_path / "pulled_cancel.bin"
+    pull_task = asyncio.create_task(project.download_file("big.bin", str(dest_cancel)))
+    await asyncio.wait_for(reads_ready.wait(), 2)
+    pull_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pull_task
+    assert in_flight_reads == 0
+    assert not dest_cancel.exists()
+    assert list(tmp_path.glob(".ghosthand-pull-*.tmp")) == []
