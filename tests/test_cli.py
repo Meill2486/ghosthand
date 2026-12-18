@@ -3347,3 +3347,86 @@ def test_transfer_progress_adaptive_iec_units_and_rates(capsys):
     assert cli._format_owner_id(None, None) == "-"
     assert cli._format_owner_id(995, "staticsites") == "995(staticsites)"
     assert cli._format_owner_id(995, None) == "995"
+
+    # Final progress heartbeat gating & deduplication:
+    # 1. Default mode: short transfer without mid-transfer output stays silent on final=True.
+    default_handler = cli._transfer_event_handler(
+        cli.build_parser().parse_args(["sync", "a", "b"])
+    )
+    assert default_handler is not None
+    default_handler(
+        {
+            "event": "transfer_progress",
+            "op": "sync",
+            "files_done": 3,
+            "files_total": 3,
+            "bytes_transferred": 345 * 1024,
+            "total_bytes": 345 * 1024,
+            "elapsed_ms": 600,
+            "final": True,
+        }
+    )
+    assert capsys.readouterr().err == ""
+
+    # 2. Default mode: once a mid-transfer heartbeat prints, final=True closes cleanly at 100%,
+    #    and a duplicate identical final=True is suppressed.
+    default_handler(
+        {
+            "event": "transfer_progress",
+            "op": "sync",
+            "files_done": 0,
+            "files_total": 3,
+            "bytes_transferred": 200 * 1024,
+            "total_bytes": 345 * 1024,
+            "elapsed_ms": 2100,
+        }
+    )
+    default_handler(
+        {
+            "event": "transfer_progress",
+            "op": "sync",
+            "files_done": 3,
+            "files_total": 3,
+            "bytes_transferred": 345 * 1024,
+            "total_bytes": 345 * 1024,
+            "elapsed_ms": 2300,
+            "final": True,
+        }
+    )
+    default_handler(
+        {
+            "event": "transfer_progress",
+            "op": "sync",
+            "files_done": 3,
+            "files_total": 3,
+            "bytes_transferred": 345 * 1024,
+            "total_bytes": 345 * 1024,
+            "elapsed_ms": 2350,
+            "final": True,
+        }
+    )
+    assert capsys.readouterr().err.splitlines() == [
+        "[ghosthand] sync: 0/3 files, 200.0/345.0 KiB (58%) 95.2 KiB/s",
+        "[ghosthand] sync: 3/3 files, 345.0/345.0 KiB (100%) 150.0 KiB/s",
+    ]
+
+    # 3. Explicit --progress prints the final 100% line even on fast transfers.
+    forced_handler = cli._transfer_event_handler(
+        cli.build_parser().parse_args(["sync", "a", "b", "--progress"])
+    )
+    assert forced_handler is not None
+    forced_handler(
+        {
+            "event": "transfer_progress",
+            "op": "sync",
+            "files_done": 3,
+            "files_total": 3,
+            "bytes_transferred": 345 * 1024,
+            "total_bytes": 345 * 1024,
+            "elapsed_ms": 500,
+            "final": True,
+        }
+    )
+    assert capsys.readouterr().err.splitlines() == [
+        "[ghosthand] sync: 3/3 files, 345.0/345.0 KiB (100%) 690.0 KiB/s",
+    ]

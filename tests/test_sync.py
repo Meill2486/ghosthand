@@ -840,6 +840,15 @@ async def test_sync_streaming_bundle_end_to_end_three_phases_and_progress(
     assert res["deleted"] == ["obsolete_dir/old.js"]
     assert res["unchanged_count"] == 1
     assert res["files_transferred"] == 4
+    assert res["transfer_mode"] == "stream"
+    assert any(
+        ev.get("event") == "transfer_progress"
+        and ev.get("op") == "sync"
+        and ev.get("final") is True
+        and ev.get("files_done") == 4
+        and ev.get("files_total") == 4
+        for ev in progress_events
+    )
     assert res["bytes_transferred"] == (
         len(b"new-index-v2") + len(big_payload) + len(b"console.log('ok')\n")
     )
@@ -863,7 +872,9 @@ async def test_sync_streaming_bundle_end_to_end_three_phases_and_progress(
     committed_order = [
         ev["current_file"]
         for ev in progress_events
-        if ev.get("event") == "transfer_progress" and ev.get("op") == "sync"
+        if ev.get("event") == "transfer_progress"
+        and ev.get("op") == "sync"
+        and isinstance(ev.get("current_file"), str)
     ]
     assert committed_order[-1] == "a_index.html"
     assert committed_order.index("static/sub/z_app.js") < committed_order.index("a_index.html")
@@ -903,6 +914,7 @@ async def test_sync_streaming_bundle_pre_ready_fallback_and_single_file_skip(
     connection.create_process = AsyncMock(return_value=no_py_proc)
     res = await project.sync_directory(str(local_dir), "out")
     assert res["files_transferred"] == 2
+    assert res["transfer_mode"] == "sftp"
     assert connection.create_process.await_count == 1
     assert sftp.rename.await_count == 2
 
@@ -920,8 +932,28 @@ async def test_sync_streaming_bundle_pre_ready_fallback_and_single_file_skip(
     )
     res_single = await project.sync_directory(str(local_dir), "out")
     assert res_single["created"] == ["b.txt"]
+    assert res_single["transfer_mode"] == "sftp"
     connection.create_process.assert_not_awaited()
     assert sftp.rename.await_count == 1
+
+    # 3. Dry-run and no-op sync report transfer_mode="none".
+    res_dry = await project.sync_directory(str(local_dir), "out", dry_run=True)
+    assert res_dry["transfer_mode"] == "none"
+    connection.run.return_value = SimpleNamespace(
+        exit_status=0,
+        stdout=json.dumps(
+            {
+                "files": {
+                    "a.txt": {"type": "file", "size": 3, "sha256": sha256(b"aaa").hexdigest()},
+                    "b.txt": {"type": "file", "size": 3, "sha256": sha256(b"bbb").hexdigest()},
+                },
+                "dirs": [],
+            }
+        ),
+        stderr="",
+    )
+    res_noop = await project.sync_directory(str(local_dir), "out")
+    assert res_noop["transfer_mode"] == "none"
 
 
 async def test_sync_streaming_bundle_errors_no_fallback_and_size_change_abort(

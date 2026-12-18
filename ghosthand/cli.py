@@ -1099,8 +1099,11 @@ def _transfer_event_handler(
     if _wants_json(args) or getattr(args, "no_progress", False):
         return None
     force_show = bool(getattr(args, "progress", False))
+    shown_any = False
+    last_progress_key: tuple[object, ...] | None = None
 
     def _on_event(event: dict[str, Any]) -> None:
+        nonlocal shown_any, last_progress_key
         if event.get("event") != "transfer_progress":
             return
         op = str(event.get("op") or "transfer")
@@ -1123,11 +1126,21 @@ def _transfer_event_handler(
             and raw_elapsed >= 0
             else 0
         )
-        if (
+        is_final = event.get("final") is True
+        if is_final:
+            # Only emit the closing 100% line when --progress was requested or a mid-transfer heartbeat already printed.
+            if not force_show and not shown_any:
+                return
+        elif (
             not force_show
             and elapsed_ms < 2000
             and (total is None or total < 5 * 1024 * 1024)
         ):
+            return
+        files_done = event.get("files_done") if op == "sync" else None
+        files_total = event.get("files_total") if op == "sync" else None
+        progress_key = (op, files_done, files_total, transferred, total)
+        if is_final and shown_any and progress_key == last_progress_key:
             return
         scale_ref = total if (total is not None and total > 0) else transferred
         unit, divisor = _select_iec_unit(scale_ref)
@@ -1154,8 +1167,6 @@ def _transfer_event_handler(
             else:
                 speed_part = f" {bytes_per_sec / rate_div:.1f} {rate_unit}/s"
         if op == "sync":
-            files_done = event.get("files_done")
-            files_total = event.get("files_total")
             files_part = (
                 f"{files_done}/{files_total} files, "
                 if isinstance(files_done, int)
@@ -1175,6 +1186,8 @@ def _transfer_event_handler(
                 file=sys.stderr,
                 flush=True,
             )
+        shown_any = True
+        last_progress_key = progress_key
 
     return _on_event
 

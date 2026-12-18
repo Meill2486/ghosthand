@@ -2087,6 +2087,7 @@ async def sync_directory(
                 "skipped_symlinks": skipped_symlinks,
                 "bytes_transferred": 0,
                 "files_transferred": 0,
+                "transfer_mode": "none",
                 "duration_ms": round((monotonic() - started) * 1000),
             }
 
@@ -2335,6 +2336,20 @@ async def sync_directory(
                 )
             )
 
+        if files_total > 0:
+            await events.emit_event(
+                {
+                    "event": "transfer_progress",
+                    "op": "sync",
+                    "bytes_transferred": bytes_transferred,
+                    "total_bytes": total_transfer_bytes,
+                    "elapsed_ms": round((monotonic() - started) * 1000),
+                    "files_done": files_done,
+                    "files_total": files_total,
+                    "final": True,
+                }
+            )
+
         # Phase 3: delete obsolete files (bounded-concurrent) and prune empty directories bottom-up.
         if delete:
             delete_parents: set[str] = set()
@@ -2393,6 +2408,9 @@ async def sync_directory(
                     touched.append(p)
             await _run_remote_chown(connection, chown, touched)
 
+    transfer_mode = (
+        "none" if files_total == 0 else ("stream" if used_stream else "sftp")
+    )
     return {
         **details,
         "path": target_str,
@@ -2406,5 +2424,6 @@ async def sync_directory(
         "skipped_symlinks": skipped_symlinks,
         "bytes_transferred": bytes_transferred,
         "files_transferred": files_done,
+        "transfer_mode": transfer_mode,
         "duration_ms": round((monotonic() - started) * 1000),
     }

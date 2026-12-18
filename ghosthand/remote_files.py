@@ -2340,6 +2340,19 @@ async def download_file(
                 else:
                     while chunk := await remote_file.read(_SFTP_READ_SIZE):
                         await _consume_chunk(bytes(chunk))
+                if total_bytes > 0:
+                    await events.emit_event(
+                        {
+                            "event": "transfer_progress",
+                            "op": "pull",
+                            "bytes_transferred": total_bytes,
+                            "total_bytes": attrs.size
+                            if attrs.size is not None and attrs.size >= total_bytes
+                            else total_bytes,
+                            "elapsed_ms": round((monotonic() - started) * 1000),
+                            "final": True,
+                        }
+                    )
 
             try:
                 os.close(fd)
@@ -2662,6 +2675,17 @@ async def upload_file(
                                         "elapsed_ms": round((now - started) * 1000),
                                     }
                                 )
+                    if total_bytes > 0:
+                        await events.emit_event(
+                            {
+                                "event": "transfer_progress",
+                                "op": "push",
+                                "bytes_transferred": total_bytes,
+                                "total_bytes": max(src_stat.st_size, total_bytes),
+                                "elapsed_ms": round((monotonic() - started) * 1000),
+                                "final": True,
+                            }
+                        )
                     await _apply_staged_metadata(
                         sftp, remote_file, temporary, existing, mode=mode
                     )
