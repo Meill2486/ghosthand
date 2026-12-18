@@ -125,6 +125,8 @@ def init_project(
     force: bool = False,
     skip_existing: bool = False,
     no_gitignore: bool = False,
+    no_agents: bool = False,
+    env_only: bool = False,
 ) -> InitResult:
     """Render and write ghosthand project files into target_dir."""
     if mode not in ("ssh", "wsl"):
@@ -198,7 +200,10 @@ def init_project(
 
     env_path = target / ".ghosthand.env"
     agents_path = target / "AGENTS.md"
-    managed_paths = (env_path, agents_path)
+    include_agents = not (no_agents or env_only)
+    managed_paths: tuple[Path, ...] = (
+        (env_path, agents_path) if include_agents else (env_path,)
+    )
 
     # Check all target conflicts before creating the directory or writing any file.
     if skip_existing:
@@ -231,7 +236,7 @@ def init_project(
                 ),
             )
         )
-    if agents_path not in skipped_set:
+    if include_agents and agents_path not in skipped_set:
         rendered.append((agents_path, read_template(mode, "AGENTS.md")))
 
     target.mkdir(parents=True, exist_ok=True)
@@ -251,7 +256,7 @@ def init_project(
                         f"Existing {gitignore_path} does not ignore .ghosthand.env; "
                         "add '.ghosthand.env' to it manually."
                     )
-        else:
+        elif not env_only:
             gitignore_path.write_text(
                 _MINIMAL_GITIGNORE, encoding="utf-8", newline="\n"
             )
@@ -269,7 +274,7 @@ def init_project(
 def _build_parser(prog: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
-        description="Initialize ghosthand project files (.ghosthand.env, AGENTS.md, .gitignore).",
+        description="Initialize ghosthand project files (default: .ghosthand.env, AGENTS.md, and .gitignore if absent).",
     )
     subparsers = parser.add_subparsers(dest="mode", required=True)
 
@@ -327,23 +332,36 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
         conflict.add_argument(
             "--force",
             action="store_true",
-            help="Overwrite existing .ghosthand.env and AGENTS.md",
+            help="Overwrite existing selected target files (and a modified project Skill when --with-skill is set)",
         )
         conflict.add_argument(
             "--skip-existing",
             action="store_true",
-            help="Keep existing .ghosthand.env, AGENTS.md, or project Skill and create only missing files",
+            help="Keep existing selected target files (or project Skill) and create only missing ones",
+        )
+        mode_parser.add_argument(
+            "--no-agents",
+            action="store_true",
+            help="Skip generating or managing AGENTS.md",
         )
         mode_parser.add_argument(
             "--no-gitignore",
             action="store_true",
-            help="Do not create or check .gitignore",
+            help="Do not create or check .gitignore (also disables the read-only check under --env-only)",
         )
-        mode_parser.add_argument(
+        scope = mode_parser.add_mutually_exclusive_group()
+        scope.add_argument(
+            "--env-only",
+            action="store_true",
+            help="Only generate/manage .ghosthand.env (skips AGENTS.md and creating .gitignore; "
+            "still checks an existing .gitignore unless --no-gitignore is passed; "
+            "mutually exclusive with --with-skill)",
+        )
+        scope.add_argument(
             "--with-skill",
             action="store_true",
             help="Also install the project-level Skill (.agents/skills/ghosthand/ SKILL.md + REFERENCE.md); "
-            "--force overwrites a modified copy",
+            "--force overwrites a modified copy (mutually exclusive with --env-only)",
         )
 
     return parser
@@ -385,6 +403,8 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> 
                 force=args.force,
                 skip_existing=args.skip_existing,
                 no_gitignore=args.no_gitignore,
+                no_agents=args.no_agents,
+                env_only=args.env_only,
             )
         else:
             result = init_project(
@@ -396,6 +416,8 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> 
                 force=args.force,
                 skip_existing=args.skip_existing,
                 no_gitignore=args.no_gitignore,
+                no_agents=args.no_agents,
+                env_only=args.env_only,
             )
         if not args.with_skill:
             skill_report = None

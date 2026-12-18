@@ -2125,7 +2125,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "init",
         add_help=False,
-        help="Create .ghosthand.env, AGENTS.md, .gitignore (see `ghosthand init --help`)",
+        help="Initialize .ghosthand.env (and optional AGENTS.md/.gitignore; see `ghosthand init --help`)",
     )
 
     daemon = add(

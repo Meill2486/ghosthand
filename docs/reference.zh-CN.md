@@ -65,7 +65,7 @@ CLI 与 MCP Server 均从当前目录向上查找 `.ghosthand.env` 确定项目�
 
 - `ghosthand install` 仅将 `.venv\Scripts\ghosthand.exe` 启动器（内部绑定 venv 解释器绝对路径）复制到 `%USERPROFILE%\.local\bin\ghosthand.exe`，在用户级 `PATH`（`HKCU\Environment`）缺少该目录时追加，并在用户级 `config.toml` 不存在时生成带注释的默认模板（`enable_sudo = false`，不覆盖已有文件）。不会将 `.venv\Scripts` 加入 `PATH`。Linux/macOS 下创建 `~/.local/bin/ghosthand` 软链。日常改源码即时生效，仅在移动仓库或重建 `.venv` 后需重新执行一次。
 - `ghosthand uninstall` 会停止 Daemon 并删除启动器，不改动 `PATH`、`config.toml` 与已装 Skill。
-- `ghosthand init` 遇到已有 `.ghosthand.env` 或 `AGENTS.md` 时默认拒绝覆盖（传 `--force` 可覆盖普通文件，符号链接始终拒绝）；传 `--skip-existing` 保留已有文件、仅补全缺失文件；传 `--with-skill` 同时写入项目级 Skill（`<目标目录>/.agents/skills/ghosthand/SKILL.md` 与 `REFERENCE.md`）。缺少 `.gitignore` 时自动生成最小忽略文件（`--no-gitignore` 跳过）；已有 `.gitignore` 绝不修改，仅在未忽略 `.ghosthand.env` 时给出提醒。
+- `ghosthand init` 默认管理 `.ghosthand.env` 与 `AGENTS.md` 并在缺少 `.gitignore` 时生成最小忽略文件，遇到已有目标文件时默认拒绝覆盖（传 `--force` 仅覆盖本次选中的普通目标文件，符号链接始终拒绝）；传 `--skip-existing` 保留已有的选中文件（或项目级 Skill）并仅补全缺失项。传 `--no-agents` 可跳过生成与管理 `AGENTS.md`（`.gitignore` 生成与检查行为不变）；传 `--env-only` 仅生成与管理 `.ghosthand.env`，跳过 `AGENTS.md` 且不新建 `.gitignore`，但若目标目录已存在 `.gitignore` 仍会执行只读安全提醒（`--env-only` 与 `--with-skill` 互斥，可与 `--no-agents`、`--no-gitignore` 幂等组合）。传 `--with-skill` 同时写入项目级 Skill（`<目标目录>/.agents/skills/ghosthand/SKILL.md` 与 `REFERENCE.md`）。已有 `.gitignore` 绝不修改；传 `--no-gitignore` 同时跳过 `.gitignore` 创建与只读 `.ghosthand.env` 检查。
 
 ### Skill 管理机制
 

@@ -537,3 +537,238 @@ def test_init_main_reconfigures_legacy_console_encoding_and_preserves_lf(
         s_out.write("a\r\nb\r\n")
         s_out.flush()
         assert sample_out.getvalue() == b"a\r\nb\r\n"
+
+
+@pytest.mark.parametrize("mode", ["ssh", "wsl"])
+def test_no_agents_skips_agents_but_preserves_gitignore_behavior(
+    project_env, capsys, mode
+):
+    # Fresh directory: creates .ghosthand.env and .gitignore, skips AGENTS.md.
+    fresh = project_env / f"{mode}-no-agents-fresh"
+    assert main([mode, str(fresh), "--no-agents"]) == 0
+    out = capsys.readouterr().out
+    assert (fresh / ".ghosthand.env").is_file()
+    assert (fresh / ".gitignore").read_text(encoding="utf-8") == (
+        ".ghosthand.env\n.env\nAGENTS.local.md\n"
+    )
+    assert not (fresh / "AGENTS.md").exists()
+    assert "AGENTS.md" not in out
+    assert Settings.from_env(fresh).is_wsl is (mode == "wsl")
+
+    # Existing AGENTS.md does not conflict; --force only overwrites .ghosthand.env.
+    existing_agents = project_env / f"{mode}-no-agents-existing"
+    existing_agents.mkdir()
+    (existing_agents / "AGENTS.md").write_text("custom-agents\n", encoding="utf-8")
+    assert main([mode, str(existing_agents), "--no-agents"]) == 0
+    assert (existing_agents / "AGENTS.md").read_text(encoding="utf-8") == "custom-agents\n"
+    assert (existing_agents / ".ghosthand.env").is_file()
+    assert (existing_agents / ".gitignore").is_file()
+
+    override_args = (
+        ["--host", "forced.example.com"]
+        if mode == "ssh"
+        else ["--distro", "Ubuntu-22.04"]
+    )
+    assert main([mode, str(existing_agents), "--no-agents", "--force", *override_args]) == 0
+    assert (existing_agents / "AGENTS.md").read_text(encoding="utf-8") == "custom-agents\n"
+    settings = Settings.from_env(existing_agents)
+    if mode == "ssh":
+        assert settings.host == "forced.example.com"
+    else:
+        assert settings.wsl_distro == "Ubuntu-22.04"
+
+    # --no-agents --skip-existing ignores AGENTS.md (not in skipped_files) and still creates missing .gitignore.
+    skip_target = project_env / f"{mode}-no-agents-skip"
+    skip_target.mkdir()
+    custom_env = (
+        "SSH_HOST=keep.example\nSSH_USER=u\nREMOTE_PROJECT_ROOT=/srv/app\n"
+        if mode == "ssh"
+        else "WSL_DISTRO=Ubuntu\nREMOTE_PROJECT_ROOT=/home/u/app\n"
+    )
+    (skip_target / ".ghosthand.env").write_text(custom_env, encoding="utf-8")
+    (skip_target / "AGENTS.md").write_text("keep-agents\n", encoding="utf-8")
+    result = init_project(mode, skip_target, no_agents=True, skip_existing=True)
+    assert result.created_files == (skip_target / ".gitignore",)
+    assert result.skipped_files == (skip_target / ".ghosthand.env",)
+    assert (skip_target / ".ghosthand.env").read_text(encoding="utf-8") == custom_env
+    assert (skip_target / "AGENTS.md").read_text(encoding="utf-8") == "keep-agents\n"
+
+    # Existing .gitignore without .ghosthand.env still emits read-only warning unless --no-gitignore.
+    warn_target = project_env / f"{mode}-no-agents-gi-warn"
+    warn_target.mkdir()
+    (warn_target / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+    warn_result = init_project(mode, warn_target, no_agents=True)
+    assert warn_result.gitignore_warning is not None
+    assert (warn_target / ".gitignore").read_text(encoding="utf-8") == "*.pyc\n"
+    assert not (warn_target / "AGENTS.md").exists()
+
+    no_gi_target = project_env / f"{mode}-no-agents-no-gi"
+    no_gi_target.mkdir()
+    (no_gi_target / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+    no_gi_result = init_project(mode, no_gi_target, no_agents=True, no_gitignore=True)
+    assert no_gi_result.gitignore_warning is None
+    assert no_gi_result.created_files == (no_gi_target / ".ghosthand.env",)
+
+    # --no-agents composes cleanly with --with-skill.
+    with_skill = project_env / f"{mode}-no-agents-skill"
+    assert main([mode, str(with_skill), "--no-agents", "--with-skill"]) == 0
+    assert (with_skill / ".ghosthand.env").is_file()
+    assert (with_skill / ".gitignore").is_file()
+    assert not (with_skill / "AGENTS.md").exists()
+    assert (with_skill / ".agents" / "skills" / "ghosthand" / "SKILL.md").is_file()
+
+
+@pytest.mark.parametrize("mode", ["ssh", "wsl"])
+def test_env_only_behavior_conflicts_and_gitignore_check(
+    project_env, monkeypatch, capsys, mode
+):
+    # Fresh directory: only .ghosthand.env is created (no AGENTS.md, no .gitignore).
+    fresh = project_env / f"{mode}-env-only-fresh"
+    result = init_project(mode, fresh, env_only=True)
+    assert result.created_files == (fresh / ".ghosthand.env",)
+    assert result.skipped_files == ()
+    assert result.gitignore_warning is None
+    assert (fresh / ".ghosthand.env").is_file()
+    assert not (fresh / "AGENTS.md").exists()
+    assert not (fresh / ".gitignore").exists()
+    assert Settings.from_env(fresh).is_wsl is (mode == "wsl")
+
+    # Existing AGENTS.md does not conflict; default refuses to overwrite existing .ghosthand.env.
+    with_agents = project_env / f"{mode}-env-only-agents"
+    with_agents.mkdir()
+    (with_agents / "AGENTS.md").write_text("my-repo-agents\n", encoding="utf-8")
+    assert main([mode, str(with_agents), "--env-only"]) == 0
+    assert (with_agents / ".ghosthand.env").is_file()
+    assert (with_agents / "AGENTS.md").read_text(encoding="utf-8") == "my-repo-agents\n"
+    assert not (with_agents / ".gitignore").exists()
+
+    old_env = (with_agents / ".ghosthand.env").read_text(encoding="utf-8")
+    assert main([mode, str(with_agents), "--env-only"]) == 1
+    assert ".ghosthand.env" in capsys.readouterr().err
+    assert (with_agents / ".ghosthand.env").read_text(encoding="utf-8") == old_env
+
+    # --env-only --force overwrites .ghosthand.env only and never touches AGENTS.md or creates .gitignore.
+    override_args = (
+        ["--host", "new-only.example.com"]
+        if mode == "ssh"
+        else ["--distro", "Debian"]
+    )
+    assert main([mode, str(with_agents), "--env-only", "--force", *override_args]) == 0
+    assert (with_agents / "AGENTS.md").read_text(encoding="utf-8") == "my-repo-agents\n"
+    assert not (with_agents / ".gitignore").exists()
+    settings = Settings.from_env(with_agents)
+    if mode == "ssh":
+        assert settings.host == "new-only.example.com"
+    else:
+        assert settings.wsl_distro == "Debian"
+
+    # --env-only --force still refuses to overwrite a symlinked .ghosthand.env,
+    # while ignoring a symlinked AGENTS.md.
+    sym_dir = project_env / f"{mode}-env-only-symlinks"
+    sym_dir.mkdir()
+    env_sym = sym_dir / ".ghosthand.env"
+    agents_sym = sym_dir / "AGENTS.md"
+    orig_is_symlink = Path.is_symlink
+
+    def fake_agents_symlink(self: Path) -> bool:
+        if self == agents_sym:
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", fake_agents_symlink)
+    assert main([mode, str(sym_dir), "--env-only", "--force"]) == 0
+    assert (sym_dir / ".ghosthand.env").is_file()
+
+    def fake_env_symlink(self: Path) -> bool:
+        if self == env_sym:
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", fake_env_symlink)
+    assert main([mode, str(sym_dir), "--env-only", "--force"]) == 1
+    assert "symlink" in capsys.readouterr().err
+    monkeypatch.setattr(Path, "is_symlink", orig_is_symlink)
+
+    # --env-only --skip-existing never lists AGENTS.md in skipped_files.
+    skip_missing_env = project_env / f"{mode}-env-only-skip-create"
+    skip_missing_env.mkdir()
+    (skip_missing_env / "AGENTS.md").write_text("repo-agents\n", encoding="utf-8")
+    skip_res1 = init_project(mode, skip_missing_env, env_only=True, skip_existing=True)
+    assert skip_res1.created_files == (skip_missing_env / ".ghosthand.env",)
+    assert skip_res1.skipped_files == ()
+    assert not (skip_missing_env / ".gitignore").exists()
+
+    assert main([mode, str(skip_missing_env), "--env-only", "--skip-existing"]) == 0
+    out = capsys.readouterr().out
+    assert "Skipped existing:" in out
+    assert str(skip_missing_env / ".ghosthand.env") in out
+    assert "AGENTS.md" not in out
+    assert not (skip_missing_env / ".gitignore").exists()
+
+    # Existing .gitignore without .ghosthand.env preserves read-only safety warning.
+    gi_warn = project_env / f"{mode}-env-only-gi-warn"
+    gi_warn.mkdir()
+    (gi_warn / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    assert main([mode, str(gi_warn), "--env-only"]) == 0
+    out = capsys.readouterr().out
+    assert "Note: Existing" in out and ".ghosthand.env" in out
+    assert (gi_warn / ".gitignore").read_text(encoding="utf-8") == "*.log\n"
+    assert not (gi_warn / "AGENTS.md").exists()
+
+    # Existing .gitignore already ignoring .ghosthand.env produces no warning.
+    gi_ok = project_env / f"{mode}-env-only-gi-ok"
+    gi_ok.mkdir()
+    (gi_ok / ".gitignore").write_text("*.log\n.ghosthand.env\n", encoding="utf-8")
+    gi_ok_res = init_project(mode, gi_ok, env_only=True)
+    assert gi_ok_res.gitignore_warning is None
+    assert (gi_ok / ".gitignore").read_text(encoding="utf-8") == "*.log\n.ghosthand.env\n"
+
+    # --env-only --no-gitignore suppresses both creation and read-only warning.
+    gi_muted = project_env / f"{mode}-env-only-no-gi"
+    gi_muted.mkdir()
+    (gi_muted / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    assert main([mode, str(gi_muted), "--env-only", "--no-gitignore"]) == 0
+    out = capsys.readouterr().out
+    assert "Note: Existing" not in out
+    assert (gi_muted / ".gitignore").read_text(encoding="utf-8") == "*.log\n"
+
+    # Idempotent combinations with --no-agents and --no-gitignore succeed.
+    combo = project_env / f"{mode}-env-only-combo"
+    assert main([mode, str(combo), "--env-only", "--no-agents", "--no-gitignore"]) == 0
+    assert (combo / ".ghosthand.env").is_file()
+    assert not (combo / "AGENTS.md").exists()
+    assert not (combo / ".gitignore").exists()
+
+
+@pytest.mark.parametrize("mode", ["ssh", "wsl"])
+def test_env_only_and_with_skill_are_mutually_exclusive(
+    project_env, monkeypatch, capsys, mode
+):
+    preflight_called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal preflight_called
+        preflight_called = True
+        raise AssertionError("skill preflight should not run for --env-only --with-skill")
+
+    monkeypatch.setattr(skill, "preflight_install", fail_if_called)
+    monkeypatch.setattr(skill, "status", fail_if_called)
+
+    for flags in (["--env-only", "--with-skill"], ["--with-skill", "--env-only"]):
+        target = project_env / f"{mode}-exclusive-{flags[0].lstrip('-')}"
+        rc = main([mode, str(target), *flags])
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert "--env-only" in err and "--with-skill" in err
+        assert not target.exists()
+        assert not preflight_called
+
+
+@pytest.mark.parametrize("mode", ["ssh", "wsl"])
+def test_init_help_includes_new_options_and_updated_descriptions(capsys, mode):
+    assert main([mode, "--help"]) == 0
+    help_out = capsys.readouterr().out
+    assert "--env-only" in help_out
+    assert "--no-agents" in help_out
+    assert "Overwrite existing .ghosthand.env and AGENTS.md" not in help_out
+    assert "Keep existing .ghosthand.env, AGENTS.md" not in help_out

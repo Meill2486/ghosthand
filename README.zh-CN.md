@@ -56,7 +56,7 @@ ghosthand skill status                         # 查看安装与同步状态
 
 ### 2. 初始化项目目录
 
-内置模板（`ghosthand/templates/ssh/` 与 `ghosthand/templates/wsl/`）会生成 `.ghosthand.env`、`AGENTS.md` 以及缺失时的最小 `.gitignore`，默认不覆盖已有文件（除非传入 `--force`）：
+内置模板（`ghosthand/templates/ssh/` 与 `ghosthand/templates/wsl/`）默认生成 `.ghosthand.env`、`AGENTS.md` 以及缺失时的最小 `.gitignore`，默认不覆盖已有目标文件（除非传入 `--force`）。若已有仓库只需按需初始化，可传 `--no-agents` 跳过 `AGENTS.md`，或传 `--env-only` 仅生成 `.ghosthand.env`（不生成 `AGENTS.md` 也不新建 `.gitignore`，已有 `.gitignore` 未忽略 `.ghosthand.env` 时仍保留只读提醒，除非同时传 `--no-gitignore`）：
 
 ```powershell
 # SSH 直连模式
@@ -67,6 +67,9 @@ ghosthand init ssh D:\work\my-app --alias app --root /srv/my-app
 
 # Windows 本地 WSL 模式（默认 WSL_DISTRO=*）
 ghosthand init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app
+
+# 已有仓库：仅生成 .ghosthand.env（不改动 AGENTS.md，也不新建 .gitignore）
+ghosthand init ssh D:\work\existing-repo --host dev.example.com --root /srv/app --env-only
 ```
 
 ### 3. 配置 `.ghosthand.env`

@@ -56,7 +56,7 @@ ghosthand skill status                         # check installation & sync state
 
 ### 2. Initialize a Project Folder
 
-Built-in templates (`ghosthand/templates/ssh/` and `ghosthand/templates/wsl/`) generate `.ghosthand.env`, `AGENTS.md`, and a minimal `.gitignore` (if absent) without overwriting existing files unless `--force` is passed:
+Built-in templates (`ghosthand/templates/ssh/` and `ghosthand/templates/wsl/`) generate `.ghosthand.env`, `AGENTS.md`, and a minimal `.gitignore` (if absent) without overwriting existing target files unless `--force` is passed. Use `--no-agents` to skip `AGENTS.md`, or `--env-only` to generate only `.ghosthand.env` without `AGENTS.md` or a new `.gitignore` (an existing `.gitignore` is still checked read-only unless `--no-gitignore` is also set):
 
 ```powershell
 # SSH direct connection
@@ -67,6 +67,9 @@ ghosthand init ssh D:\work\my-app --alias app --root /srv/my-app
 
 # Local Windows WSL mode (defaults to WSL_DISTRO=*)
 ghosthand init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app
+
+# Existing repo: write only .ghosthand.env (leave AGENTS.md untouched and do not create .gitignore)
+ghosthand init ssh D:\work\existing-repo --host dev.example.com --root /srv/app --env-only
 ```
 
 ### 3. Configure `.ghosthand.env`
