@@ -19,13 +19,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from . import sudo
+from . import events
 from ._git import read_git_commit
 from ._version import __version__
 from .errors import GhosthandError
 from .exec_output import OUTPUT_PAGE_CHARS
 from .ipc import (
     LOCK_FILE,
+    MAX_REQUEST_BYTES,
     STATE_FILE,
     canonical_path,
     output_cache_dir,
@@ -45,8 +46,8 @@ else:
     import tomli as tomllib
 
 DEFAULT_IDLE_TIMEOUT = 1200
-# Generous NDJSON line limit so whole-file writes fit in a single request.
-MAX_REQUEST_BYTES = 64 * 1024 * 1024
+_REQUEST_READ_TIMEOUT = 30.0
+_SHUTDOWN_DRAIN_TIMEOUT = 3.0
 _CONFIG_KEYS = frozenset({"enable_sudo", "sudo_projects", "idle_timeout_seconds"})
 _REQUIRED = object()
 _PAGE = OUTPUT_PAGE_CHARS
@@ -56,6 +57,10 @@ _NONE = type(None)
 _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]]]] = {
     "info": ("ssh_info", {}),
     "ls": ("ssh_ls", {"rel_path": ((str,), "."), "max_entries": ((int,), 100)}),
+    "stat": (
+        "ssh_stat",
+        {"rel_path": ((str,), _REQUIRED), "include_sha256": ((bool,), True)},
+    ),
     "search": (
         "ssh_search",
         {
@@ -118,6 +123,19 @@ _PROJECT_ACTIONS: dict[str, tuple[str, dict[str, tuple[tuple[type, ...], object]
             "rel_path": ((str,), _REQUIRED),
             "expected_sha256": ((str, _NONE), None),
             "create_only": ((bool,), False),
+            "mode": ((int, _NONE), None),
+        },
+    ),
+    "sync": (
+        "sync_directory",
+        {
+            "local_dir": ((str,), _REQUIRED),
+            "rel_path": ((str,), _REQUIRED),
+            "delete": ((bool,), False),
+            "dry_run": ((bool,), False),
+            "excludes": ((list, _NONE), None),
+            "chown": ((str, _NONE), None),
+            "mode": ((int, _NONE), None),
         },
     ),
     "exec": (
@@ -176,6 +194,7 @@ _CANCELLABLE_ACTIONS = frozenset(
     {
         "info",
         "ls",
+        "stat",
         "search",
         "read",
         "read_files",
@@ -389,6 +408,16 @@ def _arguments(action: str, params: object) -> dict[str, Any]:
         raise GhosthandError(
             "INVALID_ARGUMENT", "argv must be a list of strings", fields=["argv"]
         )
+    if (
+        action == "sync"
+        and arguments["excludes"] is not None
+        and not all(isinstance(item, str) for item in arguments["excludes"])
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT",
+            "excludes must be a list of strings",
+            fields=["excludes"],
+        )
     if action == "patch" and not all(
         isinstance(edit, dict)
         and set(edit) == {"old_text", "new_text"}
@@ -465,6 +494,7 @@ class Daemon:
         self._active = 0
         self._draining = False
         self._last_activity = time.monotonic()
+        self._client_tasks: set[asyncio.Task[Any]] = set()
 
     def _user_config(self, *, force: bool = False) -> UserConfig:
         fingerprint = file_fingerprint(self.config_path)
@@ -625,7 +655,7 @@ class Daemon:
         self,
         request: object,
         *,
-        on_event: sudo.EventCallback | None = None,
+        on_event: events.EventCallback | None = None,
     ) -> dict[str, Any]:
         token = request.get("token") if isinstance(request, dict) else None
         if not isinstance(token, str) or not hmac.compare_digest(
@@ -639,7 +669,7 @@ class Daemon:
         # Only enable progress frames after authentication and only when the client opted in.
         sink = on_event if request.get("events") is True else None
         try:
-            with sudo.event_sink(sink):
+            with events.event_sink(sink):
                 return {"ok": True, "result": await self._dispatch(request)}
         except GhosthandError as exc:
             return {"ok": False, "error": exc.payload()}
@@ -655,7 +685,7 @@ class Daemon:
         request: dict[str, Any],
         reader: asyncio.StreamReader,
         *,
-        on_event: sudo.EventCallback | None = None,
+        on_event: events.EventCallback | None = None,
     ) -> dict[str, Any] | None:
         respond_task: asyncio.Task[Any] = asyncio.create_task(
             self._respond(request, on_event=on_event)
@@ -685,6 +715,9 @@ class Daemon:
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._client_tasks.add(current_task)
         self._active += 1
         counts_as_activity = True
         stop = False
@@ -698,14 +731,16 @@ class Daemon:
             async with write_lock:
                 if finalized or writer.is_closing():
                     return
-                with suppress(ConnectionError):
+                with suppress(ConnectionError, OSError):
                     writer.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
                     await writer.drain()
 
         try:
             try:
                 # readline raises ValueError when a line exceeds MAX_REQUEST_BYTES.
-                request = json.loads(await reader.readline())
+                raw_line = await asyncio.wait_for(
+                    reader.readline(), timeout=_REQUEST_READ_TIMEOUT
+                )
             except ValueError:
                 self._last_activity = time.monotonic()
                 response: dict[str, Any] | None = {
@@ -714,38 +749,79 @@ class Daemon:
                         "INVALID_REQUEST", "Malformed or oversized request"
                     ).payload(),
                 }
-            else:
-                action = request.get("action") if isinstance(request, dict) else None
-                counts_as_activity = action != "daemon.status"
-                if counts_as_activity:
-                    self._last_activity = time.monotonic()
-                if isinstance(request, dict) and action in _CANCELLABLE_ACTIONS:
-                    response = await self._respond_cancellable(
-                        request, reader, on_event=write_event
-                    )
-                else:
-                    response = await self._respond(request, on_event=write_event)
-                stop = (
-                    response is not None
-                    and response["ok"]
-                    and action in ("daemon.stop", "daemon.stop_if_idle")
+            except asyncio.TimeoutError:
+                counts_as_activity = False
+                response = (
+                    None
+                    if writer.is_closing()
+                    else {
+                        "ok": False,
+                        "error": GhosthandError(
+                            "INVALID_REQUEST", "Timed out waiting for request"
+                        ).payload(),
+                    }
                 )
+            except (ConnectionError, OSError):
+                counts_as_activity = False
+                response = None
+            else:
+                if not raw_line:
+                    counts_as_activity = False
+                    response = None
+                else:
+                    try:
+                        request = json.loads(raw_line)
+                    except ValueError:
+                        self._last_activity = time.monotonic()
+                        response = {
+                            "ok": False,
+                            "error": GhosthandError(
+                                "INVALID_REQUEST", "Malformed or oversized request"
+                            ).payload(),
+                        }
+                    else:
+                        action = (
+                            request.get("action") if isinstance(request, dict) else None
+                        )
+                        counts_as_activity = action != "daemon.status"
+                        if counts_as_activity:
+                            self._last_activity = time.monotonic()
+                        if (
+                            isinstance(request, dict)
+                            and action in _CANCELLABLE_ACTIONS
+                        ):
+                            response = await self._respond_cancellable(
+                                request, reader, on_event=write_event
+                            )
+                        else:
+                            response = await self._respond(
+                                request, on_event=write_event
+                            )
+                        stop = (
+                            response is not None
+                            and response["ok"]
+                            and action in ("daemon.stop", "daemon.stop_if_idle")
+                        )
             async with write_lock:
                 finalized = True
                 if response is not None and not writer.is_closing():
-                    writer.write(
-                        json.dumps(response, ensure_ascii=False).encode() + b"\n"
-                    )
-                    with suppress(ConnectionError):
+                    with suppress(ConnectionError, OSError):
+                        writer.write(
+                            json.dumps(response, ensure_ascii=False).encode() + b"\n"
+                        )
                         await writer.drain()
         finally:
-            finalized = True
-            writer.close()
-            with suppress(ConnectionError):
-                await writer.wait_closed()
-            self._active -= 1
-            if counts_as_activity:
-                self._last_activity = time.monotonic()
+            try:
+                finalized = True
+                writer.close()
+                with suppress(ConnectionError, OSError, asyncio.TimeoutError):
+                    await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+            finally:
+                self._active -= 1
+                if counts_as_activity:
+                    self._last_activity = time.monotonic()
+                if current_task is not None:
+                    self._client_tasks.discard(current_task)
         if stop:
             self._stop.set()
 
@@ -786,9 +862,22 @@ class Daemon:
             await self._stop.wait()
         finally:
             watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
             self._unlink_state()
             server.close()
-            await server.wait_closed()
+            # Python 3.12+ server.wait_closed() waits for all active handlers; cancel lingering
+            # client tasks (half-open sockets or in-flight work) with a bounded drain so daemon.lock
+            # is always released promptly.
+            pending = [task for task in self._client_tasks if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=_SHUTDOWN_DRAIN_TIMEOUT)
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    server.wait_closed(), timeout=_SHUTDOWN_DRAIN_TIMEOUT
+                )
             await self._close_sessions()
             self._unlink_state()
 

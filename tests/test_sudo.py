@@ -670,3 +670,51 @@ async def test_sudo_event_sink_context_isolation():
     assert a_events == [{"event": "a-1"}, {"event": "a-2"}]
     assert b_events == [{"event": "b-1"}, {"event": "b-2"}]
     assert sudo._EVENT_SINK.get() is None
+
+
+@pytest.mark.parametrize("failure", ["timeout", "cancel", "normal"])
+async def test_sudo_terminate_called_before_close_only_on_timeout_or_cancel(
+    remote, monkeypatch, process, failure
+):
+    project, _, connection, _ = remote
+    project.sudo_enabled = True
+    monkeypatch.setattr(
+        "ghosthand.sudo._approve_sudo", AsyncMock(return_value=b"synthetic")
+    )
+    released = asyncio.Event()
+    events: list[str] = []
+    proc = process(stdout="ok\n", exit_code=0)
+    proc.terminate = Mock(side_effect=lambda: events.append("terminate"))
+    proc.close = Mock(side_effect=lambda: events.append("close"))
+
+    async def open_process(command, **_):
+        marker = shlex.split(command)[-3]
+        proc.stderr.read.side_effect = [*marker, ""]
+        proc.stdin.write_eof.side_effect = released.set
+        return proc
+
+    async def wait():
+        if failure != "normal":
+            await asyncio.Future()
+
+    proc.wait_closed.side_effect = wait
+    connection.create_process.side_effect = open_process
+
+    task = asyncio.create_task(project.ssh_sudo_exec(["/bin/sleep"], timeout=1))
+    await asyncio.wait_for(released.wait(), 2)
+    if failure == "timeout":
+        result = await task
+        assert result["timed_out"] is True
+        assert result["process_state"] == "unknown"
+        assert events == ["terminate", "close"]
+    elif failure == "cancel":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert events == ["terminate", "close"]
+    else:
+        result = await task
+        assert result["exit_code"] == 0
+        assert result["process_state"] == "exited"
+        assert events == ["close"]
+

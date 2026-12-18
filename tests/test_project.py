@@ -411,3 +411,46 @@ async def test_public_close_releases_session_and_reconnects(remote):
     connection.close.assert_called_once()
     await project.ssh_exec("true")
     assert connect.await_count == 2
+
+
+async def test_close_bounds_wait_closed_on_hung_sftp_and_connections(
+    remote, monkeypatch
+):
+    from ghosthand import project as project_module
+
+    monkeypatch.setattr(project_module, "_CLOSE_WAIT_TIMEOUT", 0.05)
+    project, _, connection, sftp = remote
+    await project.ssh_exec("true")
+
+    jump = SimpleNamespace(
+        is_closed=Mock(return_value=False),
+        close=Mock(),
+        wait_closed=AsyncMock(),
+    )
+    project._jumps = [jump]
+
+    # Simulate a network blackhole where sftp.wait_closed and target conn.wait_closed hang forever.
+    async def hang_forever():
+        await asyncio.Event().wait()
+
+    sftp.wait_closed.side_effect = hang_forever
+    connection.wait_closed.side_effect = hang_forever
+
+    await asyncio.wait_for(project.close(), timeout=1.0)
+    sftp.exit.assert_called_once()
+    connection.close.assert_called_once()
+    jump.close.assert_called_once()
+    jump.wait_closed.assert_awaited_once()
+    assert project._connection is None and project._sftp is None and project._jumps == []
+
+
+async def test_write_file_rejects_invalid_utf8_surrogate_as_invalid_argument(remote):
+    project, connect, _, _ = remote
+    with pytest.raises(GhosthandError) as err:
+        await project.ssh_write_file("bad.txt", "prefix\ud800suffix")
+    assert err.value.error_code == "INVALID_ARGUMENT"
+    assert str(err.value) == "Content must be valid UTF-8"
+    assert err.value.details["request_id"]
+    assert err.value.details["target"] == "developer@example.com:22"
+    assert err.value.details["path"] == "bad.txt"
+    connect.assert_not_awaited()

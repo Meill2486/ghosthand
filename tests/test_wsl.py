@@ -1097,3 +1097,91 @@ async def test_wsl_fs_fchown_and_fchmod_semantics(tmp_path, monkeypatch):
         {"op": "fchmod", "fh": 7, "mode": 0o4755},
         {"op": "close_fh", "fh": 7},
     ]
+
+
+async def test_wsl_fs_mtime_readlink_and_rmdir(tmp_path, monkeypatch):
+    import io
+
+    target_file = tmp_path / "sample.txt"
+    target_file.write_text("hello", encoding="utf-8")
+    empty_dir = tmp_path / "empty_sub"
+    empty_dir.mkdir()
+
+    # _stat_info includes float mtime from real os.stat_result.
+    info = wsl_fs._stat_info(target_file.stat())
+    assert isinstance(info["mtime"], float)
+    assert info["mtime"] > 0
+
+    # Roundtrip stat, readlink (monkeypatched for Windows without symlink privilege), and rmdir over wsl_fs.main().
+    monkeypatch.setattr(os, "readlink", lambda p: f"target-of:{p}")
+    in_buf = io.BytesIO(
+        _pack_frame({"op": "stat", "path": str(target_file)})
+        + _pack_frame({"op": "readlink", "path": "/fake/link"})
+        + _pack_frame({"op": "rmdir", "path": str(empty_dir)})
+    )
+    out_buf = io.BytesIO()
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=in_buf))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=out_buf))
+    wsl_fs.main()
+    out_buf.seek(0)
+    stat_reply = wsl_fs._read_frame(out_buf)
+    readlink_reply = wsl_fs._read_frame(out_buf)
+    rmdir_reply = wsl_fs._read_frame(out_buf)
+    assert stat_reply is not None and stat_reply[0]["ok"] is True
+    assert isinstance(stat_reply[0]["mtime"], float)
+    assert readlink_reply is not None and readlink_reply[0] == {
+        "ok": True,
+        "target": "target-of:/fake/link",
+    }
+    assert rmdir_reply is not None and rmdir_reply[0] == {"ok": True}
+    assert not empty_dir.exists()
+
+    # WSLFileClient.stat / readlink / rmdir wire protocol roundtrip.
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(
+        _pack_frame(
+            {
+                "ok": True,
+                "type": 1,
+                "size": 5,
+                "permissions": 0o644,
+                "uid": 1000,
+                "gid": 1000,
+                "mtime": 1700000123.5,
+            }
+        )
+        + _pack_frame({"ok": True, "target": "../real.txt"})
+        + _pack_frame({"ok": True})
+    )
+    written_frames = bytearray()
+    stdin = SimpleNamespace(
+        write=written_frames.extend,
+        drain=AsyncMock(),
+        can_write_eof=Mock(return_value=True),
+        is_closing=Mock(return_value=False),
+        write_eof=Mock(),
+        close=Mock(),
+    )
+    fake_proc = SimpleNamespace(
+        stdin=stdin,
+        stdout=stdout,
+        stderr=asyncio.StreamReader(),
+        returncode=None,
+        kill=Mock(),
+        wait=AsyncMock(return_value=0),
+    )
+    client = WSLFileClient(cast(asyncio.subprocess.Process, fake_proc))
+    attrs = await client.stat("/home/app/sample.txt")
+    assert attrs.mtime == 1700000123.5
+    assert await client.readlink("/home/app/link") == "../real.txt"
+    await client.rmdir("/home/app/empty")
+
+    req_stream = io.BytesIO(bytes(written_frames))
+    sent = []
+    while (frame := wsl_fs._read_frame(req_stream)) is not None:
+        sent.append(frame[0])
+    assert sent == [
+        {"op": "stat", "path": "/home/app/sample.txt"},
+        {"op": "readlink", "path": "/home/app/link"},
+        {"op": "rmdir", "path": "/home/app/empty"},
+    ]

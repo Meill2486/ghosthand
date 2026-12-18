@@ -17,6 +17,7 @@ from .ipc import ClientError
 from .validation import _WINDOWS_PATH_RE, _WSL_USER_RE, _valid_wsl_distro
 
 Mode = Literal["ssh", "wsl"]
+WorkspaceMode = Literal["remote-workspace", "ops-target"]
 
 _MINIMAL_GITIGNORE = ".ghosthand.env\n.env\nAGENTS.local.md\n"
 _GITIGNORE_MATCH_RULES = frozenset(
@@ -50,6 +51,7 @@ class InitResult:
     created_files: tuple[Path, ...]
     skipped_files: tuple[Path, ...] = ()
     gitignore_warning: str | None = None
+    workspace_mode: WorkspaceMode = "remote-workspace"
 
 
 def read_template(mode: Mode, filename: str) -> str:
@@ -127,15 +129,22 @@ def init_project(
     no_gitignore: bool = False,
     no_agents: bool = False,
     env_only: bool = False,
+    workspace_mode: WorkspaceMode = "remote-workspace",
 ) -> InitResult:
     """Render and write ghosthand project files into target_dir."""
     if mode not in ("ssh", "wsl"):
         raise ValueError(f"Unsupported mode: {mode}")
+    if workspace_mode not in ("remote-workspace", "ops-target"):
+        raise ValueError(
+            "--workspace-mode must be 'remote-workspace' or 'ops-target'"
+        )
     if force and skip_existing:
         raise ValueError("--force and --skip-existing are mutually exclusive")
 
     updates: dict[str, str] = {}
     comment_out: set[str] = set()
+    if workspace_mode == "ops-target":
+        updates["GHOSTHAND_MODE"] = "ops-target"
 
     if root is not None:
         cleaned_root = _clean_option("root", root)
@@ -237,7 +246,12 @@ def init_project(
             )
         )
     if include_agents and agents_path not in skipped_set:
-        rendered.append((agents_path, read_template(mode, "AGENTS.md")))
+        agents_template = (
+            "AGENTS.ops-target.md"
+            if workspace_mode == "ops-target"
+            else "AGENTS.md"
+        )
+        rendered.append((agents_path, read_template(mode, agents_template)))
 
     target.mkdir(parents=True, exist_ok=True)
     created: list[Path] = []
@@ -268,6 +282,7 @@ def init_project(
         created_files=tuple(created),
         skipped_files=skipped,
         gitignore_warning=gitignore_warning,
+        workspace_mode=workspace_mode,
     )
 
 
@@ -328,6 +343,13 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     )
 
     for mode_parser in (ssh_parser, wsl_parser):
+        mode_parser.add_argument(
+            "--workspace-mode",
+            choices=("remote-workspace", "ops-target"),
+            default="remote-workspace",
+            help="Project workflow mode: 'remote-workspace' (default, source lives on remote/WSL) "
+            "or 'ops-target' (local source repo, remote/WSL used for deployment & ops)",
+        )
         conflict = mode_parser.add_mutually_exclusive_group()
         conflict.add_argument(
             "--force",
@@ -405,6 +427,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> 
                 no_gitignore=args.no_gitignore,
                 no_agents=args.no_agents,
                 env_only=args.env_only,
+                workspace_mode=args.workspace_mode,
             )
         else:
             result = init_project(
@@ -418,6 +441,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ghosthand-init") -> 
                 no_gitignore=args.no_gitignore,
                 no_agents=args.no_agents,
                 env_only=args.env_only,
+                workspace_mode=args.workspace_mode,
             )
         if not args.with_skill:
             skill_report = None

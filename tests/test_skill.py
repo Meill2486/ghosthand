@@ -48,6 +48,14 @@ def test_templates_are_concise_and_cross_referenced():
         "pwsh",
         "ghosthand <command> --help",
         "sudo",
+        "remote-workspace",
+        "ops-target",
+        "GHOSTHAND_MODE",
+        "ghosthand stat",
+        "ghosthand sync",
+        "--no-sha256",
+        "0644",
+        "--no-progress",
     ):
         assert needle in text
 
@@ -56,6 +64,10 @@ def test_templates_are_concise_and_cross_referenced():
         "SSH_READONLY_ROOTS",
         "SSH_WRITABLE_ROOTS",
         "ssh_read_files",
+        "ssh_stat",
+        "GHOSTHAND_MODE",
+        "ghosthand sync",
+        "0644",
         "CREATE_BREAKAWAY_FROM_JOB",
         "outputs/<project_hash>",
     ):

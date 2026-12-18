@@ -54,11 +54,13 @@ async def test_exec_captures_independent_streams_and_quotes_cwd(
     assert result["request_id"]
     assert result["target"] == "developer@example.com:22"
     command = connection.create_process.call_args.args[0]
+    tokens = shlex.split(command)
     q_cwd = shlex.quote(f"{remote_root}/{cwd}")
-    assert command.startswith(
-        f'cd -P {q_cwd} && [ "$PWD" = {q_cwd} ] || exit 125; exec setsid --wait '
+    assert tokens[:2] == ["/bin/sh", "-c"]
+    assert tokens[2].startswith(
+        f'cd -P {q_cwd} && [ "$PWD" = {q_cwd} ] || exit 125; exec setsid --wait /bin/sh -c '
     )
-    assert shlex.split(command)[-1] == "work; more"
+    assert tokens[-1] == "work; more"
     running.stdin.write.assert_called_once_with("start\n")
     running.stdin.write_eof.assert_called_once()
     running.close.assert_called_once()
@@ -2292,7 +2294,9 @@ async def test_exec_and_search_unrestricted_absolute_and_writable_roots(
     # Default unrestricted mode allows explicit absolute cwd in exec and absolute sub_path in search.
     exec_res = await project.ssh_exec("pwd", cwd="/var/tmp")
     assert exec_res["cwd"] == "/var/tmp"
-    assert connection.create_process.call_args.args[0].startswith(
+    exec_tokens = shlex.split(connection.create_process.call_args.args[0])
+    assert exec_tokens[:2] == ["/bin/sh", "-c"]
+    assert exec_tokens[2].startswith(
         'cd -P /var/tmp && [ "$PWD" = /var/tmp ] || exit 125; '
     )
 
@@ -2334,7 +2338,9 @@ async def test_exec_merge_stderr_wrapper_and_validation(remote, process):
     # Default merge_stderr=False omits 2>&1 redirection in the wrapper.
     await project.ssh_exec("echo hi")
     default_cmd = connection.create_process.call_args.args[0]
-    default_wrapper = shlex.split(default_cmd)[-3]
+    default_tokens = shlex.split(default_cmd)
+    assert default_tokens[:2] == ["/bin/sh", "-c"]
+    default_wrapper = shlex.split(default_tokens[2])[-3]
     assert 'printf "%s\\n" "$$" >&2;' in default_wrapper
     assert default_wrapper.endswith('exec "$sh_bin" -c "$1"')
     assert "2>&1" not in default_wrapper
@@ -2342,7 +2348,9 @@ async def test_exec_merge_stderr_wrapper_and_validation(remote, process):
     # merge_stderr=True appends 2>&1 AFTER the PGID handshake.
     await project.ssh_exec("echo hi", merge_stderr=True)
     merged_cmd = connection.create_process.call_args.args[0]
-    merged_wrapper = shlex.split(merged_cmd)[-3]
+    merged_tokens = shlex.split(merged_cmd)
+    assert merged_tokens[:2] == ["/bin/sh", "-c"]
+    merged_wrapper = shlex.split(merged_tokens[2])[-3]
     assert 'printf "%s\\n" "$$" >&2;' in merged_wrapper
     assert merged_wrapper.endswith('exec "$sh_bin" -c "$1" 2>&1')
 
@@ -2388,7 +2396,10 @@ async def test_run_command_search_uses_bin_sh_while_exec_uses_user_shell(
         search=False,
     )
     exec_cmd = connection.create_process.call_args.args[0]
-    exec_wrapper = shlex.split(exec_cmd)[-3]
+    exec_tokens = shlex.split(exec_cmd)
+    assert exec_tokens[:2] == ["/bin/sh", "-c"]
+    assert exec_tokens[-1] == "echo hi"
+    exec_wrapper = shlex.split(exec_tokens[2])[-3]
     assert "sh_bin=/bin/sh;" in exec_wrapper
     assert 'exec "$sh_bin" -c "$1"' in exec_wrapper
 
@@ -2955,3 +2966,115 @@ async def test_search_multi_path_mixed_dir_file_and_absolute_linux_shell(
     assert overlap["matches"] == [
         {"path": "src/app.py", "line": 1, "text": "multi_needle in app"}
     ]
+
+
+async def test_cancel_group_non_posix_shell_compat_and_hardening(
+    remote, process, caplog, monkeypatch
+):
+    import logging
+    from unittest.mock import Mock
+
+    from ghosthand import remote_exec
+
+    # 1. _CANCEL_GROUP contains zero '!' characters (safe against csh/tcsh history expansion)
+    # and shield timeout is elevated to 8 seconds.
+    assert "!" not in remote_exec._CANCEL_GROUP
+    assert remote_exec._CANCEL_GROUP_TIMEOUT == 8.0
+
+    # 2. cancel_group invokes explicit /bin/sh -c with clean_path exported inside the script
+    # (never top-level `PATH=... cmd` which fails under csh/tcsh).
+    project, _, connection, _ = remote
+    connection.clean_path = "/usr/local/bin:/usr/bin:/bin"
+
+    def hanging_process():
+        p = process()
+        events: list[str] = []
+        p.terminate = Mock(side_effect=lambda: events.append("terminate"))
+        p.close = Mock(side_effect=lambda: events.append("close"))
+        p.events = events
+
+        async def block(_size):
+            await asyncio.Event().wait()
+
+        p.stdout.read.side_effect = block
+        return p
+
+    running = hanging_process()
+    control = process(exit_code=0)
+    connection.create_process.side_effect = [running, control]
+    result = await project.ssh_exec("sleep 10", timeout=1)
+    assert result["timed_out"] is True
+    assert result["process_state"] == "terminated"
+    # process.terminate() is called BEFORE process.close() on timeout.
+    assert running.events == ["terminate", "close"]
+
+    launch_tokens = shlex.split(connection.create_process.call_args_list[0].args[0])
+    assert launch_tokens[:2] == ["/bin/sh", "-c"]
+    assert "!" not in launch_tokens[2]
+
+    cancel_cmd = connection.create_process.call_args_list[1].args[0]
+    cancel_tokens = shlex.split(cancel_cmd)
+    assert cancel_tokens[:2] == ["/bin/sh", "-c"]
+    assert cancel_tokens[2].startswith("PATH=/usr/local/bin:/usr/bin:/bin; export PATH; ")
+    assert "!" not in cancel_cmd
+    assert cancel_tokens[-2:] == ["sh", "123"]
+
+    # 3. Normal exit must NOT call process.terminate().
+    normal = process("ok\n", "", 0)
+    normal.terminate = Mock()
+    connection.create_process.side_effect = [normal]
+    ok_res = await project.ssh_exec("echo ok", timeout=5)
+    assert ok_res["exit_code"] == 0
+    normal.terminate.assert_not_called()
+
+    # 4. cancel_group exception logs warning with exception type only (never leaks message/secrets).
+    running_err = hanging_process()
+    connection.create_process.side_effect = [
+        running_err,
+        OSError("super-secret-token-should-not-log"),
+    ]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ghosthand"):
+        err_res = await project.ssh_exec("sleep 10", timeout=1)
+    assert err_res["timed_out"] is True
+    assert err_res["process_state"] == "unknown"
+    assert running_err.events == ["terminate", "close"]
+    assert "OSError" in caplog.text
+    assert "super-secret-token-should-not-log" not in caplog.text
+
+    # 5. Shield timeout inside cancel_group logs warning and returns cleanly.
+    monkeypatch.setattr(remote_exec, "_CANCEL_GROUP_TIMEOUT", 0.05)
+    running_hang = hanging_process()
+    stuck_control = process()
+
+    async def hang_forever():
+        await asyncio.Event().wait()
+
+    stuck_control.wait_closed.side_effect = hang_forever
+    connection.create_process.side_effect = [running_hang, stuck_control]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ghosthand"):
+        hang_res = await project.ssh_exec("sleep 10", timeout=1)
+    assert hang_res["timed_out"] is True
+    assert hang_res["process_state"] == "unknown"
+    assert "Timed out waiting to cancel remote process group" in caplog.text
+    assert running_hang.events == ["terminate", "close"]
+
+    # 6. Task cancellation also invokes terminate() before close().
+    monkeypatch.setattr(remote_exec, "_CANCEL_GROUP_TIMEOUT", 8.0)
+    running_cancel = hanging_process()
+    entered = asyncio.Event()
+
+    async def wait_entered(_size):
+        entered.set()
+        await asyncio.Event().wait()
+
+    running_cancel.stdout.read.side_effect = wait_entered
+    cancel_ctrl = process(exit_code=0)
+    connection.create_process.side_effect = [running_cancel, cancel_ctrl]
+    task = asyncio.create_task(project.ssh_exec("sleep 30", timeout=30))
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert running_cancel.events == ["terminate", "close"]

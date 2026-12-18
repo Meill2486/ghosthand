@@ -533,3 +533,45 @@ def test_restrict_to_root_false_contradicts_allowlists(
         "SSH_RESTRICT_TO_ROOT=0 cannot be combined with SSH_READONLY_ROOTS or SSH_WRITABLE_ROOTS"
         in str(error.value)
     )
+
+
+def test_ghosthand_mode_default_precedence_and_validation(project_env, monkeypatch):
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    assert Settings.from_env().mode == "remote-workspace"
+
+    (project_env / ".env").write_text("GHOSTHAND_MODE=ops-target\n", encoding="utf-8")
+    assert Settings.from_env().mode == "ops-target"
+
+    # Empty override in .ghosthand.env clears .env back to default remote-workspace.
+    (project_env / ".ghosthand.env").write_text("GHOSTHAND_MODE=\n", encoding="utf-8")
+    assert Settings.from_env().mode == "remote-workspace"
+
+    # Case and whitespace insensitivity across process env and WSL mode.
+    for raw, expected in (
+        (" OPS-TARGET ", "ops-target"),
+        ("Remote-Workspace", "remote-workspace"),
+        ("  remote-workspace\t", "remote-workspace"),
+    ):
+        monkeypatch.setenv("GHOSTHAND_MODE", raw)
+        assert Settings.from_env().mode == expected
+
+    monkeypatch.delenv("SSH_HOST")
+    monkeypatch.delenv("SSH_USER")
+    monkeypatch.setenv("WSL_DISTRO", "Ubuntu-22.04")
+    monkeypatch.setenv("GHOSTHAND_MODE", "ops-target")
+    wsl_cfg = Settings.from_env()
+    assert wsl_cfg.is_wsl
+    assert wsl_cfg.mode == "ops-target"
+
+    for bad_mode in ("local", "hybrid", "private-secret-mode"):
+        monkeypatch.setenv("GHOSTHAND_MODE", bad_mode)
+        with pytest.raises(GhosthandError) as error:
+            Settings.from_env()
+        assert error.value.error_code == "CONFIG_INVALID"
+        assert (
+            str(error.value)
+            == "GHOSTHAND_MODE must be 'remote-workspace' or 'ops-target'"
+        )
+        assert "private" not in json.dumps(error.value.payload())

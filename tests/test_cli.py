@@ -2923,3 +2923,246 @@ def test_output_subprocess_direct_local_read_never_starts_daemon(tmp_path, monke
     assert json.loads(ghosthand("daemon", "status", "--json").stdout) == {
         "running": False
     }
+
+
+def test_stat_cli_text_json_and_no_sha256(monkeypatch, capsys):
+    fake = FakeRequest(
+        monkeypatch,
+        {
+            "stat": lambda params: {
+                "path": f"/srv/app/{params['rel_path']}",
+                "type": "symlink" if params["rel_path"] == "link" else "file",
+                "size": 1234,
+                "permissions": 0o644,
+                "mode": "0644",
+                "uid": 1000,
+                "gid": 1000,
+                "mtime": 1700000000.0,
+                "sha256": SHA if params.get("include_sha256", True) and params["rel_path"] != "link" else None,
+                **(
+                    {"symlink_target": "target.txt", "target_type": "file"}
+                    if params["rel_path"] == "link"
+                    else {}
+                ),
+            }
+        },
+    )
+
+    assert cli.main(["stat", "app.bin"]) == 0
+    assert fake.calls[-1]["params"] == {"rel_path": "app.bin", "include_sha256": True}
+    out = capsys.readouterr().out.strip()
+    assert out == (
+        f"path=/srv/app/app.bin type=file size=1234 mode=0644 uid=1000 gid=1000 "
+        f"mtime=1700000000 sha256={SHA}"
+    )
+
+    assert cli.main(["stat", "app.bin", "--no-sha256"]) == 0
+    assert fake.calls[-1]["params"] == {"rel_path": "app.bin", "include_sha256": False}
+    out = capsys.readouterr().out.strip()
+    assert "sha256=" not in out
+    assert "mode=0644" in out
+
+    assert cli.main(["stat", "link"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert "type=symlink" in out
+    assert "symlink_target=target.txt" in out
+    assert "target_type=file" in out
+
+    assert cli.main(["stat", "app.bin", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["sha256"] == SHA
+
+
+def test_push_force_overwrite_mode_and_transfer_progress_cli(
+    monkeypatch, capsys, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    src = tmp_path / "payload.bin"
+    src.write_bytes(b"abc")
+
+    emitted_events: list[dict[str, object]] = []
+
+    def fake_request(action, params=None, *, project_dir=None, start=True, on_event=None):
+        req_params = params or {}
+        calls.append({"action": action, "params": req_params, "on_event": on_event})
+        if on_event is not None:
+            for ev in emitted_events:
+                on_event(ev)
+        if action == "pull":
+            return {
+                "path": f"/srv/app/{req_params['rel_path']}",
+                "local_path": req_params["local_path"],
+                "bytes_transferred": 1024,
+                "sha256": SHA,
+            }
+        return {
+            "path": f"/srv/app/{req_params['rel_path']}",
+            "local_path": req_params["local_path"],
+            "bytes_transferred": 3,
+            "sha256": SHA,
+            "atomic_method": "posix_rename",
+        }
+
+    calls: list[dict] = []
+    monkeypatch.setattr(cli, "request", fake_request)
+
+    # --force and --overwrite are accepted as synonyms and pass through normally.
+    for flag in ("--force", "--overwrite"):
+        assert cli.main(["push", str(src), "dist/p.bin", flag, "--mode", "0755"]) == 0
+        assert calls[-1]["params"] == {
+            "local_path": str(src.resolve()),
+            "rel_path": "dist/p.bin",
+            "create_only": False,
+            "mode": 0o755,
+        }
+        assert calls[-1]["on_event"] is not None
+        capsys.readouterr()
+
+    # --mode accepts 3-digit octal and 0o prefix; rejects invalid modes pre-flight.
+    assert cli.main(["push", str(src), "dist/p.bin", "--mode", "644"]) == 0
+    assert calls[-1]["params"]["mode"] == 0o644
+    assert cli.main(["push", str(src), "dist/p.bin", "--mode", "0o600"]) == 0
+    assert calls[-1]["params"]["mode"] == 0o600
+    capsys.readouterr()
+
+    before = len(calls)
+    for bad_mode in ("888", "abc", "10000", ""):
+        assert cli.main(["push", str(src), "dist/p.bin", "--mode", bad_mode]) == 1
+        assert "INVALID_ARGUMENT" in capsys.readouterr().err
+    assert len(calls) == before
+
+    # --force / --overwrite are mutually exclusive with --sha256 and --create-only.
+    for bad_combo in (
+        ["push", str(src), "dist/p.bin", "--force", "--create-only"],
+        ["push", str(src), "dist/p.bin", "--overwrite", "--sha256", SHA],
+        ["push", str(src), "dist/p.bin", "--progress", "--no-progress"],
+        ["pull", "dist/p.bin", "--progress", "--no-progress"],
+    ):
+        assert cli.main(bad_combo) == 2
+        capsys.readouterr()
+
+    # Small fast transfer suppresses stderr heartbeat unless --progress is given.
+    emitted_events[:] = [
+        {
+            "event": "transfer_progress",
+            "op": "push",
+            "bytes_transferred": 512 * 1024,
+            "total_bytes": 1024 * 1024,
+            "elapsed_ms": 500,
+        }
+    ]
+    assert cli.main(["push", str(src), "dist/p.bin"]) == 0
+    io_out = capsys.readouterr()
+    assert io_out.err == ""
+
+    assert cli.main(["push", str(src), "dist/p.bin", "--progress"]) == 0
+    io_out = capsys.readouterr()
+    assert "[ghosthand] push: 0.5/1.0 MiB (50%)" in io_out.err
+
+    # Large transfer prints automatically in text mode, but is disabled in --no-progress and --json.
+    emitted_events[:] = [
+        {
+            "event": "transfer_progress",
+            "op": "pull",
+            "bytes_transferred": 12 * 1024 * 1024,
+            "total_bytes": 24 * 1024 * 1024,
+            "elapsed_ms": 2500,
+        }
+    ]
+    assert cli.main(["pull", "dist/big.bin"]) == 0
+    io_out = capsys.readouterr()
+    assert "[ghosthand] pull: 12.0/24.0 MiB (50%)" in io_out.err
+
+    assert cli.main(["pull", "dist/big.bin", "--no-progress"]) == 0
+    assert calls[-1]["on_event"] is None
+    assert capsys.readouterr().err == ""
+
+    assert cli.main(["pull", "dist/big.bin", "--json"]) == 0
+    assert calls[-1]["on_event"] is None
+    io_out = capsys.readouterr()
+    assert io_out.err == ""
+    assert json.loads(io_out.out)["sha256"] == SHA
+
+
+def test_sync_cli_options_text_json_and_progress(monkeypatch, capsys, tmp_path):
+    src_dir = tmp_path / "dist"
+    src_dir.mkdir()
+    calls: list[dict] = []
+
+    def fake_request(action, params=None, *, project_dir=None, start=True, on_event=None):
+        req_params = params or {}
+        calls.append({"action": action, "params": req_params, "on_event": on_event})
+        if on_event is not None:
+            on_event(
+                {
+                    "event": "transfer_progress",
+                    "op": "sync",
+                    "files_done": 4,
+                    "files_total": 11,
+                    "bytes_transferred": 12 * 1024 * 1024,
+                    "total_bytes": 24 * 1024 * 1024,
+                    "elapsed_ms": 3000,
+                    "current_file": "assets/app.js",
+                }
+            )
+        return {
+            "path": f"/srv/app/{req_params['rel_path']}",
+            "local_dir": req_params["local_dir"],
+            "dry_run": req_params["dry_run"],
+            "delete": req_params["delete"],
+            "created": ["index.html"],
+            "updated": ["assets/app.js"],
+            "deleted": ["old.js"] if req_params["delete"] else [],
+            "unchanged_count": 3,
+            "skipped_symlinks": 1,
+            "bytes_transferred": 0 if req_params["dry_run"] else 4096,
+            "files_transferred": 0 if req_params["dry_run"] else 2,
+            "duration_ms": 150,
+        }
+
+    monkeypatch.setattr(cli, "request", fake_request)
+
+    assert (
+        cli.main(
+            [
+                "sync",
+                str(src_dir),
+                "web/dist",
+                "--delete",
+                "--exclude",
+                "*.map",
+                "--exclude",
+                "node_modules",
+                "--chown",
+                "www-data:www-data",
+                "--mode",
+                "0644",
+            ]
+        )
+        == 0
+    )
+    assert calls[-1]["action"] == "sync"
+    assert calls[-1]["params"] == {
+        "local_dir": str(src_dir.resolve()),
+        "rel_path": "web/dist",
+        "delete": True,
+        "dry_run": False,
+        "excludes": ["*.map", "node_modules"],
+        "chown": "www-data:www-data",
+        "mode": 0o644,
+    }
+    captured = capsys.readouterr()
+    assert "[ghosthand] sync: 4/11 files, 12.0/24.0 MiB (50%)" in captured.err
+    assert "ok path=/srv/app/web/dist created=1 updated=1 deleted=1 unchanged=3 skipped_symlinks=1" in captured.out
+    assert "+ index.html" in captured.out
+    assert "~ assets/app.js" in captured.out
+    assert "- old.js" in captured.out
+
+    # --dry-run + --json disables events and outputs clean JSON.
+    assert cli.main(["sync", str(src_dir), "web/dist", "--dry-run", "--json"]) == 0
+    assert calls[-1]["on_event"] is None
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["dry_run"] is True
+    assert payload["created"] == ["index.html"]

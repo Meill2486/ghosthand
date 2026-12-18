@@ -148,6 +148,9 @@ def _stat_info(st: os.stat_result) -> dict[str, Any]:
         "size": st.st_size,
         "permissions": stat.S_IMODE(mode),
     }
+    mtime = getattr(st, "st_mtime", None)
+    if mtime is not None:
+        info["mtime"] = mtime
     if os.name != "nt":
         info["uid"] = st.st_uid
         info["gid"] = st.st_gid
@@ -329,8 +332,15 @@ def main() -> None:
                     _write_frame(
                         stdout, {"ok": True, **_stat_info(os.lstat(req["path"]))}
                     )
+                elif op == "readlink":
+                    _write_frame(
+                        stdout, {"ok": True, "target": os.readlink(req["path"])}
+                    )
                 elif op == "mkdir":
                     os.mkdir(req["path"])
+                    _write_frame(stdout, {"ok": True})
+                elif op == "rmdir":
+                    os.rmdir(req["path"])
                     _write_frame(stdout, {"ok": True})
                 elif op == "scandir":
                     raw_max = req.get("max_entries")

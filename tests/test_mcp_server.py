@@ -191,6 +191,7 @@ async def test_stdio_lists_default_tools(project_env, remote_root, server_script
             "ssh_output",
             "ssh_search",
             "ssh_ls",
+            "ssh_stat",
             "ssh_read_file",
             "ssh_read_files",
             "ssh_write_file",
@@ -243,6 +244,7 @@ async def test_stdio_lists_sudo_guidance_when_enabled(project_env, server_script
         "ssh_output",
         "ssh_search",
         "ssh_ls",
+        "ssh_stat",
         "ssh_read_file",
         "ssh_read_files",
         "ssh_write_file",
@@ -288,6 +290,7 @@ async def test_stdio_defers_missing_settings_until_tool_call(
         "ssh_output": {"output_id": "id"},
         "ssh_search": {"pattern": "needle"},
         "ssh_ls": {},
+        "ssh_stat": {"rel_path": "file.txt"},
         "ssh_read_file": {"rel_path": "file.txt"},
         "ssh_read_files": {"files": [{"path": "file.txt"}]},
         "ssh_write_file": {"rel_path": "file.txt", "content": "text"},
@@ -340,7 +343,7 @@ async def test_stdio_loads_project_dotenv_with_precedence(
     ):
         await session.initialize()
         tools = await session.list_tools()
-        assert len(tools.tools) == 14
+        assert len(tools.tools) == 15
         result = await session.call_tool("ssh_read_file", {"rel_path": "../outside"})
         assert result.isError
         assert result.structuredContent is not None
@@ -512,8 +515,8 @@ async def test_search_mcp_schema_and_invocation(remote, process):
     assert "paths" in props
     assert props["paths"]["default"] is None
 
-    # Invalid globs and invalid paths (including JSON-parseable strings) rejected before touching SSH.
-    for bad_globs in ([123], ["*.py", ""], ["!"]):
+    # Invalid globs and invalid paths rejected before touching SSH (globs keeps FastMCP JSON pre-parse compatibility).
+    for bad_globs in ("*.py", [123], ["*.py", ""], ["!"]):
         invalid = await server.call_tool(
             "ssh_search", {"pattern": "needle", "globs": bad_globs}
         )
@@ -742,7 +745,8 @@ async def test_exec_mcp_schema_and_merge_stderr(remote, process):
     assert isinstance(ok, CallToolResult) and not ok.isError
     assert ok.structuredContent is not None
     assert ok.structuredContent["stdout"] == "merged\n"
-    wrapper = shlex.split(connection.create_process.call_args.args[0])[-3]
+    prelude = shlex.split(connection.create_process.call_args.args[0])[2]
+    wrapper = shlex.split(prelude)[-3]
     assert wrapper.endswith('exec "$sh_bin" -c "$1" 2>&1')
 
 
@@ -793,3 +797,76 @@ async def test_mcp_writable_roots_allow_read_write_exec_and_block_outside(
         assert isinstance(blocked, CallToolResult) and blocked.isError
         assert blocked.structuredContent is not None
         assert blocked.structuredContent["error_code"] == "PATH_OUTSIDE_ROOT"
+
+
+async def test_stat_mcp_schema_validation_and_compact_summary(remote, mock_files):
+    import asyncssh
+    from asyncssh.constants import FILEXFER_TYPE_REGULAR
+
+    project, connect, _, sftp = remote
+    project.settings = replace(project.settings, compat_full_content=False)
+    server = create_server(project)
+
+    tools = await server.list_tools()
+    stat_tool = next(tool for tool in tools if tool.name == "ssh_stat")
+    props = stat_tool.inputSchema["properties"]
+    assert stat_tool.inputSchema["additionalProperties"] is False
+    assert stat_tool.inputSchema["required"] == ["rel_path"]
+    assert props["include_sha256"]["type"] == "boolean"
+    assert props["include_sha256"]["default"] is True
+
+    # String and non-bool include_sha256 rejected pre-flight.
+    for bad in ("true", "false", 1, 0, None):
+        invalid = await server.call_tool(
+            "ssh_stat", {"rel_path": "a.txt", "include_sha256": bad}
+        )
+        assert isinstance(invalid, CallToolResult) and invalid.isError
+        assert invalid.structuredContent is not None
+        assert invalid.structuredContent["error_code"] == "INVALID_ARGUMENT"
+        assert invalid.structuredContent["details"]["path"] == "a.txt"
+    connect.assert_not_awaited()
+
+    body = b"hello stat\n"
+    mock_files(sftp, body)
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR,
+        size=len(body),
+        permissions=0o644,
+        uid=1000,
+        gid=1000,
+        mtime=1700000000,
+    )
+    ok = await server.call_tool("ssh_stat", {"rel_path": "a.txt"})
+    assert isinstance(ok, CallToolResult) and not ok.isError
+    payload = ok.structuredContent
+    assert payload is not None
+    assert payload["type"] == "file"
+    assert payload["mode"] == "0644"
+    assert payload["sha256"] == sha256(body).hexdigest()
+    summary = ok.content[0]
+    assert isinstance(summary, TextContent)
+    assert "type=file" in summary.text
+    assert "mode=0644" in summary.text
+    assert f"sha256={sha256(body).hexdigest()}" in summary.text
+
+
+async def test_sudo_exec_rejects_string_argv_before_approval_or_ssh(
+    remote, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    project, connect, _, _ = remote
+    project.sudo_enabled = True
+    approve_spy = AsyncMock(side_effect=AssertionError("sudo approval must not run"))
+    monkeypatch.setattr("ghosthand.sudo._approve_sudo", approve_spy)
+    server = create_server(project)
+
+    for bad_argv in ('["/usr/bin/id", "private-arg"]', "/usr/bin/id private-arg"):
+        invalid = await server.call_tool("ssh_sudo_exec", {"argv": bad_argv})
+        assert isinstance(invalid, CallToolResult) and invalid.isError
+        assert invalid.structuredContent is not None
+        assert invalid.structuredContent["error_code"] == "INVALID_ARGUMENT"
+        assert invalid.structuredContent["details"]["fields"] == [["argv"]]
+        assert "private-arg" not in str(invalid)
+    connect.assert_not_awaited()
+    approve_spy.assert_not_awaited()

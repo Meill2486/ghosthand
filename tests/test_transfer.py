@@ -337,6 +337,7 @@ async def test_upload_file_create_only_and_missing_parent_creation(
     )
     sftp.mkdir.assert_awaited_once_with(missing_parent)
     temporary = events.open.call_args.args[0]
+    sftp.chmod.assert_awaited_once_with(temporary, 0o644)
     if hardlink_supported:
         assert result["atomic_method"] == "hardlink"
         sftp.link.assert_awaited_once_with(temporary, f"{missing_parent}/new.bin")
@@ -821,3 +822,73 @@ async def test_transfer_unrestricted_absolute_and_writable_roots_and_chown(
             expected_sha256="a" * 64,
         )
     assert escape_err.value.error_code == "PATH_OUTSIDE_ROOT"
+
+
+async def test_upload_file_explicit_mode_remote_sha256_and_progress_events(
+    remote, mock_files, remote_root, tmp_path, monkeypatch
+):
+    from ghosthand import events
+
+    project, connect, connection, sftp = remote
+    src = tmp_path / "app.bin"
+    payload = _make_binary_payload(600 * 1024)
+    src.write_bytes(payload)
+
+    # Invalid mode rejected before connecting.
+    for bad_mode in (-1, 0o10000, True, "0644"):
+        with pytest.raises(GhosthandError) as err:
+            await project.upload_file(str(src), "app.bin", mode=bad_mode)  # type: ignore[arg-type]
+        assert err.value.error_code == "INVALID_ARGUMENT"
+    connect.assert_not_awaited()
+
+    # New file with explicit mode applies 0o755 instead of default 0o644.
+    mock_files(sftp)
+    sftp.lstat.side_effect = asyncssh.SFTPNoSuchFile("missing")
+    await project.upload_file(str(src), "tool", mode=0o755)
+    temp_new = sftp.rename.call_args.args[0]
+    sftp.chmod.assert_awaited_once_with(temp_new, 0o755)
+
+    # Existing file with explicit mode overrides existing permissions AND uses remote sha256 fast path.
+    sftp.chmod.reset_mock()
+    sftp.lstat.side_effect = None
+    sftp.lstat.return_value = asyncssh.SFTPAttrs(
+        type=FILEXFER_TYPE_REGULAR, permissions=0o600
+    )
+    old_digest = sha256(b"remote-existing").hexdigest()
+    connection.run = AsyncMock(
+        return_value=SimpleNamespace(
+            exit_status=0, stdout=f"{old_digest}  {remote_root}/tool\n"
+        )
+    )
+    sftp_events, _ = mock_files(sftp, b"should-not-be-read")
+    monkeypatch.setattr("ghosthand.remote_files._PROGRESS_INTERVAL_SECONDS", 0.0)
+    seen: list[dict[str, object]] = []
+    with events.event_sink(seen.append):
+        res = await project.upload_file(
+            str(src), "tool", expected_sha256=old_digest, mode=0o750
+        )
+    assert res["atomic_method"] == "posix_rename"
+    connection.run.assert_awaited_once()
+    # SFTP open was only called for writing the temp file, NOT reading the existing remote file!
+    assert [call.args[1] for call in sftp_events.open.call_args_list] == ["xb"]
+    temp_upd = sftp.posix_rename.call_args.args[0]
+    sftp.chmod.assert_awaited_once_with(temp_upd, 0o750)
+    assert any(
+        ev.get("event") == "transfer_progress"
+        and ev.get("op") == "push"
+        and ev.get("total_bytes") == len(payload)
+        for ev in seen
+    )
+
+    # Download also emits throttled transfer_progress events.
+    dl_events: list[dict[str, object]] = []
+    mock_files(sftp, payload)
+    dest = tmp_path / "downloaded.bin"
+    with events.event_sink(dl_events.append):
+        await project.download_file("bin/tool", str(dest))
+    assert any(
+        ev.get("event") == "transfer_progress"
+        and ev.get("op") == "pull"
+        and ev.get("total_bytes") == len(payload)
+        for ev in dl_events
+    )

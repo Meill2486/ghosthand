@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ from typing import Any
 from .ipc import ClientError, request, user_config_path
 
 _WINDOWS_ERR_NO_ASSOCIATION = 1155
+_WINDOWS_EXEC_EXTS = (".exe", ".com", ".cmd", ".bat")
+_WINDOWS_BATCH_EXTS = (".cmd", ".bat")
 
 _LAUNCHER = "ghosthand.exe" if os.name == "nt" else "ghosthand"
 _DEFAULT_CONFIG_TEMPLATE = (
@@ -167,6 +170,97 @@ def _parse_editor_command(editor: str) -> list[str]:
     return parts
 
 
+def _resolve_windows_editor(executable: str) -> str:
+    """Resolve a Windows editor command, preferring .exe/.com/.cmd/.bat over extensionless shell scripts."""
+    has_sep = (
+        "/" in executable
+        or "\\" in executable
+        or bool(os.path.splitdrive(executable)[0])
+    )
+    if has_sep:
+        candidate = Path(executable).expanduser()
+        if candidate.suffix.lower() in _WINDOWS_EXEC_EXTS:
+            return str(candidate)
+        for ext in _WINDOWS_EXEC_EXTS:
+            with_ext = Path(f"{candidate}{ext}")
+            if with_ext.is_file():
+                return str(with_ext)
+        return executable
+
+    raw_entries = (os.environ.get("PATH") or "").split(os.pathsep)
+    dirs = [
+        Path(os.path.expandvars(cleaned))
+        for entry in raw_entries
+        if (cleaned := entry.strip().strip('"'))
+    ]
+    if Path(executable).suffix.lower() in _WINDOWS_EXEC_EXTS:
+        for directory in dirs:
+            candidate = directory / executable
+            if candidate.is_file():
+                return str(candidate)
+        return executable
+
+    for directory in dirs:
+        for ext in _WINDOWS_EXEC_EXTS:
+            candidate = directory / f"{executable}{ext}"
+            if candidate.is_file():
+                return str(candidate)
+    return executable
+
+
+def _popen_windows_batch(argv: list[str]) -> None:
+    """Launch a Windows .cmd/.bat editor via cmd.exe without shell-metacharacter splitting or re-expansion."""
+    comspec = os.environ.get("COMSPEC") or shutil.which("cmd.exe") or "cmd.exe"
+    for item in (comspec, *argv):
+        if any(ch in item for ch in ('"', "\r", "\n", "\x00")):
+            raise ClientError(
+                "CONFIG_OPEN_FAILED",
+                f"Invalid character in Windows batch editor command: {item!r}",
+            )
+    env = dict(os.environ)
+    tokens: list[str] = []
+    for index, value in enumerate(argv):
+        key = f"_GHOSTHAND_EDITOR_ARG_{index}"
+        env[key] = value
+        tokens.append(f'"%{key}%"')
+    cmdline = f'"{comspec}" /d /v:off /s /c "{" ".join(tokens)}"'
+    subprocess.Popen(cmdline, env=env)
+
+
+def _atomic_copy_launcher(source: Path, target: Path) -> None:
+    from uuid import uuid4
+
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+    binary_flag = getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary_flag,
+            0o700,
+        )
+        try:
+            with source.open("rb") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+        except BaseException:
+            with suppress(OSError):
+                os.close(fd)
+            raise
+        shutil.copystat(source, temporary)
+        attempts = 5 if os.name == "nt" else 1
+        for attempt in range(attempts):
+            try:
+                os.replace(temporary, target)
+                return
+            except PermissionError:
+                if attempt + 1 == attempts:
+                    raise
+                time.sleep(0.02)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink()
+        raise
+
+
 def open_user_config() -> dict[str, Any]:
     """Ensure default user config.toml exists and open it in an external editor for manual edits."""
     logical, created = ensure_default_config(
@@ -180,11 +274,17 @@ def open_user_config() -> dict[str, Any]:
     opener: str
     try:
         if editor:
-            argv = [*_parse_editor_command(editor), str(resolved)]
-            opener = argv[0]
+            parts = _parse_editor_command(editor)
+            opener = parts[0]
             if os.name == "nt":
-                subprocess.Popen(argv)
+                resolved_exe = _resolve_windows_editor(parts[0])
+                argv = [resolved_exe, *parts[1:], str(resolved)]
+                if resolved_exe.lower().endswith(_WINDOWS_BATCH_EXTS):
+                    _popen_windows_batch(argv)
+                else:
+                    subprocess.Popen(argv)
             else:
+                argv = [*parts, str(resolved)]
                 completed = subprocess.run(argv, check=False)
                 if completed.returncode != 0:
                     raise ClientError(
@@ -251,7 +351,7 @@ def install() -> dict[str, Any]:
                 lines.append(f"Launcher up to date: {target}")
             else:
                 try:
-                    shutil.copy2(source, target)
+                    _atomic_copy_launcher(source, target)
                 except OSError as exc:
                     raise ClientError(
                         "INSTALL_FAILED",

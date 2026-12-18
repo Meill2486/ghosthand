@@ -6,7 +6,7 @@ import socket
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 
@@ -40,7 +40,10 @@ class FakeProject:
         return self.settings.target
 
     def __getattr__(self, name):
-        if not (name.startswith("ssh_") or name in ("download_file", "upload_file")):
+        if not (
+            name.startswith("ssh_")
+            or name in ("download_file", "upload_file", "sync_directory")
+        ):
             raise AttributeError(name)
 
         async def method(**kwargs):
@@ -428,8 +431,81 @@ async def test_pull_and_push_dispatch(daemon_env, tmp_path):
                 "rel_path": "dist/a.bin",
                 "expected_sha256": "a" * 64,
                 "create_only": False,
+                "mode": None,
             },
         }
+        pushed_mode = await send(
+            state,
+            project_request(
+                project,
+                "push",
+                local_path=local_target,
+                rel_path="dist/b.bin",
+                mode=0o755,
+            ),
+        )
+        assert pushed_mode == {
+            "ok": True,
+            "result": {
+                "method": "upload_file",
+                "local_path": local_target,
+                "rel_path": "dist/b.bin",
+                "expected_sha256": None,
+                "create_only": False,
+                "mode": 0o755,
+            },
+        }
+        statted = await send(
+            state,
+            project_request(project, "stat", rel_path="dist/a.bin", include_sha256=False),
+        )
+        assert statted == {
+            "ok": True,
+            "result": {
+                "method": "ssh_stat",
+                "rel_path": "dist/a.bin",
+                "include_sha256": False,
+            },
+        }
+        synced = await send(
+            state,
+            project_request(
+                project,
+                "sync",
+                local_dir=str(tmp_path),
+                rel_path="dist",
+                delete=True,
+                dry_run=True,
+                excludes=["*.map"],
+                chown="www-data:www-data",
+                mode=0o644,
+            ),
+        )
+        assert synced == {
+            "ok": True,
+            "result": {
+                "method": "sync_directory",
+                "local_dir": str(tmp_path),
+                "rel_path": "dist",
+                "delete": True,
+                "dry_run": True,
+                "excludes": ["*.map"],
+                "chown": "www-data:www-data",
+                "mode": 0o644,
+            },
+        }
+        bad_sync = await send(
+            state,
+            project_request(
+                project,
+                "sync",
+                local_dir=str(tmp_path),
+                rel_path="dist",
+                excludes=[123],
+            ),
+        )
+        assert bad_sync["ok"] is False
+        assert bad_sync["error"]["error_code"] == "INVALID_ARGUMENT"
 
 
 async def test_sudo_policy_comes_only_from_user_config(daemon_env, monkeypatch, tmp_path):
@@ -1275,3 +1351,273 @@ def test_ipc_exchange_backward_compatible_with_old_daemon_and_handles_events():
     t2.join(2)
     assert res2 == {"ok": 1}
     assert "events" not in seen2[0]
+
+
+def test_ipc_exchange_polls_timeouts_handles_chunked_frames_and_interrupts(monkeypatch):
+    import threading
+    import time
+
+    # 1. Tolerates multiple short recv timeouts, receives coalesced/chunked events + response.
+    monkeypatch.setattr(ipc, "_RECV_POLL_TIMEOUT", 0.02)
+    client, peer = socket.socketpair()
+    received_events: list[dict[str, Any]] = []
+
+    def slow_chunked_daemon():
+        with peer:
+            raw = b""
+            while b"\n" not in raw:
+                raw += peer.recv(4096)
+            # Delay longer than several _RECV_POLL_TIMEOUT cycles.
+            time.sleep(0.08)
+            frame1 = json.dumps({"event": "sudo_approval_waiting", "timeout_seconds": 120}).encode() + b"\n"
+            frame2 = json.dumps({"ok": True, "result": {"exit_code": 0}}).encode() + b"\n"
+            # Send first frame split in two, then second part of frame1 + entire frame2 coalesced.
+            peer.sendall(frame1[:10])
+            time.sleep(0.05)
+            peer.sendall(frame1[10:] + frame2)
+
+    t = threading.Thread(target=slow_chunked_daemon, daemon=True)
+    t.start()
+    result = ipc._exchange(
+        client,
+        "tok",
+        {"action": "exec", "params": {"command": "sleep 1"}},
+        on_event=received_events.append,
+    )
+    t.join(2)
+    assert result == {"exit_code": 0}
+    assert received_events == [{"event": "sudo_approval_waiting", "timeout_seconds": 120}]
+
+    # 2. KeyboardInterrupt during recv loop closes socket immediately and propagates.
+    class InterruptSocket:
+        def __init__(self) -> None:
+            self.closed = False
+            self.timeout: float | None = None
+            self.recv_calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            self.closed = True
+
+        def settimeout(self, value: float | None) -> None:
+            self.timeout = value
+
+        def send(self, data: memoryview) -> int:
+            return len(data)
+
+        def recv(self, _size: int) -> bytes:
+            self.recv_calls += 1
+            if self.recv_calls < 3:
+                raise TimeoutError("poll")
+            raise KeyboardInterrupt()
+
+    fake_sock = InterruptSocket()
+    with pytest.raises(KeyboardInterrupt):
+        ipc._exchange(
+            cast(socket.socket, fake_sock),
+            "tok",
+            {"action": "exec", "params": {"command": "sleep 60"}},
+        )
+    assert fake_sock.closed is True
+    assert fake_sock.timeout == 0.02
+    assert fake_sock.recv_calls == 3
+
+
+def test_ipc_exchange_prechecks_max_request_bytes(monkeypatch):
+    assert daemon_module.MAX_REQUEST_BYTES == ipc.MAX_REQUEST_BYTES
+    monkeypatch.setattr(ipc, "MAX_REQUEST_BYTES", 128)
+    client, peer = socket.socketpair()
+    try:
+        with pytest.raises(ipc.ClientError) as err:
+            ipc._exchange(
+                client,
+                "tok",
+                {"action": "write", "params": {"rel_path": "a.txt", "content": "x" * 200}},
+            )
+        assert err.value.error_code == "INVALID_REQUEST"
+        assert "128 bytes" in str(err.value)
+        # Client closed socket without sending oversized bytes (no race into DAEMON_CONNECTION_LOST).
+        peer.settimeout(1.0)
+        assert peer.recv(1024) == b""
+    finally:
+        peer.close()
+
+
+async def test_ipc_version_mismatch_hint_on_unknown_action_or_params(daemon_env, monkeypatch):
+    import threading
+
+    project, _ = daemon_env
+
+    # 1. Direct _exchange check for Unknown action & Unknown parameters vs normal errors.
+    def run_error_reply(error_code: str, message: str, daemon_version: str | None) -> ipc.ClientError:
+        client, peer = socket.socketpair()
+
+        def responder():
+            with peer, peer.makefile("rwb") as stream:
+                stream.readline()
+                reply = {"ok": False, "error": {"error_code": error_code, "message": message, "details": {}}}
+                stream.write(json.dumps(reply).encode() + b"\n")
+                stream.flush()
+
+        t = threading.Thread(target=responder, daemon=True)
+        t.start()
+        with pytest.raises(ipc.ClientError) as exc_info:
+            ipc._exchange(
+                client,
+                "tok",
+                {"action": "new_cmd", "params": {}},
+                daemon_version=daemon_version,
+            )
+        t.join(2)
+        return exc_info.value
+
+    err_action = run_error_reply("INVALID_ARGUMENT", "Unknown action", "0.1.0")
+    assert err_action.error_code == "INVALID_ARGUMENT"
+    assert f"running daemon is v0.1.0 while CLI is v{ipc.__version__}" in str(err_action)
+    assert "ghosthand daemon stop" in str(err_action)
+
+    err_params = run_error_reply("INVALID_ARGUMENT", "Unknown parameters", "0.1.0")
+    assert f"running daemon is v0.1.0 while CLI is v{ipc.__version__}" in str(err_params)
+
+    # Same version or missing version or unrelated error must NOT append mismatch hint.
+    err_same = run_error_reply("INVALID_ARGUMENT", "Unknown action", ipc.__version__)
+    assert "ghosthand daemon stop" not in str(err_same)
+    err_none = run_error_reply("INVALID_ARGUMENT", "Unknown action", None)
+    assert "ghosthand daemon stop" not in str(err_none)
+    err_other = run_error_reply("INVALID_ARGUMENT", "Missing or invalid parameter: rel_path", "0.1.0")
+    assert "ghosthand daemon stop" not in str(err_other)
+
+    # 2. End-to-end via daemon.json version read by _connect_running() and ipc.request().
+    lock = ipc.try_lock(ipc.state_dir() / ipc.LOCK_FILE)
+    assert lock is not None
+    try:
+        async with running_daemon() as (_daemon, state, _task):
+            state_path = ipc.state_dir() / ipc.STATE_FILE
+            state_path.write_text(json.dumps({**state, "version": "0.1.0"}), encoding="utf-8")
+            with pytest.raises(ipc.ClientError) as e2e_err:
+                await asyncio.to_thread(
+                    ipc.request,
+                    "future_action",
+                    {},
+                    project_dir=project,
+                    start=False,
+                )
+            assert e2e_err.value.error_code == "INVALID_ARGUMENT"
+            assert f"running daemon is v0.1.0 while CLI is v{ipc.__version__}" in str(e2e_err.value)
+            assert "ghosthand daemon stop" in str(e2e_err.value)
+    finally:
+        ipc.release_lock(lock)
+
+
+async def test_daemon_read_timeout_and_abrupt_disconnect_do_not_leak_active(daemon_env, monkeypatch):
+    monkeypatch.setattr(daemon_module, "_REQUEST_READ_TIMEOUT", 0.05)
+    async with running_daemon() as (daemon, state, _task):
+        daemon._last_activity -= 50.0
+        before_activity = daemon._last_activity
+
+        # Silent connection times out cleanly with INVALID_REQUEST and does not reset idle activity.
+        reader, writer = await asyncio.open_connection("127.0.0.1", state["port"])
+        line = await asyncio.wait_for(reader.readline(), 2)
+        reply = json.loads(line)
+        assert reply["ok"] is False
+        assert reply["error"]["error_code"] == "INVALID_REQUEST"
+        assert "Timed out" in reply["error"]["message"]
+        writer.close()
+        await writer.wait_closed()
+
+        # Abrupt transport reset does not escape or leak _active.
+        _r2, w2 = await asyncio.open_connection("127.0.0.1", state["port"])
+        assert w2.transport is not None
+        w2.transport.abort()
+        await asyncio.sleep(0.08)
+
+        assert daemon._active == 0
+        assert daemon._client_tasks == set()
+        assert daemon._last_activity == before_activity
+        status = await send(state, {"action": "daemon.status"})
+        assert status["ok"] is True
+        assert status["result"]["active_requests"] == 0
+
+
+async def test_daemon_stop_does_not_deadlock_on_half_open_or_inflight_requests(daemon_env):
+    project, _ = daemon_env
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def stuck_exec(**_kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    FakeProject.behavior["ssh_exec"] = stuck_exec
+    async with running_daemon() as (daemon, state, task):
+        # 1. Open a half-open connection that sends nothing.
+        _half_reader, half_writer = await asyncio.open_connection("127.0.0.1", state["port"])
+        # 2. Start a long-running cancellable exec request.
+        _inflight_reader, inflight_writer = await asyncio.open_connection("127.0.0.1", state["port"])
+        inflight_req = {"token": state["token"], **project_request(project, "exec", command="sleep 999")}
+        inflight_writer.write(json.dumps(inflight_req).encode() + b"\n")
+        await inflight_writer.drain()
+        await asyncio.wait_for(started.wait(), 2)
+
+        try:
+            # 3. Stop the daemon; it must cancel lingering client tasks and exit promptly (no 3.12+ deadlock).
+            stop_reply = await asyncio.wait_for(send(state, {"action": "daemon.stop"}), 2)
+            assert stop_reply == {"ok": True, "result": {"stopping": True}}
+            await asyncio.wait_for(cancelled.wait(), 2)
+            await asyncio.wait_for(task, 3)
+            assert daemon._active == 0
+            assert daemon._client_tasks == set()
+            assert ipc.read_state() is None
+        finally:
+            half_writer.close()
+            inflight_writer.close()
+            for w in (half_writer, inflight_writer):
+                try:
+                    await w.wait_closed()
+                except OSError:
+                    pass
+
+
+async def test_daemon_stop_bounds_wait_when_client_ignores_cancellation(daemon_env, monkeypatch):
+    project, _ = daemon_env
+    monkeypatch.setattr(daemon_module, "_SHUTDOWN_DRAIN_TIMEOUT", 0.1)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stubborn_write(**_kwargs):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            # Simulate a slow shielded teardown taking longer than _SHUTDOWN_DRAIN_TIMEOUT.
+            await asyncio.sleep(0.5)
+            raise
+        return {"ok": True}
+
+    FakeProject.behavior["ssh_write_file"] = stubborn_write
+    async with running_daemon() as (_daemon, state, task):
+        _r, writer = await asyncio.open_connection("127.0.0.1", state["port"])
+        req = {
+            "token": state["token"],
+            **project_request(project, "write", rel_path="a.txt", content="hi"),
+        }
+        writer.write(json.dumps(req).encode() + b"\n")
+        await writer.drain()
+        await asyncio.wait_for(started.wait(), 2)
+        try:
+            reply = await asyncio.wait_for(send(state, {"action": "daemon.stop"}), 2)
+            assert reply == {"ok": True, "result": {"stopping": True}}
+            await asyncio.wait_for(task, 2)
+        finally:
+            release.set()
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass

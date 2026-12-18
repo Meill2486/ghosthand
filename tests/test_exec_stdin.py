@@ -222,7 +222,9 @@ async def test_exec_stdin_merge_stderr_places_redir_after_ready_marker(remote):
     res = await project.ssh_exec("cat", merge_stderr=True, stdin="data\n")
     assert res["exit_code"] == 0
     assert res["stdout"] == "merged\n"
-    wrapper = shlex.split(captured_command[0])[-3]
+    tokens = shlex.split(captured_command[0])
+    assert tokens[:2] == ["/bin/sh", "-c"]
+    wrapper = shlex.split(tokens[2])[-3]
     match = _MARKER_RE.search(wrapper)
     assert match is not None
     marker_pos = wrapper.index(match.group(0))

@@ -8,12 +8,15 @@ import difflib
 import inspect
 import io
 import os
+import posixpath
 import re
+import shlex
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from stat import S_IMODE, S_ISGID, S_ISREG, S_ISUID
+from time import monotonic
 from typing import Annotated, Any, NamedTuple, cast
 from uuid import uuid4
 
@@ -27,6 +30,7 @@ from asyncssh.constants import (
 from pydantic import ConfigDict, Field, with_config
 from typing_extensions import NotRequired, TypedDict
 
+from . import events
 from .backend import (
     DirEntry,
     FileAttrs,
@@ -59,6 +63,18 @@ MAX_BATCH_READ_FILES = 20
 _BATCH_READ_CONCURRENCY = 4
 _SFTP_READ_SIZE = 256 * 1024
 _LS_SCAN_MIN = 2000
+_PROGRESS_INTERVAL_SECONDS = 1.5
+# Pure POSIX sh remote SHA-256 probe (no single quotes or newlines so shlex.quote stays shell-agnostic).
+_REMOTE_SHA256_SCRIPT = (
+    'if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"; '
+    'elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- "$1"; '
+    'elif command -v python3 >/dev/null 2>&1; then '
+    'python3 -c "import hashlib,sys; h=hashlib.sha256(); '
+    'fh=open(sys.argv[1], chr(114)+chr(98)); '
+    '[h.update(c) for c in iter(lambda: fh.read(262144), bytes())]; '
+    'fh.close(); print(h.hexdigest())" "$1"; '
+    "else exit 127; fi"
+)
 
 
 def _accepts_max_entries(fn: Any) -> bool:
@@ -893,6 +909,223 @@ async def list_directory(
     return {**await project._run_idempotent(_op), **details}
 
 
+async def _remote_file_sha256(
+    connection: RemoteConnection,
+    sftp: RemoteFileSystem,
+    resolved_path: str,
+) -> str:
+    """Compute SHA-256 on the remote host via one shell probe, falling back to SFTP streaming."""
+    run_fn: Any = getattr(connection, "run", None)
+    if run_fn is not None:
+        clean_path = getattr(connection, "clean_path", None)
+        path_prefix = (
+            f"PATH={shlex.quote(clean_path)} "
+            if isinstance(clean_path, str) and clean_path
+            else ""
+        )
+        cmd = (
+            f"{path_prefix}/bin/sh -c {shlex.quote(_REMOTE_SHA256_SCRIPT)} "
+            f"_ {shlex.quote(resolved_path)}"
+        )
+        try:
+            completed = await run_fn(cmd, encoding="utf-8")
+        except RECONNECT_ERRORS:
+            raise
+        except (
+            GhosthandError,
+            asyncssh.Error,
+            OSError,
+            asyncio.TimeoutError,
+            TypeError,
+            ValueError,
+        ):
+            completed = None
+        if completed is not None and getattr(completed, "exit_status", None) == 0:
+            raw_out = getattr(completed, "stdout", None)
+            if isinstance(raw_out, bytes):
+                text = raw_out.decode("utf-8", errors="replace")
+            elif isinstance(raw_out, str):
+                text = raw_out
+            else:
+                text = ""
+            parts = text.strip().lstrip("\\").split(None, 1)
+            if parts and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                return parts[0].lower()
+
+    digest = sha256()
+    async with sftp.open(resolved_path, "rb") as remote_file:
+        while chunk := await remote_file.read(_SFTP_READ_SIZE):
+            digest.update(bytes(chunk))
+    return digest.hexdigest()
+
+
+async def _readlink_optional(sftp: RemoteFileSystem, path: str) -> str | None:
+    readlink_fn: Any = getattr(sftp, "readlink", None)
+    if readlink_fn is None:
+        return None
+    try:
+        raw = await readlink_fn(path)
+    except RECONNECT_ERRORS:
+        raise
+    except UNSUPPORTED_ERRORS + FS_ERRORS:
+        return None
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw) if isinstance(raw, str) else None
+
+
+async def stat_path(
+    project: ProjectContext,
+    details: dict[str, Any],
+    rel_path: str,
+    *,
+    include_sha256: bool = True,
+) -> dict[str, Any]:
+    """Inspect remote file/directory/symlink metadata under read path policy without escaping via symlinks."""
+    if not isinstance(include_sha256, bool):
+        raise GhosthandError("INVALID_ARGUMENT", "include_sha256 must be a boolean")
+    restrict = project.settings.effective_restrict_to_root
+    read_roots = project.settings.all_read_roots
+    parsed = parse_read_path(rel_path, read_roots, restrict=restrict)
+
+    async def _op(
+        connection: RemoteConnection,
+        sftp: RemoteFileSystem,
+        root: PurePosixPath,
+    ) -> dict[str, Any]:
+        details["path"] = str(parsed if parsed.is_absolute() else root / parsed)
+        allowed_roots: list[PurePosixPath] | None
+        symlink_target: str | None = None
+        target_type: str | None = None
+
+        if parsed in (PurePosixPath("."), PurePosixPath("/")) or not parsed.name:
+            resolved, _ = await resolve_read_path(
+                sftp, root, read_roots, rel_path, restrict=restrict
+            )
+            resolved_str = str(resolved)
+            details["path"] = resolved_str
+            attrs = await sftp.lstat(resolved_str)
+        else:
+            if not parsed.is_absolute():
+                parent = await resolve_path(sftp, root, parsed.parent)
+                allowed_roots = [root]
+                candidate = parent / parsed.name
+            else:
+                canonical_allowed = (
+                    await _canonicalize_roots(sftp, read_roots) if restrict else None
+                )
+                parent = PurePosixPath(await sftp.realpath(str(parsed.parent)))
+                if not parent.is_absolute() or ".." in parent.parts:
+                    raise GhosthandError(
+                        "PATH_OUTSIDE_ROOT", "Path resolved to an invalid target"
+                    )
+                if canonical_allowed is None or any(
+                    parent.is_relative_to(allowed) for allowed in canonical_allowed
+                ):
+                    allowed_roots = canonical_allowed
+                    candidate = parent / parsed.name
+                else:
+                    resolved, _ = await resolve_read_path(
+                        sftp, root, read_roots, rel_path, restrict=restrict
+                    )
+                    allowed_roots = canonical_allowed
+                    candidate = resolved
+
+            resolved_str = str(candidate)
+            details["path"] = resolved_str
+            attrs = await sftp.lstat(resolved_str)
+
+            if attrs.type == FILEXFER_TYPE_SYMLINK:
+                try:
+                    target_real = PurePosixPath(await sftp.realpath(resolved_str))
+                except MISSING_PATH:
+                    # Dangling symlink: never stat external paths, and still block escaping targets under restriction.
+                    symlink_target = await _readlink_optional(sftp, resolved_str)
+                    if allowed_roots is not None and symlink_target is not None:
+                        lexical = PurePosixPath(
+                            posixpath.normpath(
+                                symlink_target
+                                if symlink_target.startswith("/")
+                                else posixpath.join(str(candidate.parent), symlink_target)
+                            )
+                        )
+                        if not any(
+                            lexical.is_relative_to(allowed)
+                            for allowed in allowed_roots
+                        ):
+                            raise GhosthandError(
+                                "PATH_OUTSIDE_ROOT",
+                                "Symlink resolves outside allowed root",
+                            ) from None
+                else:
+                    valid_target = (
+                        target_real.is_absolute() and ".." not in target_real.parts
+                    )
+                    in_bounds = valid_target and (
+                        allowed_roots is None
+                        or any(
+                            target_real.is_relative_to(allowed)
+                            for allowed in allowed_roots
+                        )
+                    )
+                    if not in_bounds:
+                        raise GhosthandError(
+                            "PATH_OUTSIDE_ROOT",
+                            "Symlink resolves outside allowed root",
+                        )
+                    symlink_target = await _readlink_optional(sftp, resolved_str)
+                    try:
+                        target_attrs = await sftp.stat(str(target_real))
+                    except RECONNECT_ERRORS:
+                        raise
+                    except FS_ERRORS:
+                        target_attrs = None
+                    if target_attrs is not None:
+                        target_type = _DIRECTORY_ENTRY_TYPES.get(
+                            target_attrs.type, "other"
+                        )
+            else:
+                resolved = PurePosixPath(await sftp.realpath(resolved_str))
+                valid_resolved = resolved.is_absolute() and ".." not in resolved.parts
+                if not valid_resolved or (
+                    allowed_roots is not None
+                    and not any(
+                        resolved.is_relative_to(allowed) for allowed in allowed_roots
+                    )
+                ):
+                    raise GhosthandError(
+                        "PATH_OUTSIDE_ROOT",
+                        "Path resolves outside allowed root",
+                    )
+                resolved_str = str(resolved)
+                details["path"] = resolved_str
+
+        entry_type = _DIRECTORY_ENTRY_TYPES.get(attrs.type, "other")
+        perms = S_IMODE(attrs.permissions) if attrs.permissions is not None else None
+        mode_str = f"{perms:04o}" if perms is not None else None
+        file_sha256 = (
+            await _remote_file_sha256(connection, sftp, resolved_str)
+            if entry_type == "file" and include_sha256
+            else None
+        )
+        result: dict[str, Any] = {
+            "type": entry_type,
+            "size": attrs.size,
+            "permissions": perms,
+            "mode": mode_str,
+            "uid": getattr(attrs, "uid", None),
+            "gid": getattr(attrs, "gid", None),
+            "mtime": getattr(attrs, "mtime", None),
+            "sha256": file_sha256,
+        }
+        if entry_type == "symlink":
+            result["symlink_target"] = symlink_target
+            result["target_type"] = target_type
+        return result
+
+    return {**await project._run_idempotent(_op), **details}
+
+
 async def read_file(
     project: ProjectContext,
     details: dict[str, Any],
@@ -1556,8 +1789,20 @@ async def _apply_staged_metadata(
     file: RemoteFile,
     temporary: str,
     existing: FileAttrs | None,
+    *,
+    default_mode: int | None = 0o644,
+    mode: int | None = None,
 ) -> None:
     if existing is None:
+        target_mode = mode if mode is not None else default_mode
+        if target_mode is None:
+            return
+        file_chmod = getattr(file, "chmod", None)
+        with suppress(*UNSUPPORTED_ERRORS):
+            if file_chmod is not None:
+                await file_chmod(target_mode & 0o7777)
+            else:
+                await sftp.chmod(temporary, target_mode & 0o7777)
         return
     # Preserve ownership before chmod on the open handle (FSETSTAT / fchown+fchmod) because Linux chown clears setid bits.
     uid = getattr(existing, "uid", None)
@@ -1577,18 +1822,22 @@ async def _apply_staged_metadata(
                 chown_ok = True
             except UNSUPPORTED_ERRORS + PERMISSION_ERRORS + (asyncssh.SFTPFailure,):
                 pass
-    if existing.permissions is not None:
-        mode = S_IMODE(existing.permissions)
+    target_mode: int | None = None
+    if mode is not None:
+        target_mode = mode & 0o7777
+    elif existing.permissions is not None:
+        target_mode = S_IMODE(existing.permissions)
+    if target_mode is not None:
         if not chown_ok:
-            # Strip setuid/setgid bits when ownership could not be preserved so elevated bits are never applied under the wrong owner.
-            mode &= ~(S_ISUID | S_ISGID)
-        # Preserve existing file mode where supported; DrvFs and restricted SFTP servers may refuse chmod.
+            # Strip setuid/setgid bits whenever ownership could not be preserved so elevated bits are never applied under the wrong owner.
+            target_mode &= ~(S_ISUID | S_ISGID)
+        # Preserve or apply file mode where supported; DrvFs and restricted SFTP servers may refuse chmod.
         file_chmod = getattr(file, "chmod", None)
         with suppress(*UNSUPPORTED_ERRORS):
             if file_chmod is not None:
-                await file_chmod(mode)
+                await file_chmod(target_mode)
             else:
-                await sftp.chmod(temporary, mode)
+                await sftp.chmod(temporary, target_mode)
 
 
 async def _commit_staged_file(
@@ -1756,6 +2005,8 @@ async def download_file(
                     f"Cannot create local temporary file {temp_path}: {exc}",
                 ) from exc
 
+            started = monotonic()
+            last_progress = started
             async with sftp.open(resolved, "rb") as remote_file:
                 while chunk := await remote_file.read(_SFTP_READ_SIZE):
                     raw = bytes(chunk)
@@ -1773,6 +2024,18 @@ async def download_file(
                         ) from exc
                     digest.update(raw)
                     total_bytes += len(raw)
+                    now = monotonic()
+                    if now - last_progress >= _PROGRESS_INTERVAL_SECONDS:
+                        last_progress = now
+                        await events.emit_event(
+                            {
+                                "event": "transfer_progress",
+                                "op": "pull",
+                                "bytes_transferred": total_bytes,
+                                "total_bytes": attrs.size,
+                                "elapsed_ms": round((now - started) * 1000),
+                            }
+                        )
 
             try:
                 os.close(fd)
@@ -1861,6 +2124,8 @@ async def upload_file(
     rel_path: str,
     expected_sha256: str | None = None,
     create_only: bool = False,
+    *,
+    mode: int | None = None,
 ) -> dict[str, Any]:
     restrict = project.settings.effective_restrict_to_root
     writable_roots = project.settings.writable_roots
@@ -1868,6 +2133,12 @@ async def upload_file(
     if path in (PurePosixPath("."), PurePosixPath("/")) or not path.name:
         raise GhosthandError("INVALID_ARGUMENT", "rel_path must name a file")
     details["path"] = str(path if path.is_absolute() else project.settings.root / path)
+    if mode is not None and (
+        isinstance(mode, bool) or not isinstance(mode, int) or not 0 <= mode <= 0o7777
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "mode must be an integer between 0 and 0o7777"
+        )
     if create_only and expected_sha256 is not None:
         raise GhosthandError(
             "INVALID_ARGUMENT",
@@ -1905,7 +2176,7 @@ async def upload_file(
             "INVALID_ARGUMENT", f"Local source must be a regular file: {src}"
         )
 
-    async with project._write_lock, project._session() as (_, sftp, root):
+    async with project._write_lock, project._session() as (connection, sftp, root):
         details["path"] = str(path if path.is_absolute() else root / path)
         if expected_sha256 is None:
             parent = await _resolve_write_parent(
@@ -1947,13 +2218,11 @@ async def upload_file(
                 "Existing destination must be a regular file",
             )
         if expected_sha256 is not None:
-            current_sha256 = None
-            if existing is not None:
-                current_digest = sha256()
-                async with sftp.open(destination, "rb") as remote_existing:
-                    while chunk := await remote_existing.read(_SFTP_READ_SIZE):
-                        current_digest.update(bytes(chunk))
-                current_sha256 = current_digest.hexdigest()
+            current_sha256 = (
+                await _remote_file_sha256(connection, sftp, destination)
+                if existing is not None
+                else None
+            )
             if current_sha256 != expected_sha256.lower():
                 raise GhosthandError(
                     "SHA256_CONFLICT",
@@ -1980,6 +2249,8 @@ async def upload_file(
         created = False
         digest = sha256()
         total_bytes = 0
+        started = monotonic()
+        last_progress = started
         try:
             try:
                 async with sftp.open(
@@ -2000,7 +2271,21 @@ async def upload_file(
                             raise GhosthandError("IO_ERROR", "Incomplete SFTP write")
                         digest.update(chunk)
                         total_bytes += len(chunk)
-                    await _apply_staged_metadata(sftp, remote_file, temporary, existing)
+                        now = monotonic()
+                        if now - last_progress >= _PROGRESS_INTERVAL_SECONDS:
+                            last_progress = now
+                            await events.emit_event(
+                                {
+                                    "event": "transfer_progress",
+                                    "op": "push",
+                                    "bytes_transferred": total_bytes,
+                                    "total_bytes": src_stat.st_size,
+                                    "elapsed_ms": round((now - started) * 1000),
+                                }
+                            )
+                    await _apply_staged_metadata(
+                        sftp, remote_file, temporary, existing, mode=mode
+                    )
             finally:
                 with anyio.move_on_after(3, shield=True), suppress(OSError):
                     await local_file.aclose()

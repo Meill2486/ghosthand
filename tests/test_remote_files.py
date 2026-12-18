@@ -80,7 +80,11 @@ async def test_canonical_root_blocks_symlink_and_prefix_escape(remote, remote_ro
     }
     sftp.realpath.side_effect = resolved.__getitem__
     await project.ssh_exec("true", cwd="ok")
-    assert connection.create_process.call_args.args[0].startswith(
+    import shlex
+
+    tokens = shlex.split(connection.create_process.call_args.args[0])
+    assert tokens[:2] == ["/bin/sh", "-c"]
+    assert tokens[2].startswith(
         'cd -P /canonical/project/sub && [ "$PWD" = /canonical/project/sub ] || exit 125; '
     )
     for call in (
@@ -336,6 +340,7 @@ async def test_new_file_creates_missing_parent_dirs_and_uses_rename(
     result = await project.ssh_write_file("sub/file.txt", "new")
     sftp.mkdir.assert_awaited_once_with(missing_parent)
     temporary = sftp.rename.call_args.args[0]
+    sftp.chmod.assert_awaited_once_with(temporary, 0o644)
     sftp.rename.assert_awaited_once_with(temporary, f"{missing_parent}/file.txt")
     assert result["atomic_method"] == "rename"
 

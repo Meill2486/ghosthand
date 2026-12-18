@@ -56,20 +56,23 @@ ghosthand skill status                         # 查看安装与同步状态
 
 ### 2. 初始化项目目录
 
-内置模板（`ghosthand/templates/ssh/` 与 `ghosthand/templates/wsl/`）默认生成 `.ghosthand.env`、`AGENTS.md` 以及缺失时的最小 `.gitignore`，默认不覆盖已有目标文件（除非传入 `--force`）。若已有仓库只需按需初始化，可传 `--no-agents` 跳过 `AGENTS.md`，或传 `--env-only` 仅生成 `.ghosthand.env`（不生成 `AGENTS.md` 也不新建 `.gitignore`，已有 `.gitignore` 未忽略 `.ghosthand.env` 时仍保留只读提醒，除非同时传 `--no-gitignore`）：
+内置模板（`ghosthand/templates/ssh/` 与 `ghosthand/templates/wsl/`）默认生成 `.ghosthand.env`、`AGENTS.md` 以及缺失时的最小 `.gitignore`，默认不覆盖已有目标文件（除非传入 `--force`）。若当前本地目录本身就是源码仓库、远端主机或 WSL 仅作为部署与运维目标，可传 `--workspace-mode ops-target`（自动写入 `GHOSTHAND_MODE=ops-target` 并生成对应的“本地开发 + 远端运维”协作规则 `AGENTS.md`）。若已有仓库只需按需初始化，可传 `--no-agents` 跳过 `AGENTS.md`，或传 `--env-only` 仅生成 `.ghosthand.env`（不生成 `AGENTS.md` 也不新建 `.gitignore`，已有 `.gitignore` 未忽略 `.ghosthand.env` 时仍保留只读提醒，除非同时传 `--no-gitignore`）：
 
 ```powershell
-# SSH 直连模式
+# SSH 直连模式（默认 remote-workspace 远端工作区模式）
 ghosthand init ssh D:\work\my-app --host dev.example.com --user developer --root /srv/my-app
 
 # SSH 别名 / 跳板模式（读取 ~/.ssh/config）
 ghosthand init ssh D:\work\my-app --alias app --root /srv/my-app
 
+# 本地源码仓库 + 远端部署运维目标（写入 GHOSTHAND_MODE=ops-target）
+ghosthand init ssh D:\work\local-repo --host prod.example.com --user deploy --root /srv/app --workspace-mode ops-target
+
 # Windows 本地 WSL 模式（默认 WSL_DISTRO=*）
 ghosthand init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app
 
 # 已有仓库：仅生成 .ghosthand.env（不改动 AGENTS.md，也不新建 .gitignore）
-ghosthand init ssh D:\work\existing-repo --host dev.example.com --root /srv/app --env-only
+ghosthand init ssh D:\work\existing-repo --host dev.example.com --root /srv/app --workspace-mode ops-target --env-only
 ```
 
 ### 3. 配置 `.ghosthand.env`
@@ -83,6 +86,7 @@ SSH_HOST=dev.example.com
 SSH_USER=developer
 REMOTE_PROJECT_ROOT=/srv/project
 SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
+# GHOSTHAND_MODE=remote-workspace   # 本地开发源码、远端仅作部署运维目标时设为 ops-target
 ```
 
 SSH 别名 / 跳板：将 `SSH_HOST` 替换为 `SSH_HOST_ALIAS=app` 即可读取 `~/.ssh/config`。请将每跳与目标主机公钥核验指纹后加入 `SSH_KNOWN_HOSTS`：
@@ -111,9 +115,10 @@ ghosthand -C D:\work\my-app ls .
 
 ## 日常使用与维护
 
-装好 Skill 并在项目目录配置 `.ghosthand.env` 后，AI Agent 会自动通过 `ghosthand` 完成远端操作（`info`、`ls`、`search`、`read`、`patch`、`write`、`pull`、`push`、`exec`、`output`、`job`、`sudo`）。内置 Skill 由精简高频速查 [SKILL.md](ghosthand/templates/skill/SKILL.md) 与同目录按需进阶参考 [REFERENCE.md](ghosthand/templates/skill/REFERENCE.md) 组成，也可执行 `ghosthand <command> --help`。
+装好 Skill 并在项目目录配置 `.ghosthand.env` 后，AI Agent 会自动通过 `ghosthand` 完成远端开发或部署运维操作（`info`、`stat`、`ls`、`search`、`read`、`patch`、`write`、`pull`、`push`、`sync`、`exec`、`output`、`job`、`sudo`）。内置 Skill 由精简高频速查 [SKILL.md](ghosthand/templates/skill/SKILL.md) 与同目录按需进阶参考 [REFERENCE.md](ghosthand/templates/skill/REFERENCE.md) 组成，也可执行 `ghosthand <command> --help`。
 
-- `ghosthand info` / `ssh_info`：单次只读往返探测远端目标、传输模式（`ssh`/`wsl`）、解析后的 `root` 与可写性、路径策略、`sudo_enabled`、`output_limit`（默认 `SSH_MAX_OUTPUT_CHARS=12000`）、主机/用户/OS/内核/Shell 及可用工具（`rg`、`git`、`python3`、`sudo`），WSL 模式额外返回 `wsl_distro`。
+- `ghosthand info` / `ssh_info`：单次只读往返探测远端目标、传输模式（`ssh`/`wsl`）、工作模式 `mode`（`remote-workspace` 或 `ops-target`）、解析后的 `root` 与可写性、路径策略、`sudo_enabled`、`output_limit`（默认 `SSH_MAX_OUTPUT_CHARS=12000`）、主机/用户/OS/内核/Shell 及可用工具（`rg`、`git`、`python3`、`sudo`），WSL 模式额外返回 `wsl_distro`。
+- `ghosthand stat <path> [--no-sha256]`（`ssh_stat`）与文件/目录传输（`pull`、`push`、`sync`）：`stat` 轻量探测远端路径存在性、类型、大小、权限、修改时间及可选 `sha256`，无需将文件内容读入输出预算。`write`、`push`、`sync` 新建远端文件默认权限 `0644`（`sync` 自动保留本地可执行位 `0755`，覆盖已有文件保留原权限与属主；`push`/`sync` 亦支持 `--mode 0644`）。`push` 支持 `--sha256`、`--create-only` 或 `--force`/`--overwrite`；`ghosthand sync <local_dir> <remote_dir> [--delete] [--dry-run] [--exclude GLOB]... [--chown USER:GROUP] [--mode 0644]` 支持目录增量同步；大文件传输默认向 `stderr` 自动节流输出进度心跳（`--no-progress` 与 `--json` 保持静默）。
 - `ghosthand read <path...>`（`ssh_read_file` / `ssh_read_files`）：支持多路径批量读取（`ghosthand read a.py b.py [--max-chars N]` / `ssh_read_files`），在共享总字符预算（默认 `12000`）下一次取回多个文件片段及各自全文件 `sha256`（单文件报错隔离不中断整批）；同时支持 `--tail-lines N` / `--tail-bytes N` 偏移读取文件末尾（扫描或字节上限 4 MiB），绕过 32 MiB 全量限制并在截断时优先保留最新末尾内容。
 - `ghosthand search` / `ssh_search`：支持多路径搜索（CLI 可传多个位置参数如 `ghosthand search "pattern" src app.py`；MCP/Daemon 新增与非默认 `sub_path` 互斥的 `paths` 列表）、`-e`/`--pattern`（或 `--`）传入 `-` 开头模式，并自动探测低版本 `rg` / `git grep` 能力（无额外 SSH 往返）。
 - `ghosthand exec` / `ssh_exec` 标准输入、LF 保真与 PowerShell 分层传参：通过 `--input`、`--input-b64`、`--input-stdin`、`--input-stdin-b64` 或 `--input-file`（MCP 为 `stdin`）传递独立 UTF-8 标准输入数据，`--stdin`/`--stdin-b64` 仅用于 Shell 命令本身。Windows 下 CLI 按原始远端 LF 输出 `stdout`/`stderr`（不做 `\r\n` 转换，也不会出现 `\r\r\n`）。纯 ASCII 复杂命令（含 `$`、`{{...}}`、混合引号、`awk`/`jq` 或管道 `|`）以及 PowerShell 7（`pwsh`，默认 UTF-8 无 BOM）可直接通过 here-string 走 `--stdin`（CLI 自动去 BOM 并将命令 CRLF 规范为 LF），无需 Base64；仅在 Windows PowerShell 5.1（`powershell.exe`）传非 ASCII 内容或 `write` / `exec --input-*` 需要精确字节时，再使用 `--stdin-b64` / `--command-b64` 或 `--from-file` / `--input-file`。截断后的 `exec` 输出会在 `stdout` 前置 `[truncated ... output_id=...]`，`output` / `job status` 会在正文前前置 `# ...` 分页头，防止外层终端尾部截断丢失 `output_id`、`next_offset` 或 `state`。

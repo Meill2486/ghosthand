@@ -15,7 +15,7 @@ import anyio
 import asyncssh
 from pydantic import Field
 
-from . import remote_exec, remote_files, remote_info, remote_jobs, sudo
+from . import remote_exec, remote_files, remote_info, remote_jobs, remote_sync, sudo
 from .backend import RemoteConnection, RemoteFileSystem
 from .errors import (
     FS_ERRORS,
@@ -31,6 +31,7 @@ from .ssh_config import Endpoint
 from .wsl_backend import open_wsl_session
 
 logger = logging.getLogger("ghosthand")
+_CLOSE_WAIT_TIMEOUT = 5.0
 
 T = TypeVar("T")
 
@@ -208,10 +209,16 @@ class SSHProject:
                 with suppress(Exception):
                     conn.close()
             if sftp is not None:
-                with suppress(Exception):
+                with (
+                    anyio.move_on_after(_CLOSE_WAIT_TIMEOUT, shield=True),
+                    suppress(Exception),
+                ):
                     await sftp.wait_closed()
             for conn in connections:
-                with suppress(Exception):
+                with (
+                    anyio.move_on_after(_CLOSE_WAIT_TIMEOUT, shield=True),
+                    suppress(Exception),
+                ):
                     await conn.wait_closed()
 
     async def close(self) -> None:
@@ -544,6 +551,19 @@ class SSHProject:
                 await remote_files.list_directory(self, details, rel_path, max_entries)
             )
 
+    async def ssh_stat(
+        self,
+        rel_path: str,
+        include_sha256: Annotated[bool, Field(strict=True)] = True,
+    ) -> dict[str, Any]:
+        """Return remote metadata (type, size, mode, uid, gid, mtime, symlink info, and optional SHA-256 for regular files)."""
+        async with self._request("path", rel_path) as details:
+            return self._with_target(
+                await remote_files.stat_path(
+                    self, details, rel_path, include_sha256=include_sha256
+                )
+            )
+
     async def ssh_read_file(
         self,
         rel_path: str,
@@ -602,12 +622,18 @@ class SSHProject:
     ) -> dict[str, Any]:
         """Write UTF-8 atomically with optional SHA-256 or create-only protection."""
         async with self._request("path", rel_path) as details:
+            try:
+                encoded = content.encode("utf-8")
+            except UnicodeEncodeError:
+                raise GhosthandError(
+                    "INVALID_ARGUMENT", "Content must be valid UTF-8"
+                ) from None
             return self._with_target(
                 await remote_files.update_file(
                     self,
                     details,
                     rel_path,
-                    content.encode("utf-8"),
+                    encoded,
                     expected_sha256,
                     create_only,
                 )
@@ -644,11 +670,44 @@ class SSHProject:
         rel_path: str,
         expected_sha256: str | None = None,
         create_only: bool = False,
+        mode: int | None = None,
     ) -> dict[str, Any]:
-        """Stream a local regular file atomically to a remote path with optional SHA-256 or create-only guard."""
+        """Stream a local regular file atomically to a remote path with optional SHA-256, create-only guard, or explicit mode."""
         async with self._request("path", rel_path) as details:
             return self._with_target(
                 await remote_files.upload_file(
-                    self, details, local_path, rel_path, expected_sha256, create_only
+                    self,
+                    details,
+                    local_path,
+                    rel_path,
+                    expected_sha256,
+                    create_only,
+                    mode=mode,
+                )
+            )
+
+    async def sync_directory(
+        self,
+        local_dir: str,
+        rel_path: str,
+        delete: bool = False,
+        dry_run: bool = False,
+        excludes: list[str] | None = None,
+        chown: str | None = None,
+        mode: int | None = None,
+    ) -> dict[str, Any]:
+        """Incrementally sync a local directory to a remote directory with SHA-256 diffing and atomic replacement."""
+        async with self._request("path", rel_path) as details:
+            return self._with_target(
+                await remote_sync.sync_directory(
+                    self,
+                    details,
+                    local_dir,
+                    rel_path,
+                    delete=delete,
+                    dry_run=dry_run,
+                    excludes=excludes,
+                    chown=chown,
+                    mode=mode,
                 )
             )

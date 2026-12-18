@@ -406,3 +406,102 @@ def test_config_open_refuses_symlinks_and_directories(fake_home, monkeypatch, ca
     assert "ERROR [CONFIG_INVALID]" in capsys.readouterr().err
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows .cmd/.bat editor resolution and execution")
+def test_windows_config_open_resolves_cmd_over_extensionless_script(
+    fake_home, tmp_path, monkeypatch, capsys
+):
+    fake_bin = tmp_path / "vscode_bin"
+    fake_bin.mkdir()
+    # Extensionless POSIX shell wrapper placed alongside code.cmd (just like VS Code's bin/code).
+    (fake_bin / "code").write_text("#!/usr/bin/env sh\nexit 1\n", encoding="utf-8")
+    arg_log = tmp_path / "recorded_args.json"
+    real_python = Path(installer.__file__).resolve()
+    _ = real_python
+    # Use the active test interpreter (before fake_home monkeypatched sys.executable).
+    test_py = os.environ.get("PYTHONEXECUTABLE") or str(
+        Path(os.__file__).resolve().parents[1] / "python.exe"
+    )
+    if not Path(test_py).is_file():
+        test_py = r"D:\ghosthand\.venv\Scripts\python.exe"
+    (fake_bin / "code.cmd").write_text(
+        f'@echo off\r\n"{test_py}" -c '
+        f'"import json, pathlib, sys; pathlib.Path(r\'{arg_log}\').write_text(json.dumps(sys.argv[1:]), encoding=\'utf-8\')" %*\r\n',
+        encoding="utf-8",
+    )
+
+    special_appdata = tmp_path / "AppData & (Special) %TEMP%"
+    monkeypatch.setenv("APPDATA", str(special_appdata))
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.delenv("VISUAL", raising=False)
+    monkeypatch.setenv("EDITOR", "code --wait")
+
+    real_popen = subprocess.Popen
+    procs = []
+
+    def tracking_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", tracking_popen)
+
+    assert cli.main(["config", "open", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["opener"] == "code"
+    assert len(procs) == 1
+    procs[0].wait(timeout=10)
+    recorded = json.loads(arg_log.read_text(encoding="utf-8"))
+    assert recorded == ["--wait", str(ipc.user_config_path().resolve())]
+
+    # Also verify .exe takes precedence over .cmd in the same directory.
+    (fake_bin / "code.exe").write_bytes(b"MZ")
+    assert installer._resolve_windows_editor("code") == str(fake_bin / "code.exe")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows atomic launcher replace and retry")
+def test_windows_atomic_launcher_replace_retries_and_cleans_temp_on_failure(
+    fake_home, monkeypatch, broadcasts
+):
+    home, scripts = fake_home
+    monkeypatch.setitem(sys.modules, "winreg", FakeWinreg(""))
+    bin_dir = home / ".local" / "bin"
+    target = bin_dir / LAUNCHER
+
+    # Initial install succeeds cleanly with no leftover .tmp files.
+    installer.install()
+    assert target.read_bytes() == b"launcher-v1"
+    assert list(bin_dir.glob("*.tmp")) == []
+
+    # Transient PermissionError during os.replace retries and updates atomically.
+    (scripts / LAUNCHER).write_bytes(b"launcher-v2")
+    real_replace = os.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(src, dst):
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise PermissionError("temporarily locked")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(installer.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(installer.os, "replace", flaky_replace)
+    installer.install()
+    assert attempts["count"] == 3
+    assert target.read_bytes() == b"launcher-v2"
+    assert list(bin_dir.glob("*.tmp")) == []
+
+    # Persistent failure cleans up temporary file and leaves existing target intact.
+    (scripts / LAUNCHER).write_bytes(b"launcher-v3")
+
+    def always_locked(_src, _dst):
+        err = PermissionError(13, "Access is denied")
+        raise err
+
+    monkeypatch.setattr(installer.os, "replace", always_locked)
+    with pytest.raises(ClientError) as exc_info:
+        installer.install()
+    assert exc_info.value.error_code == "INSTALL_FAILED"
+    assert target.read_bytes() == b"launcher-v2"
+    assert list(bin_dir.glob("*.tmp")) == []
+
+

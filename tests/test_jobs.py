@@ -146,6 +146,21 @@ async def test_paged_running_job(project_env):
             {"job_id": "b" * 32, "offset": 1, "tail_lines": 5},
             "INVALID_ARGUMENT",
         ),
+        (
+            "ssh_job_status",
+            {"job_id": "b" * 32, "offset": 0, "tail_lines": 5},
+            "INVALID_ARGUMENT",
+        ),
+        (
+            "ssh_job_status",
+            {"job_id": "b" * 32, "length": 8000, "tail_lines": 5},
+            "INVALID_ARGUMENT",
+        ),
+        (
+            "ssh_job_status",
+            {"job_id": "b" * 32, "length": 500, "tail_lines": 5},
+            "INVALID_ARGUMENT",
+        ),
         ("ssh_job_kill", {"job_id": "b" * 31}, "INVALID_ARGUMENT"),
         ("ssh_job_start", {"command": "true", "cwd": ".."}, "PATH_OUTSIDE_ROOT"),
         ("ssh_job_list", {"max_results": 0}, "INVALID_ARGUMENT"),
@@ -288,6 +303,8 @@ async def test_job_status_tail_lines_validation_and_reconnect(remote, mock_files
         await project.ssh_job_status(job_id, offset=-1)
     with pytest.raises(GhosthandError, match="tail_lines cannot be combined"):
         await project.ssh_job_status(job_id, offset=5, tail_lines=2)
+    with pytest.raises(GhosthandError, match="tail_lines cannot be combined"):
+        await project.ssh_job_status(job_id, length=500, tail_lines=2)
     connect.assert_not_awaited()
 
     log_data = b"line 1\nline 2\nline 3\nline 4\n"

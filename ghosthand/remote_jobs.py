@@ -80,9 +80,10 @@ async def perform(
     if tail_lines is not None:
         if isinstance(tail_lines, bool) or tail_lines < 0:
             raise GhosthandError("INVALID_ARGUMENT", "Invalid log range")
-        if offset != 0:
+        if offset != 0 or length != OUTPUT_PAGE_CHARS:
             raise GhosthandError(
-                "INVALID_ARGUMENT", "tail_lines cannot be combined with offset"
+                "INVALID_ARGUMENT",
+                "tail_lines cannot be combined with offset or length",
             )
     if action == "start" and (not command.strip() or "\0" in command):
         raise GhosthandError("INVALID_ARGUMENT", "Provide a nonempty shell command")

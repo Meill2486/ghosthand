@@ -17,9 +17,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import IO, Any
 
+from ._version import __version__
+
 STATE_FILE = "daemon.json"
 LOCK_FILE = "daemon.lock"
+# Generous NDJSON line limit so whole-file writes fit in a single request.
+MAX_REQUEST_BYTES = 64 * 1024 * 1024
 _CONNECT_TIMEOUT = 2.0
+_RECV_POLL_TIMEOUT = 0.25
 _START_TIMEOUT = 15.0
 _DETACHED_PROCESS: int = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
 _CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -137,7 +142,7 @@ def read_state() -> dict[str, Any] | None:
     return None
 
 
-def _connect_running() -> tuple[socket.socket, str] | None:
+def _connect_running() -> tuple[socket.socket, str, str | None] | None:
     state = read_state()
     # Check the lock first so a stale port reused by another program never receives the token.
     if state is None or not daemon_running():
@@ -148,7 +153,9 @@ def _connect_running() -> tuple[socket.socket, str] | None:
         )
     except OSError:
         return None
-    return sock, state["token"]
+    raw_version = state.get("version")
+    daemon_version = raw_version if isinstance(raw_version, str) and raw_version else None
+    return sock, state["token"], daemon_version
 
 
 def _spawn() -> subprocess.Popen[bytes]:
@@ -209,7 +216,7 @@ def _spawn() -> subprocess.Popen[bytes]:
     )
 
 
-def _start_daemon() -> tuple[socket.socket, str]:
+def _start_daemon() -> tuple[socket.socket, str, str | None]:
     child: subprocess.Popen[bytes] | None = None
     deadline = time.monotonic() + _START_TIMEOUT
     while time.monotonic() < deadline:
@@ -243,56 +250,102 @@ def _exchange(
     message: dict[str, Any],
     *,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    daemon_version: str | None = None,
 ) -> Any:
     payload: dict[str, Any] = {**message, "token": token}
     if on_event is not None:
         payload["events"] = True
     with sock:
-        # No client read timeout: the daemon enforces exec timeouts and the sudo approval window.
+        data = json.dumps(payload, ensure_ascii=False)
+        encoded = data.encode("utf-8") + b"\n"
+        if len(encoded) > MAX_REQUEST_BYTES:
+            raise ClientError(
+                "INVALID_REQUEST",
+                f"Request exceeds maximum size ({MAX_REQUEST_BYTES} bytes)",
+            )
+        # Poll with a short socket timeout instead of blocking indefinitely so Windows CPython
+        # delivers Ctrl+C (KeyboardInterrupt) promptly and closes the socket to cancel remote work,
+        # while keeping no overall client read timeout (the daemon enforces exec/sudo timeouts).
         try:
-            sock.settimeout(None)
-            data = json.dumps(payload, ensure_ascii=False)
-            sock.sendall(data.encode("utf-8") + b"\n")
+            sock.settimeout(_RECV_POLL_TIMEOUT)
+            view = memoryview(encoded)
+            sent = 0
+            while sent < len(view):
+                try:
+                    written = sock.send(view[sent:])
+                except TimeoutError:
+                    continue
+                if written == 0:
+                    raise OSError("socket connection broken")
+                sent += written
         except OSError as exc:
             raise ClientError(
                 "DAEMON_CONNECTION_LOST",
                 "Lost connection to the daemon; check remote state before retrying",
             ) from exc
-        with sock.makefile("rb") as stream:
+
+        buf = bytearray()
+        while True:
+            scan_pos = 0
             while True:
+                nl = buf.find(b"\n", scan_pos)
+                if nl != -1:
+                    line = bytes(buf[: nl + 1])
+                    del buf[: nl + 1]
+                    break
+                scan_pos = len(buf)
                 try:
-                    line = stream.readline()
+                    chunk = sock.recv(65536)
+                except TimeoutError:
+                    continue
                 except OSError as exc:
                     raise ClientError(
                         "DAEMON_CONNECTION_LOST",
                         "Lost connection to the daemon; check remote state before retrying",
                     ) from exc
-                if not line:
+                if not chunk:
+                    if buf:
+                        line = bytes(buf)
+                        buf.clear()
+                        break
                     raise ClientError(
                         "DAEMON_CONNECTION_LOST",
                         "Lost connection to the daemon; check remote state before retrying",
                     )
-                try:
-                    response = json.loads(line)
-                except ValueError:
-                    response = None
-                if not isinstance(response, dict):
-                    raise ClientError(
-                        "DAEMON_ERROR", "Daemon returned an invalid response"
-                    )
-                if "ok" not in response and isinstance(response.get("event"), str):
-                    if on_event is not None:
-                        on_event(response)
-                    continue
-                break
+                buf.extend(chunk)
+            try:
+                response = json.loads(line)
+            except ValueError:
+                response = None
+            if not isinstance(response, dict):
+                raise ClientError(
+                    "DAEMON_ERROR", "Daemon returned an invalid response"
+                )
+            if "ok" not in response and isinstance(response.get("event"), str):
+                if on_event is not None:
+                    on_event(response)
+                continue
+            break
     if response.get("ok") is True:
         return response.get("result")
     error = response.get("error")
     error = error if isinstance(error, dict) else {}
     details = error.get("details")
+    error_code = str(error.get("error_code") or "DAEMON_ERROR")
+    error_message = str(error.get("message") or "Daemon request failed")
+    if (
+        error_code == "INVALID_ARGUMENT"
+        and ("Unknown action" in error_message or "Unknown parameters" in error_message)
+        and daemon_version
+        and daemon_version != __version__
+    ):
+        error_message = (
+            f"{error_message}; running daemon is v{daemon_version} while CLI is v{__version__}; "
+            "run 'ghosthand daemon stop' to restart it"
+        )
     raise ClientError(
-        str(error.get("error_code") or "DAEMON_ERROR"),
-        str(error.get("message") or "Daemon request failed"),
+        error_code,
+        error_message,
         details if isinstance(details, dict) else None,
     )
 
@@ -316,4 +369,7 @@ def request(
         if not start:
             raise ClientError("DAEMON_NOT_RUNNING", "Ghosthand daemon is not running")
         connected = _start_daemon()
-    return _exchange(*connected, message, on_event=on_event)
+    sock, token, daemon_version = connected
+    return _exchange(
+        sock, token, message, on_event=on_event, daemon_version=daemon_version
+    )

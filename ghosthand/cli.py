@@ -188,13 +188,20 @@ def _project_dir(args: argparse.Namespace) -> Path:
     return Path(getattr(args, "project_dir", ".")).resolve()
 
 
-def _call(args: argparse.Namespace, action: str, **params: Any) -> Any:
+def _call(
+    args: argparse.Namespace,
+    action: str,
+    *,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    **params: Any,
+) -> Any:
     # Omit unset options so the daemon applies the same defaults as the MCP tools.
-    return request(
-        action,
-        {name: value for name, value in params.items() if value is not None},
-        project_dir=_project_dir(args),
-    )
+    filtered = {name: value for name, value in params.items() if value is not None}
+    if on_event is not None:
+        return request(
+            action, filtered, project_dir=_project_dir(args), on_event=on_event
+        )
+    return request(action, filtered, project_dir=_project_dir(args))
 
 
 def _wants_json(args: argparse.Namespace) -> bool:
@@ -417,6 +424,11 @@ def _cmd_info(args: argparse.Namespace) -> int:
         if result.get("wsl_distro")
         else ""
     )
+    mode_part = (
+        f" mode={_sanitize_display(str(result['mode']))}"
+        if result.get("mode")
+        else ""
+    )
     raw_root = result.get("root") or "-"
     root = _sanitize_display(str(raw_root))
     configured = result.get("configured_root")
@@ -429,7 +441,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
     exists_part = ",exists=no" if result.get("root_exists") is False else ""
     sudo_flag = "on" if result.get("sudo_enabled") else "off"
     print(
-        f"target={target} transport={transport}{distro_part} root={root}{cfg_part} "
+        f"target={target} transport={transport}{distro_part}{mode_part} root={root}{cfg_part} "
         f"(writable={writable}{exists_part}) sudo={sudo_flag}"
     )
 
@@ -472,6 +484,48 @@ def _cmd_ls(args: argparse.Namespace) -> int:
         print(f"[truncated at {args.max_entries} entries; raise --max-entries]")
     if result.get("skipped_entries"):
         print(f"[skipped_entries={result['skipped_entries']}]")
+    return 0
+
+
+def _format_mtime(mtime: object) -> str:
+    if not isinstance(mtime, (int, float)) or isinstance(mtime, bool):
+        return "-"
+    if isinstance(mtime, int) or float(mtime).is_integer():
+        return str(int(mtime))
+    return f"{mtime:.3f}".rstrip("0").rstrip(".")
+
+
+def _cmd_stat(args: argparse.Namespace) -> int:
+    result = _call(
+        args,
+        "stat",
+        rel_path=args.path,
+        include_sha256=not args.no_sha256,
+    )
+    if _wants_json(args):
+        _print_json(result)
+        return 0
+    size_text = "-" if result.get("size") is None else str(result["size"])
+    mode_text = "-" if result.get("mode") is None else str(result["mode"])
+    uid_text = "-" if result.get("uid") is None else str(result["uid"])
+    gid_text = "-" if result.get("gid") is None else str(result["gid"])
+    mtime_text = _format_mtime(result.get("mtime"))
+    parts = [
+        f"path={_sanitize_display(str(result['path']))}",
+        f"type={_sanitize_display(str(result['type']))}",
+        f"size={size_text}",
+        f"mode={mode_text}",
+        f"uid={uid_text}",
+        f"gid={gid_text}",
+        f"mtime={mtime_text}",
+    ]
+    if result.get("sha256") is not None:
+        parts.append(f"sha256={_sanitize_display(str(result['sha256']))}")
+    if result.get("symlink_target") is not None:
+        parts.append(f"symlink_target={_sanitize_display(str(result['symlink_target']))}")
+    if result.get("target_type") is not None:
+        parts.append(f"target_type={_sanitize_display(str(result['target_type']))}")
+    print(" ".join(parts))
     return 0
 
 
@@ -996,6 +1050,93 @@ def _cmd_patch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_octal_mode(raw: str) -> int:
+    text = raw.strip()
+    if text.startswith(("0o", "0O")):
+        text = text[2:]
+    if not text or not all(ch in "01234567" for ch in text):
+        raise ClientError(
+            "INVALID_ARGUMENT",
+            f"Invalid octal mode {raw!r} (expected e.g. 0644 or 755)",
+        )
+    value = int(text, 8)
+    if not 0 <= value <= 0o7777:
+        raise ClientError(
+            "INVALID_ARGUMENT",
+            f"Mode {raw!r} is out of range (expected 0000..7777)",
+        )
+    return value
+
+
+def _transfer_event_handler(
+    args: argparse.Namespace,
+) -> Callable[[dict[str, Any]], None] | None:
+    if _wants_json(args) or getattr(args, "no_progress", False):
+        return None
+    force_show = bool(getattr(args, "progress", False))
+
+    def _on_event(event: dict[str, Any]) -> None:
+        if event.get("event") != "transfer_progress":
+            return
+        op = str(event.get("op") or "transfer")
+        transferred = event.get("bytes_transferred")
+        if not isinstance(transferred, int) or isinstance(transferred, bool):
+            return
+        raw_total = event.get("total_bytes")
+        total = (
+            raw_total
+            if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+            else None
+        )
+        raw_elapsed = event.get("elapsed_ms")
+        elapsed_ms = (
+            raw_elapsed
+            if isinstance(raw_elapsed, (int, float))
+            and not isinstance(raw_elapsed, bool)
+            else 0
+        )
+        if (
+            not force_show
+            and elapsed_ms < 2000
+            and (total is None or total < 5 * 1024 * 1024)
+        ):
+            return
+        mib = 1024 * 1024
+        if total is not None and total > 0:
+            pct = min(100, round(transferred * 100 / total))
+            size_part = f"{transferred / mib:.1f}/{total / mib:.1f} MiB ({pct}%)"
+        else:
+            size_part = f"{transferred / mib:.1f} MiB"
+        speed_part = ""
+        if elapsed_ms > 0 and transferred > 0:
+            rate = (transferred / mib) / (elapsed_ms / 1000)
+            speed_part = f" {rate:.1f} MiB/s"
+        if op == "sync":
+            files_done = event.get("files_done")
+            files_total = event.get("files_total")
+            files_part = (
+                f"{files_done}/{files_total} files, "
+                if isinstance(files_done, int)
+                and not isinstance(files_done, bool)
+                and isinstance(files_total, int)
+                and not isinstance(files_total, bool)
+                else ""
+            )
+            print(
+                f"[ghosthand] sync: {files_part}{size_part}{speed_part}",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                f"[ghosthand] {op}: {size_part}{speed_part}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    return _on_event
+
+
 def _cmd_pull(args: argparse.Namespace) -> int:
     if args.local_path is None:
         local_path = str(Path.cwd().resolve())
@@ -1011,6 +1152,7 @@ def _cmd_pull(args: argparse.Namespace) -> int:
     result = _call(
         args,
         "pull",
+        on_event=_transfer_event_handler(args),
         rel_path=args.remote_path,
         local_path=local_path,
         force=args.force,
@@ -1028,14 +1170,17 @@ def _cmd_pull(args: argparse.Namespace) -> int:
 def _cmd_push(args: argparse.Namespace) -> int:
     if not args.local_path or "\0" in args.local_path:
         raise ClientError("INVALID_ARGUMENT", "local_path must not be empty")
+    mode = _parse_octal_mode(args.mode) if args.mode is not None else None
     local_path = str(Path(args.local_path).resolve())
     result = _call(
         args,
         "push",
+        on_event=_transfer_event_handler(args),
         local_path=local_path,
         rel_path=args.remote_path,
         expected_sha256=args.sha256,
         create_only=args.create_only,
+        mode=mode,
     )
     if _wants_json(args):
         _print_json(result)
@@ -1045,6 +1190,51 @@ def _cmd_push(args: argparse.Namespace) -> int:
             f"bytes_transferred={result['bytes_transferred']} sha256={result['sha256']} "
             f"atomic_method={result['atomic_method']}"
         )
+    return 0
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    if not args.local_dir or "\0" in args.local_dir:
+        raise ClientError("INVALID_ARGUMENT", "local_dir must not be empty")
+    mode = _parse_octal_mode(args.mode) if args.mode is not None else None
+    local_dir = str(Path(args.local_dir).resolve())
+    result = _call(
+        args,
+        "sync",
+        on_event=_transfer_event_handler(args),
+        local_dir=local_dir,
+        rel_path=args.remote_dir,
+        delete=args.delete,
+        dry_run=args.dry_run,
+        excludes=args.excludes,
+        chown=args.chown,
+        mode=mode,
+    )
+    if _wants_json(args):
+        _print_json(result)
+        return 0
+    prefix = "dry-run" if result.get("dry_run") else "ok"
+    created = result.get("created") or []
+    updated = result.get("updated") or []
+    deleted = result.get("deleted") or []
+    skipped = result.get("skipped_symlinks") or 0
+    skipped_part = f" skipped_symlinks={skipped}" if skipped else ""
+    print(
+        f"{prefix} path={_sanitize_display(str(result['path']))} created={len(created)} updated={len(updated)} "
+        f"deleted={len(deleted)} unchanged={result.get('unchanged_count', 0)}{skipped_part} "
+        f"bytes={_format_bytes(result.get('bytes_transferred'))} "
+        f"duration={_format_duration(result.get('duration_ms'))}"
+    )
+    changes = [
+        *(f"+ {_sanitize_display(str(p))}" for p in created),
+        *(f"~ {_sanitize_display(str(p))}" for p in updated),
+        *(f"- {_sanitize_display(str(p))}" for p in deleted),
+    ]
+    limit = 20
+    for line in changes[:limit]:
+        print(line)
+    if len(changes) > limit:
+        print(f"[... {len(changes) - limit} more changes]")
     return 0
 
 
@@ -1757,6 +1947,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum entries to return, 1-500 (default: 100)",
     )
 
+    sub = add(
+        commands,
+        "stat",
+        "Show metadata (and optional SHA-256) for a remote path",
+        _cmd_stat,
+    )
+    sub.add_argument(
+        "path",
+        help="remote path: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config",
+    )
+    sub.add_argument(
+        "--no-sha256",
+        action="store_true",
+        help="skip computing SHA-256 for regular files",
+    )
+
     sub = add(commands, "search", "Search text with rg / git grep", _cmd_search)
     sub.add_argument(
         "-e",
@@ -1958,6 +2164,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="overwrite an existing local destination file",
     )
+    pull_progress = sub.add_mutually_exclusive_group()
+    pull_progress.add_argument(
+        "--progress",
+        action="store_true",
+        help="always print periodic progress heartbeats to stderr (text mode)",
+    )
+    pull_progress.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="suppress progress heartbeats on stderr",
+    )
 
     sub = add(
         commands,
@@ -1974,6 +2191,83 @@ def build_parser() -> argparse.ArgumentParser:
     push_guard.add_argument("--sha256", help="expected current sha256 (optimistic lock)")
     push_guard.add_argument(
         "--create-only", action="store_true", help="fail if the file exists"
+    )
+    push_guard.add_argument(
+        "--force",
+        "--overwrite",
+        dest="force",
+        action="store_true",
+        help="explicitly overwrite an existing remote regular file (default behavior; mutually exclusive with --sha256 and --create-only)",
+    )
+    sub.add_argument(
+        "--mode",
+        metavar="OCTAL",
+        default=None,
+        help="explicit remote file permissions in octal, e.g. 0644 or 755",
+    )
+    push_progress = sub.add_mutually_exclusive_group()
+    push_progress.add_argument(
+        "--progress",
+        action="store_true",
+        help="always print periodic progress heartbeats to stderr (text mode)",
+    )
+    push_progress.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="suppress progress heartbeats on stderr",
+    )
+
+    sub = add(
+        commands,
+        "sync",
+        "Incrementally sync a local directory to a remote directory",
+        _cmd_sync,
+    )
+    sub.add_argument("local_dir", help="local source directory path")
+    sub.add_argument(
+        "remote_dir",
+        help="remote destination directory: relative to REMOTE_PROJECT_ROOT or an absolute POSIX path unless restricted by config",
+    )
+    sub.add_argument(
+        "--delete",
+        action="store_true",
+        help="delete remote files not present locally (excluded patterns are preserved)",
+    )
+    sub.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview planned changes without modifying remote files",
+    )
+    sub.add_argument(
+        "--exclude",
+        dest="excludes",
+        action="append",
+        metavar="GLOB",
+        default=None,
+        help="exclude files/directories matching GLOB (repeatable, e.g. '*.map', 'node_modules')",
+    )
+    sub.add_argument(
+        "--chown",
+        metavar="OWNER",
+        default=None,
+        help="change ownership of synced files/directories (USER, USER:GROUP, USER:, or :GROUP; never follows symlinks)",
+    )
+    sub.add_argument(
+        "--mode",
+        metavar="OCTAL",
+        default=None,
+        help="explicit remote permissions in octal for uploaded files, e.g. 0644 or 755",
+    )
+    sync_progress = sub.add_mutually_exclusive_group()
+    sync_progress.add_argument(
+        "--progress",
+        action="store_true",
+        help="always print periodic progress heartbeats to stderr (text mode)",
+    )
+    sync_progress.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="suppress progress heartbeats on stderr",
     )
 
     sub = add(commands, "exec", "Run a non-interactive shell command", _cmd_exec)

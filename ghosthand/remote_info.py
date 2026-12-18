@@ -170,6 +170,7 @@ async def gather_info(
         result: dict[str, Any] = {
             **details,
             "transport": "wsl" if settings.is_wsl else "ssh",
+            "mode": settings.mode,
             "configured_root": str(settings.root),
             "root": str(root),
             "root_exists": parsed.get("root_exists") == "1",

@@ -8,6 +8,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 from dotenv import dotenv_values
 
@@ -73,6 +74,7 @@ class Settings:
     restrict_to_root: bool = False
     wsl_distro: str | None = None
     wsl_user: str | None = None
+    mode: Literal["remote-workspace", "ops-target"] = "remote-workspace"
 
     @property
     def is_wsl(self) -> bool:
@@ -300,6 +302,18 @@ class Settings:
         compat_opt = parse_optional_bool("SSH_MCP_COMPAT_FULL_CONTENT")
         compat_full_content = True if compat_opt is None else compat_opt
 
+        raw_mode = get("GHOSTHAND_MODE").strip().lower()
+        mode: Literal["remote-workspace", "ops-target"]
+        if not raw_mode or raw_mode == "remote-workspace":
+            mode = "remote-workspace"
+        elif raw_mode == "ops-target":
+            mode = "ops-target"
+        else:
+            raise GhosthandError(
+                "CONFIG_INVALID",
+                "GHOSTHAND_MODE must be 'remote-workspace' or 'ops-target'",
+            )
+
         if wsl_distro:
             return cls(
                 host="",
@@ -316,6 +330,7 @@ class Settings:
                 restrict_to_root=restrict_to_root,
                 wsl_distro=wsl_distro,
                 wsl_user=wsl_user or None,
+                mode=mode,
             )
 
         port = get_int("SSH_PORT", 22)
@@ -363,4 +378,5 @@ class Settings:
             output_limit=output_limit,
             target_name=target_name,
             compat_full_content=compat_full_content,
+            mode=mode,
         )

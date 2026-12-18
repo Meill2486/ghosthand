@@ -62,11 +62,16 @@ def _summarize_result(name: str, payload: dict[str, Any]) -> str:
         sudo_state = "on" if payload.get("sudo_enabled") else "off"
         target = _sanitize_display(str(payload["target"]))
         transport = _sanitize_display(str(payload["transport"]))
+        mode_part = (
+            f"mode={_sanitize_display(str(payload['mode']))} "
+            if payload.get("mode")
+            else ""
+        )
         root = _sanitize_display(str(payload["root"]))
         user = _sanitize_display(str(payload["user"]))
         os_text = _sanitize_display(str(payload["os"] or "-"))
         return (
-            f"target={target} transport={transport} "
+            f"target={target} transport={transport} {mode_part}"
             f"root={root} root_writable={payload['root_writable']} "
             f"user={user} uid={uid} "
             f"os={os_text} sudo={sudo_state}"
@@ -123,6 +128,21 @@ def _summarize_result(name: str, payload: dict[str, Any]) -> str:
             f"entries={len(payload['entries'])} truncated={payload['truncated']} "
             f"skipped_entries={payload['skipped_entries']}"
         )
+    if name == "ssh_stat":
+        parts = [
+            f"target={_sanitize_display(str(payload['target']))}",
+            f"path={_sanitize_display(str(payload['path']))}",
+            f"type={_sanitize_display(str(payload['type']))}",
+            f"size={payload['size']}",
+            f"mode={payload['mode']}",
+        ]
+        if payload.get("sha256") is not None:
+            parts.append(f"sha256={_sanitize_display(str(payload['sha256']))}")
+        if payload.get("symlink_target") is not None:
+            parts.append(
+                f"symlink_target={_sanitize_display(str(payload['symlink_target']))}"
+            )
+        return " ".join(parts)
     if name == "ssh_search":
         return (
             f"target={payload['target']} path={payload['path']} "
@@ -175,6 +195,34 @@ class GhosthandMCP(FastMCP):
                 raise ValidationError.from_exception_data(
                     name, [{"type": "list_type", "loc": ("paths",), "input": None}]
                 )
+            if name == "ssh_sudo_exec" and isinstance(arguments.get("argv"), str):
+                raise ValidationError.from_exception_data(
+                    name, [{"type": "list_type", "loc": ("argv",), "input": None}]
+                )
+            if (
+                name == "ssh_job_status"
+                and arguments.get("tail_lines") is not None
+                and (
+                    arguments.get("offset") is not None
+                    or arguments.get("length") is not None
+                )
+            ):
+                job_id = arguments.get("job_id")
+                details = self.project._request_details(
+                    "job_id",
+                    job_id if isinstance(job_id, str) else None,
+                    load=True,
+                )
+                details["fields"] = [
+                    field
+                    for field in ("offset", "length", "tail_lines")
+                    if arguments.get(field) is not None
+                ]
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    "tail_lines cannot be combined with offset or length",
+                    **details,
+                )
             if name == "ssh_exec" and isinstance(
                 arguments.get("max_output_chars"), str
             ):
@@ -186,6 +234,11 @@ class GhosthandMCP(FastMCP):
                 raise ValidationError.from_exception_data(
                     name,
                     [{"type": "bool_type", "loc": ("merge_stderr",), "input": None}],
+                )
+            if name == "ssh_stat" and isinstance(arguments.get("include_sha256"), str):
+                raise ValidationError.from_exception_data(
+                    name,
+                    [{"type": "bool_type", "loc": ("include_sha256",), "input": None}],
                 )
             if name == "ssh_read_files":
                 if isinstance(arguments.get("files"), str):
@@ -251,6 +304,7 @@ class GhosthandMCP(FastMCP):
                     "ssh_output": ("output_id", "output_id", None),
                     "ssh_search": ("path", "sub_path", "."),
                     "ssh_ls": ("path", "rel_path", "."),
+                    "ssh_stat": ("path", "rel_path", None),
                     "ssh_read_files": ("path", "files", None),
                 }.get(name, ("path", "rel_path", None))
                 if name == "ssh_read_files":
@@ -360,6 +414,7 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
         target.ssh_job_prune,
         target.ssh_search,
         target.ssh_ls,
+        target.ssh_stat,
         target.ssh_read_file,
         target.ssh_read_files,
         target.ssh_write_file,

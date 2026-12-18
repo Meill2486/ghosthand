@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import shlex
 from contextlib import suppress
@@ -26,6 +27,8 @@ from .remote_files import (
 )
 
 _SEARCH_BACKEND_UNAVAILABLE = 69  # EX_UNAVAILABLE
+_CANCEL_GROUP_TIMEOUT = 8.0
+logger = logging.getLogger("ghosthand")
 _MAX_MATCH_TEXT = 500
 _TRUNCATED_PREFIX = "...[truncated] "
 _TRUNCATED_SUFFIX = " ...[truncated]"
@@ -86,29 +89,24 @@ _SEARCH_AWK_SINGLE_FILE = shlex.quote(
     "END { print found, (seen ? rc : 2) }"
 )
 # Exit codes: 0 = group gone, 1 = still live after SIGTERM+SIGKILL, 2 = ps/probe failed.
-_CANCEL_GROUP = """
-group=$1
-active() {
-    listing=$(ps -eo pgid=,stat=) || return 2
-    printf '%s\\n' "$listing" | awk -v group="$group" \
-        '$1 == group && $2 !~ /^Z/ { live = 1 } END { exit !live }'
-}
-wait_group() {
-    for delay in 1 2 3 4 5; do
-        active
-        case $? in 0) ;; 1) exit 0;; *) exit 2;; esac
-        sleep 0.1
-    done
-}
-active
-case $? in 0) ;; 1) exit 0;; *) exit 2;; esac
-kill -TERM "-$group" 2>/dev/null
-wait_group
-kill -KILL "-$group" 2>/dev/null
-wait_group
-active
-case $? in 1) exit 0;; 0) exit 1;; *) exit 2;; esac
-"""
+# Single-line without '!' or newlines so shlex.quote stays safe across sh/bash/zsh/fish/csh/tcsh login shells.
+_CANCEL_GROUP = (
+    'group=$1; '
+    'active() { '
+    'listing=$(ps -eo pgid=,stat=) || return 2; '
+    'printf "%s\\n" "$listing" | awk -v group="$group" '
+    '"\\$2 ~ /^Z/ { next } \\$1 == group { live = 1 } END { exit (live ? 0 : 1) }"; '
+    '}; '
+    'wait_group() { '
+    'for delay in 1 2 3 4 5; do '
+    'active; case $? in 0) ;; 1) exit 0;; *) exit 2;; esac; sleep 0.1; '
+    'done; '
+    '}; '
+    'active; case $? in 0) ;; 1) exit 0;; *) exit 2;; esac; '
+    'kill -TERM "-$group" 2>/dev/null; wait_group; '
+    'kill -KILL "-$group" 2>/dev/null; wait_group; '
+    'active; case $? in 1) exit 0;; 0) exit 1;; *) exit 2;; esac'
+)
 
 
 def _resolve_output_limit(output_limit: int, max_output_chars: int | None) -> int:
@@ -186,22 +184,14 @@ async def run_command(
                 f"{shell_exec}"
             )
         # setsid --wait keeps the session leader alive so PGID stays pinned until the command exits.
+        # Run the outer launcher through explicit /bin/sh so non-POSIX login shells (fish/csh/tcsh)
+        # never parse the cd/setsid/test prelude.
         q_cwd = shlex.quote(str(cwd))
-        if search:
-            # Run the outer search launcher through explicit /bin/sh so non-POSIX login shells
-            # (csh/tcsh/fish) never parse the cd/setsid/test prelude.
-            search_prelude = (
-                f'cd -P {q_cwd} && [ "$PWD" = {q_cwd} ] || exit 125; '
-                f'exec setsid --wait /bin/sh -c {shlex.quote(wrapper)} sh "$1"'
-            )
-            launch_cmd = (
-                f"/bin/sh -c {shlex.quote(search_prelude)} sh {shlex.quote(command)}"
-            )
-        else:
-            launch_cmd = (
-                f'cd -P {q_cwd} && [ "$PWD" = {q_cwd} ] || exit 125; '
-                f"exec setsid --wait sh -c {shlex.quote(wrapper)} sh {shlex.quote(command)}"
-            )
+        prelude = (
+            f'cd -P {q_cwd} && [ "$PWD" = {q_cwd} ] || exit 125; '
+            f'exec setsid --wait /bin/sh -c {shlex.quote(wrapper)} sh "$1"'
+        )
+        launch_cmd = f"/bin/sh -c {shlex.quote(prelude)} sh {shlex.quote(command)}"
         process = await connection.create_process(
             launch_cmd,
             request_pty=False,
@@ -230,11 +220,16 @@ async def run_command(
         return await collect_streams(process, stdout, stderr, stdin_data=stdin)
 
     async def cancel_group() -> str:
-        # Use clean_path on WSL so ps/awk/kill resolve to Linux binaries instead of Windows tools.
+        # Use clean_path on WSL so ps/awk/kill resolve to Linux binaries instead of Windows tools;
+        # invoke /bin/sh explicitly with PATH inside the script so non-POSIX login shells (csh/tcsh/fish) work.
         clean_path = getattr(connection, "clean_path", None)
-        path_prefix = f"PATH={shlex.quote(clean_path)} " if clean_path else ""
+        script = (
+            f"PATH={shlex.quote(clean_path)}; export PATH; {_CANCEL_GROUP}"
+            if clean_path
+            else _CANCEL_GROUP
+        )
         control = await connection.create_process(
-            f"{path_prefix}sh -c {shlex.quote(_CANCEL_GROUP)} sh {group}",
+            f"/bin/sh -c {shlex.quote(script)} sh {group}",
             request_pty=False,
         )
         try:
@@ -255,20 +250,30 @@ async def run_command(
     async with project._exec_slots:
         started = monotonic()
         timed_out = False
+        interrupted = False
         try:
             exit_code = await asyncio.wait_for(run(), timeout)
             state = "exited" if exit_code is not None else "unknown"
         except BaseException as exc:
+            interrupted = True
             state = "unknown"
             # Kill the Linux process group BEFORE closing wsl.exe in finally; killing wsl.exe alone orphans Linux children.
             if group is not None:
-                with (
-                    anyio.move_on_after(3, shield=True),
-                    suppress(
-                        asyncssh.Error, asyncio.TimeoutError, OSError, GhosthandError
-                    ),
-                ):
-                    state = await cancel_group()
+                with anyio.move_on_after(_CANCEL_GROUP_TIMEOUT, shield=True) as scope:
+                    try:
+                        state = await cancel_group()
+                    except (
+                        asyncssh.Error,
+                        asyncio.TimeoutError,
+                        OSError,
+                        GhosthandError,
+                    ) as cancel_exc:
+                        logger.warning(
+                            "Failed to cancel remote process group (%s)",
+                            type(cancel_exc).__name__,
+                        )
+                if scope.cancelled_caught:
+                    logger.warning("Timed out waiting to cancel remote process group")
             if not isinstance(exc, asyncio.TimeoutError):
                 raise
             # Re-raise external cancellation if it arrived while cancel_group was shielded.
@@ -281,6 +286,11 @@ async def run_command(
                     # Release the wrapper's blocking read if startup failed before sending 'start'.
                     with suppress(Exception):
                         process.stdin.write_eof()
+                if interrupted:
+                    terminate = getattr(process, "terminate", None)
+                    if callable(terminate):
+                        with suppress(Exception):
+                            terminate()
                 process.close()
                 # Reap WSL subprocesses under a shielded timeout; AsyncSSH processes only need close().
                 aclose = getattr(process, "aclose", None)

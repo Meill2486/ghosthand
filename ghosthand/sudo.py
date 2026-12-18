@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
-import inspect
 import json
 import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -22,24 +19,16 @@ import anyio
 from . import sudo_prompt
 from .backend import ProjectContext
 from .errors import RECONNECT_ERRORS, GhosthandError
+from .events import (
+    _EVENT_SINK,  # noqa: F401
+    EventCallback,
+    emit_event,
+    event_sink,  # noqa: F401
+    get_event_sink,
+)
 from .exec_output import TerminalOutputBuffer, collect_streams
 from .remote_exec import with_exec_details
 from .remote_files import parse_write_path, resolve_cwd_path
-
-EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
-_EVENT_SINK: contextvars.ContextVar[EventCallback | None] = contextvars.ContextVar(
-    "ghosthand_sudo_event_sink", default=None
-)
-
-
-@contextmanager
-def event_sink(callback: EventCallback | None) -> Iterator[None]:
-    """Bind a per-task event callback for sudo lifecycle notices."""
-    token = _EVENT_SINK.set(callback)
-    try:
-        yield
-    finally:
-        _EVENT_SINK.reset(token)
 
 
 async def _emit_event(
@@ -47,9 +36,7 @@ async def _emit_event(
 ) -> None:
     if callback is None:
         return
-    result = callback(payload)
-    if inspect.isawaitable(result):
-        await result
+    await emit_event(payload, callback=callback)
 
 
 async def _approve_sudo(review: dict[str, Any]) -> bytes:
@@ -118,7 +105,7 @@ async def execute(
     *,
     on_event: EventCallback | None = None,
 ) -> dict[str, Any]:
-    callback = _EVENT_SINK.get() if on_event is None else on_event
+    callback = get_event_sink() if on_event is None else on_event
     details["process_state"] = "not_started"
     if not project.sudo_enabled:
         raise GhosthandError("SUDO_DISABLED", "Desktop sudo approval is disabled")
@@ -187,6 +174,7 @@ async def execute(
         process = None
         started = monotonic()
         timed_out = False
+        should_terminate = False
         code: int | None = None
         try:
             await _emit_event(callback, {"event": "sudo_approved"})
@@ -281,6 +269,10 @@ async def execute(
                     stderr.append("", final=True)
             except asyncio.TimeoutError:
                 timed_out, code = True, None
+                should_terminate = True
+            except asyncio.CancelledError:
+                should_terminate = True
+                raise
             except RECONNECT_ERRORS:
                 # Attach already-collected output before propagating so callers can inspect partial state.
                 details.update(
@@ -295,6 +287,11 @@ async def execute(
             # Drop password reference on every exit path and reap WSL subprocesses under a shielded timeout.
             password = b""
             if process is not None:
+                if should_terminate:
+                    terminate = getattr(process, "terminate", None)
+                    if callable(terminate):
+                        with suppress(Exception):
+                            terminate()
                 process.close()
                 aclose = getattr(process, "aclose", None)
                 if aclose is not None:

@@ -52,6 +52,7 @@ _GIT_NETWORK_TIMEOUT = 60.0
 _SMOKE_TIMEOUT = 10.0
 _LOCK_WAIT_TIMEOUT = 5.0
 _LOCK_POLL_INTERVAL = 0.05
+_GIT_SOURCE_MODES = frozenset({"editable", "source_uninstalled"})
 
 
 @dataclass(frozen=True)
@@ -247,19 +248,27 @@ def detect_installation() -> InstallInfo:
     ):
         local_path = _file_url_to_path(direct_url["url"])
         resolved_local = local_path.resolve() if local_path is not None else None
-        commit = read_git_commit(resolved_local) if resolved_local is not None else None
         dir_info = direct_url.get("dir_info")
         is_editable = isinstance(dir_info, dict) and dir_info.get("editable") is True
-        if not in_venv or externally_managed:
-            return InstallInfo("system", installed_version, installer, resolved_local, commit)
-        if (
+        live_checkout = (
             is_editable
             and resolved_local is not None
             and _is_subpath(pkg_dir, resolved_local)
+        )
+        commit = (
+            read_git_commit(resolved_local)
+            if live_checkout and resolved_local is not None
+            else None
+        )
+        if not in_venv or externally_managed:
+            return InstallInfo("system", installed_version, installer, resolved_local, commit)
+        if (
+            live_checkout
+            and resolved_local is not None
             and resolve_git_dir(resolved_local) is not None
         ):
             return InstallInfo("editable", installed_version, installer, resolved_local, commit)
-        return InstallInfo("local_non_git", installed_version, installer, resolved_local, commit)
+        return InstallInfo("local_non_git", installed_version, installer, resolved_local, None)
 
     if not in_venv or externally_managed:
         return InstallInfo("system", installed_version, installer, None, None)
@@ -312,14 +321,21 @@ def _launcher_path() -> str | None:
 
 
 def daemon_mismatch(
-    status: dict[str, Any], code_version: str, git_commit: str | None
+    status: dict[str, Any],
+    code_version: str,
+    git_commit: str | None,
+    *,
+    install_mode: str | None = None,
 ) -> bool:
     has_version = isinstance(status.get("version"), str)
-    daemon_ver = status.get("version") if has_version else None
+    if not has_version or status.get("version") != code_version:
+        return True
+    if install_mode is not None and install_mode not in _GIT_SOURCE_MODES:
+        return False
     daemon_commit = (
         status.get("git_commit") if isinstance(status.get("git_commit"), str) else None
     )
-    return (not has_version) or ((daemon_ver, daemon_commit) != (code_version, git_commit))
+    return daemon_commit != git_commit
 
 
 def version_info() -> dict[str, Any]:
@@ -345,7 +361,12 @@ def version_info() -> dict[str, Any]:
             "pid": status.get("pid"),
             "version": daemon_ver,
             "git_commit": daemon_commit,
-            "mismatch": daemon_mismatch(status, __version__, info.git_commit),
+            "mismatch": daemon_mismatch(
+                status,
+                __version__,
+                info.git_commit,
+                install_mode=info.install_mode,
+            ),
         }
     return {
         "name": "ghosthand",

@@ -56,20 +56,23 @@ ghosthand skill status                         # check installation & sync state
 
 ### 2. Initialize a Project Folder
 
-Built-in templates (`ghosthand/templates/ssh/` and `ghosthand/templates/wsl/`) generate `.ghosthand.env`, `AGENTS.md`, and a minimal `.gitignore` (if absent) without overwriting existing target files unless `--force` is passed. Use `--no-agents` to skip `AGENTS.md`, or `--env-only` to generate only `.ghosthand.env` without `AGENTS.md` or a new `.gitignore` (an existing `.gitignore` is still checked read-only unless `--no-gitignore` is also set):
+Built-in templates (`ghosthand/templates/ssh/` and `ghosthand/templates/wsl/`) generate `.ghosthand.env`, `AGENTS.md`, and a minimal `.gitignore` (if absent) without overwriting existing target files unless `--force` is passed. Pass `--workspace-mode ops-target` when the local folder itself is the source repository and the remote host/WSL is used only for deployment and operations (sets `GHOSTHAND_MODE=ops-target` and generates an ops-target `AGENTS.md` instead of the default `remote-workspace` guidance). Use `--no-agents` to skip `AGENTS.md`, or `--env-only` to generate only `.ghosthand.env` without `AGENTS.md` or a new `.gitignore` (an existing `.gitignore` is still checked read-only unless `--no-gitignore` is also set):
 
 ```powershell
-# SSH direct connection
+# SSH direct connection (default remote-workspace mode)
 ghosthand init ssh D:\work\my-app --host dev.example.com --user developer --root /srv/my-app
 
 # SSH alias / ProxyJump mode (from ~/.ssh/config)
 ghosthand init ssh D:\work\my-app --alias app --root /srv/my-app
 
+# Local source repo + remote deployment/ops target (writes GHOSTHAND_MODE=ops-target)
+ghosthand init ssh D:\work\local-repo --host prod.example.com --user deploy --root /srv/app --workspace-mode ops-target
+
 # Local Windows WSL mode (defaults to WSL_DISTRO=*)
 ghosthand init wsl D:\work\my-wsl-app --distro Ubuntu-22.04 --user developer --root /home/developer/my-wsl-app
 
 # Existing repo: write only .ghosthand.env (leave AGENTS.md untouched and do not create .gitignore)
-ghosthand init ssh D:\work\existing-repo --host dev.example.com --root /srv/app --env-only
+ghosthand init ssh D:\work\existing-repo --host dev.example.com --root /srv/app --workspace-mode ops-target --env-only
 ```
 
 ### 3. Configure `.ghosthand.env`
@@ -83,6 +86,7 @@ SSH_HOST=dev.example.com
 SSH_USER=developer
 REMOTE_PROJECT_ROOT=/srv/project
 SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
+# GHOSTHAND_MODE=remote-workspace   # or ops-target when developing locally and deploying remotely
 ```
 
 SSH alias / ProxyJump: replace `SSH_HOST` with `SSH_HOST_ALIAS=app` to read host settings from `~/.ssh/config`. Verify and add host keys for every hop and target into `SSH_KNOWN_HOSTS`:
@@ -111,9 +115,10 @@ For path confinement (`SSH_RESTRICT_TO_ROOT`, `SSH_READONLY_ROOTS`, `SSH_WRITABL
 
 ## Daily Use & Maintenance
 
-Once the Skill is installed and a project folder contains `.ghosthand.env`, AI agents operate the remote workspace automatically using `ghosthand` (`info`, `ls`, `search`, `read`, `patch`, `write`, `pull`, `push`, `exec`, `output`, `job`, `sudo`). The managed Skill bundle pairs a concise quick-reference ([SKILL.md](ghosthand/templates/skill/SKILL.md)) with an on-demand detailed reference ([REFERENCE.md](ghosthand/templates/skill/REFERENCE.md)); you can also run `ghosthand <command> --help`.
+Once the Skill is installed and a project folder contains `.ghosthand.env`, AI agents operate the remote workspace or deployment target automatically using `ghosthand` (`info`, `stat`, `ls`, `search`, `read`, `patch`, `write`, `pull`, `push`, `sync`, `exec`, `output`, `job`, `sudo`). The managed Skill bundle pairs a concise quick-reference ([SKILL.md](ghosthand/templates/skill/SKILL.md)) with an on-demand detailed reference ([REFERENCE.md](ghosthand/templates/skill/REFERENCE.md)); you can also run `ghosthand <command> --help`.
 
-- `ghosthand info` / `ssh_info`: single read-only round-trip overview of the remote target, transport (`ssh`/`wsl`), resolved `root`, writability, path policy, `sudo_enabled`, `output_limit` (default `SSH_MAX_OUTPUT_CHARS=12000`), host/user/OS/kernel/shell, and installed tools (`rg`, `git`, `python3`, `sudo`), plus `wsl_distro` in WSL mode.
+- `ghosthand info` / `ssh_info`: single read-only round-trip overview of the remote target, transport (`ssh`/`wsl`), workflow `mode` (`remote-workspace` or `ops-target`), resolved `root`, writability, path policy, `sudo_enabled`, `output_limit` (default `SSH_MAX_OUTPUT_CHARS=12000`), host/user/OS/kernel/shell, and installed tools (`rg`, `git`, `python3`, `sudo`), plus `wsl_distro` in WSL mode.
+- `ghosthand stat <path> [--no-sha256]` (`ssh_stat`) & transfers (`pull`, `push`, `sync`): `stat` probes remote path existence, type, size, permissions, mtime, and optional `sha256` without reading file content into the output budget. New remote files created by `write`, `push`, or `sync` default to `0644` permissions (`sync` preserves local executable bits as `0755`, and overwriting existing files preserves original permissions and ownership; `push`/`sync` also accept `--mode 0644`). `push` supports `--sha256`, `--create-only`, or `--force`/`--overwrite`; `ghosthand sync <local_dir> <remote_dir> [--delete] [--dry-run] [--exclude GLOB]... [--chown USER:GROUP] [--mode 0644]` incrementally synchronizes directories; and large `pull`/`push`/`sync` transfers emit throttled progress heartbeats to `stderr` by default (`--no-progress` and `--json` stay silent).
 - `ghosthand read <path...>` (`ssh_read_file` / `ssh_read_files`): supports multi-path batch reads (`ghosthand read a.py b.py [--max-chars N]` / `ssh_read_files`) returning multiple file slices and each file's full `sha256` under a shared character budget (default `12000`, isolating per-file errors without aborting the batch), as well as `--tail-lines N` / `--tail-bytes N` offset-based tail reads (up to 4 MiB scan/bytes) bypassing the 32 MiB full-read limit and prioritizing the newest trailing content when capped.
 - `ghosthand search` / `ssh_search`: supports multiple positional paths (`ghosthand search "pattern" src app.py`; `paths` list on MCP/Daemon, mutually exclusive with non-default `sub_path`), `-e`/`--pattern` (or `--`) for leading-dash patterns, and automatic capability probing for legacy `rg` / `git grep` without extra SSH round-trips.
 - `ghosthand exec` / `ssh_exec` stdin, LF fidelity & tiered PowerShell passing: pass independent UTF-8 stdin data via `--input`, `--input-b64`, `--input-stdin`, `--input-stdin-b64`, or `--input-file` (`stdin` on `ssh_exec`), keeping `--stdin` / `--stdin-b64` strictly for the shell command. On Windows, the CLI preserves raw remote LF on `stdout`/`stderr` (no `\r\n` translation or `\r\r\n` doubling). Pure ASCII commands (including `$`, `{{...}}`, mixed quotes, `awk`/`jq`, or pipes `|`) and PowerShell 7 (`pwsh`, UTF-8 without BOM by default) can pipe here-strings directly to `--stdin` without Base64 (the CLI strips UTF-8 BOM and normalizes command CRLF to LF); reserve `--stdin-b64` / `--command-b64` or `--from-file` / `--input-file` for Windows PowerShell 5.1 (`powershell.exe`) non-ASCII text or exact-byte payloads (`write`, `exec --input-*`). Truncated `exec` output prepends `[truncated ... output_id=...]` before `stdout`, and `output` / `job status` prepend `# ...` pagination headers before content so outer terminal tail truncation never loses `output_id`, `next_offset`, or `state`.

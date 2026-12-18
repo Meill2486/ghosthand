@@ -188,6 +188,7 @@ class WSLFileAttrs:
     permissions: int | None = None
     uid: int | None = None
     gid: int | None = None
+    mtime: float | int | None = None
 
 
 def _attrs(meta: dict[str, Any]) -> WSLFileAttrs:
@@ -197,6 +198,7 @@ def _attrs(meta: dict[str, Any]) -> WSLFileAttrs:
         permissions=meta.get("permissions"),
         uid=meta.get("uid"),
         gid=meta.get("gid"),
+        mtime=meta.get("mtime"),
     )
 
 
@@ -509,8 +511,15 @@ class WSLFileClient:
         reply, _ = await self._rpc({"op": "lstat", "path": path})
         return _attrs(reply)
 
+    async def readlink(self, path: str) -> str:
+        reply, _ = await self._rpc({"op": "readlink", "path": path})
+        return str(reply["target"])
+
     async def mkdir(self, path: str) -> None:
         await self._rpc({"op": "mkdir", "path": path})
+
+    async def rmdir(self, path: str) -> None:
+        await self._rpc({"op": "rmdir", "path": path})
 
     def scandir(
         self, path: bytes, max_entries: int | None = None

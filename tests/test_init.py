@@ -10,7 +10,9 @@ from ghosthand.settings import Settings
 
 
 @pytest.mark.parametrize("mode", ["ssh", "wsl"])
-@pytest.mark.parametrize("filename", [".ghosthand.env.example", "AGENTS.md"])
+@pytest.mark.parametrize(
+    "filename", [".ghosthand.env.example", "AGENTS.md", "AGENTS.ops-target.md"]
+)
 def test_templates_readable_via_importlib_resources(mode, filename):
     resource = resources.files("ghosthand").joinpath("templates", mode, filename)
     assert resource.is_file()
@@ -378,10 +380,22 @@ def test_slim_agents_templates_point_to_cli_and_skill(mode):
     assert len(text.splitlines()) <= 20
 
     env_example = read_template(mode, ".ghosthand.env.example")
-    for key in ("SSH_RESTRICT_TO_ROOT", "SSH_READONLY_ROOTS", "SSH_WRITABLE_ROOTS"):
+    for key in (
+        "GHOSTHAND_MODE",
+        "SSH_RESTRICT_TO_ROOT",
+        "SSH_READONLY_ROOTS",
+        "SSH_WRITABLE_ROOTS",
+    ):
         assert f"# {key}=" in env_example
     assert "# SSH_MAX_OUTPUT_CHARS=12000" in env_example
     assert "20000" not in env_example
+
+    ops_text = read_template(mode, "AGENTS.ops-target.md")
+    assert "`ghosthand` CLI" in ops_text and "Skill" in ops_text
+    assert "GHOSTHAND_MODE=ops-target" in ops_text
+    assert "ghosthand sync" in ops_text and "ghosthand stat" in ops_text
+    assert "不要在本地查找或修改源码" not in ops_text
+    assert len(ops_text.splitlines()) <= 20
 
 
 def test_skip_existing_keeps_env_and_creates_missing_files(project_env, capsys):
@@ -770,5 +784,38 @@ def test_init_help_includes_new_options_and_updated_descriptions(capsys, mode):
     help_out = capsys.readouterr().out
     assert "--env-only" in help_out
     assert "--no-agents" in help_out
+    assert "--workspace-mode" in help_out
     assert "Overwrite existing .ghosthand.env and AGENTS.md" not in help_out
     assert "Keep existing .ghosthand.env, AGENTS.md" not in help_out
+
+
+@pytest.mark.parametrize("mode", ["ssh", "wsl"])
+def test_workspace_mode_remote_workspace_and_ops_target(project_env, capsys, mode):
+    default_dir = project_env / f"{mode}-ws-default"
+    assert main([mode, str(default_dir)]) == 0
+    default_env = (default_dir / ".ghosthand.env").read_text(encoding="utf-8")
+    assert "# GHOSTHAND_MODE=remote-workspace" in default_env
+    assert "\nGHOSTHAND_MODE=" not in default_env
+    assert Settings.from_env(default_dir).mode == "remote-workspace"
+    assert (default_dir / "AGENTS.md").read_text(encoding="utf-8") == read_template(
+        mode, "AGENTS.md"
+    )
+
+    ops_dir = project_env / f"{mode}-ws-ops"
+    assert main([mode, str(ops_dir), "--workspace-mode", "ops-target"]) == 0
+    ops_env = (ops_dir / ".ghosthand.env").read_text(encoding="utf-8")
+    assert "\nGHOSTHAND_MODE=ops-target\n" in ops_env
+    assert "# GHOSTHAND_MODE=remote-workspace" not in ops_env
+    assert Settings.from_env(ops_dir).mode == "ops-target"
+    ops_agents = (ops_dir / "AGENTS.md").read_text(encoding="utf-8")
+    assert ops_agents == read_template(mode, "AGENTS.ops-target.md")
+    assert "GHOSTHAND_MODE=ops-target" in ops_agents
+    assert "不要在本地查找或修改源码" not in ops_agents
+
+    capsys.readouterr()
+    bad_dir = project_env / f"{mode}-ws-bad"
+    assert main([mode, str(bad_dir), "--workspace-mode", "invalid"]) == 2
+    assert not bad_dir.exists()
+    with pytest.raises(ValueError, match="workspace-mode"):
+        init_project(mode, bad_dir, workspace_mode="invalid")  # pyright: ignore[reportArgumentType]
+    assert not bad_dir.exists()

@@ -142,6 +142,7 @@ async def test_ssh_info_restricted_policy_symlink_root_and_no_secret_leak(remote
 
     assert info["target"] == "developer@example.com:22"
     assert info["transport"] == "ssh"
+    assert info["mode"] == "remote-workspace"
     assert "wsl_distro" not in info
     assert info["configured_root"] == "/srv/current"
     assert info["root"] == "/srv/releases/v42"
@@ -235,6 +236,7 @@ async def test_wsl_info_root_user_missing_os_release_and_clean_path(monkeypatch)
     wsl_probe_proc.close.assert_called_once()
     wsl_probe_proc.aclose.assert_awaited_once()
     assert info["transport"] == "wsl"
+    assert info["mode"] == "remote-workspace"
     assert info["wsl_distro"] == "Alpine"
     assert info["target"] == "wsl:root@Alpine"
     assert info["user"] == "root"
@@ -396,6 +398,11 @@ def test_cli_info_text_and_json_output(monkeypatch, capsys, tmp_path):
     assert cli.main(["info", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == sample
 
+    sample["mode"] = "ops-target"
+    assert cli.main(["info"]) == 0
+    mode_lines = capsys.readouterr().out.splitlines()
+    assert "transport=wsl wsl_distro=Ubuntu-24.04 mode=ops-target root=/home/dev/app" in mode_lines[0]
+
 
 def test_daemon_info_action_and_cancellable_membership():
     assert "info" in daemon._PROJECT_ACTIONS
@@ -450,6 +457,7 @@ async def test_mcp_ssh_info_registration_validation_and_summary(remote):
     for snippet in (
         "target=developer@example.com:22",
         "transport=ssh",
+        "mode=remote-workspace",
         "root=/srv/project",
         "user=developer",
         "uid=1000",
@@ -457,6 +465,15 @@ async def test_mcp_ssh_info_registration_validation_and_summary(remote):
         "sudo=off",
     ):
         assert snippet in compact_text.text
+
+    project.settings = replace(project.settings, mode="ops-target")
+    ops_res = await server.call_tool("ssh_info", {})
+    assert isinstance(ops_res, CallToolResult) and not ops_res.isError
+    assert ops_res.structuredContent is not None
+    assert ops_res.structuredContent["mode"] == "ops-target"
+    ops_text = ops_res.content[0]
+    assert isinstance(ops_text, TextContent)
+    assert "mode=ops-target" in ops_text.text
 
 
 def test_info_sanitizes_control_chars_in_cli_text_and_mcp_summary(monkeypatch, capsys):

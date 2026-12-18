@@ -349,6 +349,70 @@ def test_version_info_whitelists_daemon_fields_and_detects_mismatch(isolated_env
     assert update.version_info()["daemon"] == {"running": False}
 
 
+def test_non_editable_local_install_does_not_report_false_daemon_mismatch(
+    isolated_env, tmp_path, monkeypatch
+):
+    _, _, _, repo, _ = isolated_env
+    venv = tmp_path / "non_editable_venv"
+    site_pkg = venv / "Lib" / "site-packages" / "ghosthand"
+    site_pkg.mkdir(parents=True)
+    base = tmp_path / "base_py"
+    base.mkdir()
+
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    monkeypatch.setattr(update, "_package_dir", lambda: site_pkg)
+    monkeypatch.setattr(update, "_has_pip", lambda: True)
+    monkeypatch.setattr(update, "_has_uv", lambda: False)
+
+    # `pip install .` from a Git repo records direct_url.json without editable=True.
+    dist_non_editable = FakeDist(
+        update.__version__,
+        {
+            "INSTALLER": "pip\n",
+            "direct_url.json": json.dumps({"url": repo.as_uri(), "dir_info": {}}),
+        },
+    )
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda _name: dist_non_editable)
+
+    detected = update.detect_installation()
+    assert detected.install_mode == "local_non_git"
+    assert detected.source_dir == repo.resolve()
+    assert detected.git_commit is None
+
+    # Running daemon loaded from site-packages has git_commit=None -> mismatch must be False.
+    monkeypatch.setattr(
+        ipc,
+        "request",
+        lambda *a, **k: {"pid": 456, "version": update.__version__, "git_commit": None},
+    )
+    vinfo = update.version_info()
+    assert vinfo["install_mode"] == "local_non_git"
+    assert vinfo["daemon"]["mismatch"] is False
+
+    # Even if InstallInfo carries a commit under local_non_git, non-git install_mode avoids false commit mismatch,
+    # while still flagging real version differences.
+    monkeypatch.setattr(
+        update,
+        "detect_installation",
+        lambda: update.InstallInfo(
+            install_mode="local_non_git",
+            installed_version=update.__version__,
+            installer="pip",
+            source_dir=repo,
+            git_commit=OLD_SHA,
+        ),
+    )
+    assert update.version_info()["daemon"]["mismatch"] is False
+
+    monkeypatch.setattr(
+        ipc,
+        "request",
+        lambda *a, **k: {"pid": 456, "version": "0.0.1", "git_commit": None},
+    )
+    assert update.version_info()["daemon"]["mismatch"] is True
+
+
 # ---------------------------------------------------------------------------
 # 2. URL whitelist & redaction
 # ---------------------------------------------------------------------------
